@@ -4029,6 +4029,240 @@ static void phase_stub_write_failure(void)
           "empty-stream write failure retries successfully");
 }
 
+static void fx_set_edf_start_time(const char *path, int h, int mi, int s)
+{
+    FILE *f = fopen(path, "r+b");
+    CHECK(f != NULL, "open fixture EDF starttime");
+    if (!f) return;
+    char tm[16];
+    snprintf(tm, sizeof(tm), "%02d.%02d.%02d", h, mi, s);
+    CHECK(fseek(f, 176, SEEK_SET) == 0 && fwrite(tm, 1, 8, f) == 8,
+          "write fixture EDF starttime");
+    fclose(f);
+}
+
+static uint64_t fx_dir_signature(const char *dir)
+{
+    uint64_t sig = 0;
+    DIR *d = opendir(dir);
+    struct dirent *ent;
+    while (d && (ent = readdir(d)) != NULL) {
+        size_t nl = strlen(ent->d_name);
+        if (nl < 4 || strcasecmp(ent->d_name + nl - 4, ".edf")) continue;
+        char path[700];
+        snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        char rec[360];
+        int n = snprintf(rec, sizeof(rec), "%s|%lld|%lld|%lld", ent->d_name,
+                         (long long)st.st_size, (long long)st.st_mtime,
+                         (long long)st.st_ctime);
+        uint64_t h = 1469598103934665603ULL;
+        for (int j = 0; j < n; j++) {
+            h ^= (uint8_t)rec[j];
+            h *= 1099511628211ULL;
+        }
+        sig += h;
+    }
+    if (d) closedir(d);
+    return sig;
+}
+
+/* AS10 header +1..2s skew, BRP vs PLD/SAD +1s stem split, and v2 state upgrade. */
+static void phase_as10_timestamp_skew(void)
+{
+    char dir[300], p0[700], p1[700], mp[700];
+    snprintf(dir, sizeof(dir), "%s/%s", DATALOG_DAY, DAY);
+    snprintf(mp, sizeof(mp), "%s/%s/20240115_221000_session.json",
+             SD_STREAMS_DIR, DAY);
+    int units;
+    edf_import_ctx_t *c;
+    edf_import_unit_t t;
+
+    /* 1. Full AS10 session: +1..2s header skew + 1s BRP/PLD/SAD stem split,
+     *    6s EVE->BRP gap, no STR.edf (bridge same-day import case). */
+    fresh_tree();
+    build_session_dir(dir, "20240115_221007", "20240115_221000", true,
+                      2024, 1, 15);
+    snprintf(p0, sizeof(p0), "%s/20240115_221007_BRP.edf", dir);
+    snprintf(p1, sizeof(p1), "%s/20240115_221006_BRP.edf", dir);
+    CHECK(rename(p0, p1) == 0, "split AS10 BRP stem 1s before PLD");
+    snprintf(p0, sizeof(p0), "%s/20240115_221007_SA2.edf", dir);
+    snprintf(p1, sizeof(p1), "%s/20240115_221007_SAD.edf", dir);
+    CHECK(rename(p0, p1) == 0, "use AS10 SAD filename");
+    set_fixture_recording_id(dir, "SRN=22161122334 MID=24 VID=1");
+    snprintf(p0, sizeof(p0), "%s/20240115_221000_EVE.edf", dir);
+    fx_set_edf_start_time(p0, 22, 10, 1);
+    snprintf(p0, sizeof(p0), "%s/20240115_221000_CSL.edf", dir);
+    fx_set_edf_start_time(p0, 22, 10, 3);
+    snprintf(p0, sizeof(p0), "%s/20240115_221006_BRP.edf", dir);
+    fx_set_edf_start_time(p0, 22, 10, 7);
+    snprintf(p0, sizeof(p0), "%s/20240115_221007_PLD.edf", dir);
+    fx_set_edf_start_time(p0, 22, 10, 8);
+    snprintf(p0, sizeof(p0), "%s/20240115_221007_SAD.edf", dir);
+    fx_set_edf_start_time(p0, 22, 10, 9);
+
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    CHECK(t.sessions_imported == 1 && t.sessions_skipped == 0 &&
+          t.deferred_identity == 0 && t.deferred_association == 0 &&
+          t.files_consumed == 5 && file_exists(mp),
+          "AS10 +1..3s header skew and 1s wave split import completely");
+    cJSON *m = parse_json_file(mp);
+    CHECK(m != NULL, "AS10 session manifest parses");
+    if (m) {
+        CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(
+                  m, "source_identity_verified")),
+              "AS10 identity verified within IMP_HDR_SKEW_MS");
+        const cJSON *fam = cJSON_GetObjectItemCaseSensitive(
+            m, "source_device_family");
+        CHECK(cJSON_IsString(fam) && fam->valuestring &&
+              !strcmp(fam->valuestring, "AS10"), "AS10 family recorded");
+        const cJSON *srcs = cJSON_GetObjectItemCaseSensitive(m, "import_sources");
+        CHECK(cJSON_IsObject(srcs) &&
+              cJSON_GetObjectItemCaseSensitive(srcs, "brp") &&
+              cJSON_GetObjectItemCaseSensitive(srcs, "pld") &&
+              cJSON_GetObjectItemCaseSensitive(srcs, "sa2") &&
+              cJSON_GetObjectItemCaseSensitive(srcs, "eve") &&
+              cJSON_GetObjectItemCaseSensitive(srcs, "csl"),
+              "all 5 AS10 sources recorded");
+    }
+    cJSON_Delete(m);
+    snprintf(p0, sizeof(p0), "%s/%s/20240115_221000_flow.snt", SD_STREAMS_DIR, DAY);
+    CHECK(file_exists(p0), "AS10 flow.snt written");
+    snprintf(p0, sizeof(p0), "%s/%s/20240115_221000_pld.snt", SD_STREAMS_DIR, DAY);
+    CHECK(file_exists(p0), "AS10 pld.snt written");
+    snprintf(p0, sizeof(p0), "%s/%s/20240115_221000_sa2.snt", SD_STREAMS_DIR, DAY);
+    CHECK(file_exists(p0), "AS10 sa2.snt written");
+    snprintf(p0, sizeof(p0), "%s/%s/20240115_221000_events.snt", SD_STREAMS_DIR, DAY);
+    CHECK(file_exists(p0), "AS10 events.snt written");
+
+    /* 2. Header skew > IMP_HDR_SKEW_MS (+6s) is still rejected:
+     *    staggered ann+wave defers in association, wave+pld cluster defers identity. */
+    fresh_tree();
+    build_session_dir(dir, "20240115_221006", "20240115_221000", false,
+                      2024, 1, 15);
+    set_fixture_recording_id(dir, "SRN=22161122334 MID=24 VID=1");
+    snprintf(p0, sizeof(p0), "%s/20240115_221006_BRP.edf", dir);
+    fx_set_edf_start_time(p0, 22, 10, 12);
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    CHECK(t.sessions_imported == 0 && t.deferred_association > 0 &&
+          file_exists(p0) && !file_exists(mp),
+          "header skew >5s fails staggered association identity check");
+
+    remove_fixture_kind(dir, "20240115_221000", "EVE");
+    remove_fixture_kind(dir, "20240115_221000", "CSL");
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    snprintf(p1, sizeof(p1), "%s/%s/20240115_221006_session.json",
+             SD_STREAMS_DIR, DAY);
+    CHECK(t.sessions_imported == 0 && t.deferred_identity > 0 &&
+          file_exists(p0) && !file_exists(p1),
+          "header skew >5s still fails cluster identity verification");
+
+    /* 3. Verified AS10 BRP-first session augmented by +1s PLD+SAD cohort. */
+    fresh_tree();
+    build_session_dir(dir, "20240115_230000", "20240115_230000", false,
+                      2024, 1, 15);
+    remove_fixture_kind(dir, "20240115_230000", "PLD");
+    remove_fixture_kind(dir, "20240115_230000", "EVE");
+    remove_fixture_kind(dir, "20240115_230000", "CSL");
+    set_fixture_recording_id(dir, "SRN=22161122334 MID=24 VID=1");
+    snprintf(p0, sizeof(p0), "%s/20240115_230000_BRP.edf", dir);
+    fx_set_edf_start_time(p0, 23, 0, 1);
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    snprintf(p0, sizeof(p0), "%s/%s/20240115_230000_session.json",
+             SD_STREAMS_DIR, DAY);
+    CHECK(t.sessions_imported == 1 && file_exists(p0),
+          "verified AS10 BRP-only session imports");
+
+    build_session_dir(dir, "20240115_230001", "20240115_230000", true,
+                      2024, 1, 15);
+    remove_fixture_kind(dir, "20240115_230001", "BRP");
+    remove_fixture_kind(dir, "20240115_230000", "EVE");
+    remove_fixture_kind(dir, "20240115_230000", "CSL");
+    snprintf(p1, sizeof(p1), "%s/20240115_230001_SA2.edf", dir);
+    char sad_path[700];
+    snprintf(sad_path, sizeof(sad_path), "%s/20240115_230001_SAD.edf", dir);
+    CHECK(rename(p1, sad_path) == 0, "rename late SA2 to SAD");
+    set_fixture_recording_id(dir, "SRN=22161122334 MID=24 VID=1");
+    snprintf(p1, sizeof(p1), "%s/20240115_230001_PLD.edf", dir);
+    fx_set_edf_start_time(p1, 23, 0, 2);
+    fx_set_edf_start_time(sad_path, 23, 0, 2);
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    snprintf(p1, sizeof(p1), "%s/%s/20240115_230001_session.json",
+             SD_STREAMS_DIR, DAY);
+    m = parse_json_file(p0);
+    CHECK(t.sessions_imported == 1 && t.files_consumed == 2 &&
+          !file_exists(p1) && m != NULL,
+          "late +1s PLD+SAD augments verified AS10 BRP session");
+    if (m) {
+        const cJSON *srcs = cJSON_GetObjectItemCaseSensitive(m, "import_sources");
+        const cJSON *pld_n = cJSON_GetObjectItemCaseSensitive(m, "pld_samples");
+        CHECK(cJSON_IsObject(srcs) &&
+              cJSON_GetObjectItemCaseSensitive(srcs, "brp") &&
+              cJSON_GetObjectItemCaseSensitive(srcs, "pld") &&
+              cJSON_GetObjectItemCaseSensitive(srcs, "sa2") &&
+              cJSON_IsNumber(pld_n) && pld_n->valueint == 3,
+              "augmented AS10 manifest records brp/pld/sa2");
+    }
+    cJSON_Delete(m);
+
+    /* 4. Stale v2 .import_state marker re-evaluates after upgrade to v3. */
+    fresh_tree();
+    build_session_dir(dir, "20240115_221006", "20240115_221000", false,
+                      2024, 1, 15);
+    set_fixture_recording_id(dir, "SRN=22161122334 MID=24 VID=1");
+    uint64_t sig = fx_dir_signature(dir);
+    unsigned long epoch = 1;
+    snprintf(p0, sizeof(p0), "%s/.import_epoch", IMPORT_DIR);
+    cJSON *ej = parse_json_file(p0);
+    if (ej) {
+        const cJSON *ev = cJSON_GetObjectItemCaseSensitive(ej, "epoch");
+        if (cJSON_IsNumber(ev) && ev->valuedouble > 0)
+            epoch = (unsigned long)ev->valuedouble;
+        cJSON_Delete(ej);
+    }
+    snprintf(p0, sizeof(p0), "%s/.import_state", dir);
+    FILE *sf = fopen(p0, "w");
+    CHECK(sf != NULL, "write synthetic v2 .import_state");
+    if (sf) {
+        fprintf(sf, "{\"v\":2,\"sig\":\"%llx\",\"epoch\":%lu,\"seen\":2,\"skipped\":3}",
+                (unsigned long long)sig, epoch);
+        fclose(sf);
+    }
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    CHECK(t.sessions_imported == 1 && !file_exists(p0),
+          "v2 .import_state re-evaluates and drains cleanly under v3");
+
+    /* 5. Exact-stem duplicate kind (SA2 + SAD) still fails clustering. */
+    fresh_tree();
+    build_session_dir(dir, "20240115_221000", "20240115_221000", true,
+                      2024, 1, 15);
+    snprintf(p0, sizeof(p0), "%s/20240115_221000_SAD.edf", dir);
+    snprintf(p1, sizeof(p1), "%s/20240115_221000_BRP.edf", dir);
+    /* Write a minimal valid EDF as SAD colliding with SA2 at the same stem. */
+    fx_write_edf(p0, "SRN=22161122334 MID=24 VID=1",
+                 2024, 1, 15, 22, 10, 0, "", "1", 0, 0, NULL, 0, 0);
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    CHECK(t.sessions_imported == 0 && t.sessions_failed > 0 && file_exists(p1),
+          "exact-stem SA2+SAD duplicate kind still rejected");
+
+    printf("AS10 timestamp skew & clustering OK (%d checks)\n", g_checks);
+}
+
 int main(void)
 {
     setenv("TZ", "UTC", 1);
@@ -4046,6 +4280,7 @@ int main(void)
         phase_grouping_arrival_safety();
         phase_grouping_capacity();
         phase_stale_part_does_not_block();
+        phase_as10_timestamp_skew();
         rmtree(SD_MOUNT_POINT);
         printf("edf_import_test: %d checks, %d failures\n", g_checks, g_fail);
         return g_fail ? 1 : 0;
@@ -4077,6 +4312,7 @@ int main(void)
     phase_grouping_capacity();
     phase_stale_part_does_not_block();
     phase_stub_write_failure();
+    phase_as10_timestamp_skew();
 
     rmtree(SD_MOUNT_POINT);
     printf("edf_import_test: %d checks, %d failures\n", g_checks, g_fail);

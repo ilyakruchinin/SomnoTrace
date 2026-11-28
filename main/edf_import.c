@@ -124,6 +124,7 @@ static inline void *imp_psram_calloc(size_t n, size_t sz)
 #define IMP_MAX_RECORD_BYTES (1024 * 1024)
 #define IMP_MATCH_MS        60000 /* EVE↔wave cluster max TherapyStart→MaskOn gap */
 #define IMP_CLUSTER_MS      2000  /* same-cluster timestamp tolerance */
+#define IMP_HDR_SKEW_MS     5000  /* EDF header vs. filename start skew */
 #define IMP_SESS_DUP_MS     45000 /* existing-session duplicate window */
 #define IMP_UNCERTAIN_MS    (24LL * 60 * 60 * 1000) /* defer unproven same-day pair */
 #define IMP_LINE_MAX        470   /* keep event JSON lines < consumer buffers */
@@ -2728,8 +2729,21 @@ static int file_ts_cmp(const void *a, const void *b)
 static bool is_wave(imp_kind_t k) { return k == K_BRP || k == K_PLD || k == K_SA2; }
 static bool is_ann(imp_kind_t k) { return k == K_EVE || k == K_CSL; }
 
-/* Collect same-stem candidates without assigning annotation ownership.
- * `files` is sorted in place and must outlive the returned clusters. */
+static const imp_file_t **cluster_slot_mut(imp_cluster_t *cl, imp_kind_t k)
+{
+    switch (k) {
+    case K_BRP: return &cl->brp;
+    case K_PLD: return &cl->pld;
+    case K_SA2: return &cl->sa2;
+    case K_EVE: return &cl->eve;
+    case K_CSL: return &cl->csl;
+    default:    return NULL;
+    }
+}
+
+/* Collect intra-domain candidates within IMP_CLUSTER_MS without assigning
+ * annotation ownership across domains.  `files` is sorted in place and must
+ * outlive the returned clusters. */
 static int cluster_files(imp_file_t *files, int n_files,
                          imp_cluster_t *out, int max_out)
 {
@@ -2740,28 +2754,33 @@ static int cluster_files(imp_file_t *files, int n_files,
         const imp_file_t *f = &files[i];
         if (!is_wave(f->kind) && !is_ann(f->kind)) continue;
         int c = 0;
+        const imp_file_t **slot = NULL;
         for (; c < n_out; c++) {
             int64_t anchor = is_wave(f->kind) ? out[c].wav_ts : out[c].eve_ts;
-            if (anchor == f->ts_dev_ms) break;
+            if (anchor < 0) continue;
+            const imp_file_t **existing = cluster_slot_mut(&out[c], f->kind);
+            if (!existing) return -1;
+            if (anchor == f->ts_dev_ms) {
+                /* SA2/SAD aliases or duplicate kinds at the same stem must fail. */
+                if (*existing) return -1;
+                slot = existing;
+                break;
+            }
+            if (!*existing && f->ts_dev_ms - anchor >= 0 &&
+                f->ts_dev_ms - anchor <= IMP_CLUSTER_MS) {
+                slot = existing;
+                break;
+            }
         }
         if (c == n_out) {
             if (n_out >= max_out) return -1;
             memset(&out[n_out], 0, sizeof(out[n_out]));
             out[n_out].wav_ts = is_wave(f->kind) ? f->ts_dev_ms : -1;
             out[n_out].eve_ts = is_ann(f->kind) ? f->ts_dev_ms : -1;
+            slot = cluster_slot_mut(&out[n_out], f->kind);
+            if (!slot) return -1;
             n_out++;
         }
-        const imp_file_t **slot = NULL;
-        switch (f->kind) {
-        case K_BRP: slot = &out[c].brp; break;
-        case K_PLD: slot = &out[c].pld; break;
-        case K_SA2: slot = &out[c].sa2; break;
-        case K_EVE: slot = &out[c].eve; break;
-        case K_CSL: slot = &out[c].csl; break;
-        default: break;
-        }
-        /* SA2/SAD aliases or duplicate kinds must not silently disappear. */
-        if (!slot || *slot) return -1;
         *slot = f;
     }
     return n_out;
@@ -3389,8 +3408,17 @@ static esp_err_t find_import_match(const char *dir, imp_work_t *w,
             cJSON_Delete(m);
             continue;
         }
-        imp_assoc_t decision = association_policy(true, same_stem, mask,
-                                                   exact && different);
+        bool same_wave_cohort = !different && old_wave >= 0 && cl->wav_ts >= 0 &&
+                                llabs(old_wave - cl->wav_ts) <= IMP_CLUSTER_MS &&
+                                (old_ann < 0 || cl->eve_ts < 0 ||
+                                 llabs(old_ann - cl->eve_ts) <= IMP_CLUSTER_MS);
+        bool same_ann_cohort = !different && old_ann >= 0 && cl->eve_ts >= 0 &&
+                               llabs(old_ann - cl->eve_ts) <= IMP_CLUSTER_MS &&
+                               (old_wave < 0 || cl->wav_ts < 0 ||
+                                llabs(old_wave - cl->wav_ts) <= IMP_CLUSTER_MS);
+        imp_assoc_t decision = association_policy(true,
+                                                    same_stem || same_wave_cohort || same_ann_cohort,
+                                                    mask, exact && different);
         if (decision == IMP_ASSOC_DEFER_CONFLICT ||
             (decision == IMP_ASSOC_DEFER_UNKNOWN && near)) {
             conflict = true;
@@ -4551,9 +4579,9 @@ static group_state_t group_state_check(const imp_group_t *g, uint64_t sig,
     const cJSON *k = cJSON_GetObjectItemCaseSensitive(j, "skipped");
     const cJSON *mv = cJSON_GetObjectItemCaseSensitive(j, "v");
     group_state_t st = GROUP_STATE_NEW;
-    /* v2: older markers predate consume-on-commit — surviving files must
-     * be re-evaluated once so already-committed sources are consumed. */
-    if (cJSON_IsNumber(mv) && mv->valuedouble == 2.0 &&
+    /* v3: v2 cached AS10 groups that were rejected by an exact header==stem
+     * check — re-evaluate surviving groups once under IMP_CLUSTER_MS. */
+    if (cJSON_IsNumber(mv) && mv->valuedouble == 3.0 &&
         cJSON_IsString(s) && s->valuestring && cJSON_IsNumber(e) &&
         cJSON_IsNumber(v) && v->valueint >= 0 &&
         (uint64_t)e->valuedouble == (uint64_t)import_epoch() &&
@@ -4573,7 +4601,7 @@ static void group_state_write(const imp_group_t *g, int seen, int skipped)
     group_state_path(g, path, sizeof(path));
     FILE *f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "{\"v\":2,\"sig\":\"%llx\",\"epoch\":%lu,\"seen\":%d,\"skipped\":%d}",
+    fprintf(f, "{\"v\":3,\"sig\":\"%llx\",\"epoch\":%lu,\"seen\":%d,\"skipped\":%d}",
             (unsigned long long)group_signature(g),
             (unsigned long)import_epoch(), seen, skipped);
     fclose(f);
@@ -5376,8 +5404,12 @@ static cJSON *cluster_verified_ident(const imp_cluster_t *cl)
         if (!files[i]) continue;
         imp_edf_t *e = imp_malloc(sizeof(*e));
         cJSON *ident = NULL;
+        /* AS10 EVE/CSL headers commonly lag their filename by 1-2 s (and can
+         * reach 3+ s under SD stalls); allow IMP_HDR_SKEW_MS while still
+         * rejecting mismatched or renamed EDFs. */
         if (e && imp_edf_open(e, files[i]->path) == ESP_OK &&
-            e->ts_dev_ms == files[i]->ts_dev_ms)
+            e->ts_dev_ms >= 0 &&
+            llabs(e->ts_dev_ms - files[i]->ts_dev_ms) <= IMP_HDR_SKEW_MS)
             ident = ident_from_rec_id(e->rec_id);
         free(e);
         const cJSON *sn = cJSON_GetObjectItemCaseSensitive(ident, "SerialNumber");

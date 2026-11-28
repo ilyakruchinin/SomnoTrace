@@ -2894,6 +2894,10 @@ static int sb_gap_event(struct ble_gap_event *event, void *arg)
         if (kind == SB_KIND_TIME_RSP) {
             time_on_reply(rid, payload, plen);
         } else if (kind == SB_KIND_JSON_RSP) {
+            if (rid == 0 || (rid != s_pending_rid && rid != s_stream_rsp_rid)) {
+                free(all);
+                return 0;
+            }
             if (flags & SB_FLAG_START) { s_rx_len = 0; s_rx_next_off = 0; s_rx_rid = rid; }
             if (rid == s_rx_rid && off == s_rx_next_off && s_rx_len + plen < SB_JSON_MAX) {
                 memcpy(s_rx_buf + s_rx_len, payload, plen);
