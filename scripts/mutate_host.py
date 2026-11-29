@@ -105,12 +105,28 @@ TESTS = {
                              "#components/somno_ml/somno_ml_worker.c"],
     # "~" = linked so the test builds, NOT measured: somno_worker_test wraps somno_feat_create(),
     # so the feature extractor never runs there and its canary would (rightly) VOID the sweep.
+    # The SomnoBridge and settings-provenance modules of v4.0: wire helpers, the transaction log,
+    # the resolver, the immutable source store, and three small pure cores. run_host_tests.sh
+    # has built and run all seven since v4.0; until they are listed here the sweep cannot see
+    # the code they cover, because the map is what the harness believes.
+    # "@zlib" = links the system zlib (-lz). Where its header is absent the test is skipped,
+    # exactly as run_host_tests.sh skips it, instead of failing the baseline for every file.
+    "sb_ble_test":          ["main/sb_proto.c", "main/sb_root.c", "@zlib"],
+    "tx_log_test":          ["main/tx_log.c"],
+    "settings_resolver_test": ["main/settings_resolver.c"],
+    "source_store_test":    ["main/source_store.c", "main/sb_root_ledger.c", "@cjson"],
+    "bridge_indicator_test": ["main/bridge_indicator.c"],
+    "sdcard_api_test":      ["main/sdcard_api_core.c"],
+    "ws_clients_test":      ["main/ws_clients.c"],
 }
 
 # Per-test compiler and linker flags, exactly as scripts/run_host_tests.sh passes them. They live
 # beside TESTS rather than in it because every reader of TESTS treats an entry as a file to link
 # or mutate. "-I<dir>" is resolved against the repo root (build() runs gcc in a scratch dir).
 FLAGS = {
+    "sb_ble_test":          ["-DSB_PROTO_HOST"],
+    "tx_log_test":          ["-DTX_LOG_HOST", "-DTX_LOG_FAULT_INJECT"],
+    "source_store_test":    ["-DSOURCE_STORE_HOST"],
     "somno_stage_csv_test": ["-Icomponents/somno_ml", "-Icomponents/somno_ml/include"],
     "upload_stage_test":    ["-Icomponents/uploader"],
     "edf_import_test":      ["-DEDF_IMPORT_HOST", "-DSOURCE_STORE_HOST", "-Wl,--wrap=fopen"],
@@ -141,7 +157,7 @@ def target_path(entry: str) -> str:
 
 def measured(entry: str) -> bool:
     """Is this TESTS entry a file the harness mutates and counts as covered?"""
-    return entry != "@cjson" and not entry.startswith("~")
+    return entry not in ("@cjson", "@zlib") and not entry.startswith("~")
 
 EQUIV_FILE = os.path.join(HERE, "mutate_equivalent.txt")
 SURVIVOR_FILE = os.path.join(HERE, "mutation_survivors.txt")
@@ -292,6 +308,10 @@ def sanitizer_flags() -> list[str]:
 SANITIZE = sanitizer_flags()
 
 
+# The same test run_host_tests.sh applies before it builds sb_ble_test.
+ZLIB = os.path.isfile("/usr/include/zlib.h")
+
+
 def sources_for(test: str) -> list[str] | None:
     out = []
     for s in TESTS[test]:
@@ -301,6 +321,9 @@ def sources_for(test: str) -> list[str] | None:
             elif CJSON_SYS is None:
                 return None             # neither source nor system library: genuinely skipped
             # else: linked as -lcjson in build(), so there is no source to add here
+        elif s == "@zlib":
+            if not ZLIB:
+                return None             # no zlib header: skipped, as run_host_tests.sh does
         elif s.startswith("#"):
             continue      # already inside the test's translation unit -- see TESTS
         elif s.startswith("~"):
@@ -343,6 +366,8 @@ def build(test: str, outdir: str, coverage: bool = False) -> str | None:
     cmd.append("-lm")
     if links_cjson and not CJSON and CJSON_SYS:
         cmd.append("-lcjson")           # -l goes after the objects that need it
+    if "@zlib" in TESTS[test]:
+        cmd.append("-lz")
     r = subprocess.run(cmd, capture_output=True, cwd=outdir)
     return exe if r.returncode == 0 else None
 
