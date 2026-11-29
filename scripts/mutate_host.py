@@ -825,6 +825,9 @@ def main() -> int:
     ap.add_argument("files", nargs="*")
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--limit", type=int, default=25, help="max mutants per file")
+    ap.add_argument("--shard", metavar="K/N",
+                    help="with --all: sweep only every Nth file of the sorted list, starting "
+                         "at the Kth, so N parallel jobs cover the list once between them")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--cjson", help="path to cJSON.c when it is not beside the project")
     ap.add_argument("--self-test", action="store_true",
@@ -880,14 +883,28 @@ def main() -> int:
                       for t in targets})
     if not targets:
         ap.error("name a file, or pass --all")
+    if a.shard:
+        try:
+            k, n = (int(x) for x in a.shard.split("/"))
+        except ValueError:
+            ap.error("--shard takes K/N, for example 2/4")
+        if not a.all or a.files or not 1 <= k <= n:
+            ap.error("--shard needs --all, no file names, and 1 <= K <= N")
+        # Every Nth file of the SORTED list: the shards are disjoint and cover the list by
+        # construction, and a file added to the map lands in exactly one of them.
+        total = len(targets)
+        targets = targets[k - 1::n]
+        print(f"SHARD     {k} of {n}: {len(targets)} of {total} file(s)")
 
     equivs = load_equivalents()
+    swept: set[str] = set()
     total_surv = 0
     all_surv: dict[str, str] = {}
     for t in targets:
         if not os.path.exists(t):
             print(f"\n{t}: not found"); return 3
         r = mutate_file(t, outdir, reach, a.limit, equivs)
+        swept.add(r["file"])
         print(f"\n══ {r['file']}")
         if r["canary"]:
             c = r["canary"]
@@ -923,6 +940,11 @@ def main() -> int:
 
     complete, why = environment_is_complete()
     if a.write_inventory:
+        if a.shard:
+            print("\nREFUSED: --write-inventory cannot be combined with --shard. One shard "
+                  "would rewrite the\n         inventory without the entries of the files "
+                  "the other shards look at.")
+            return 4
         if not a.all:
             print("\nREFUSED: --write-inventory needs --all. A single file cannot rewrite the "
                   "whole inventory\n         without deleting every entry it did not look at.")
@@ -937,6 +959,11 @@ def main() -> int:
         print(f"\nwrote {os.path.relpath(SURVIVOR_FILE, ROOT)} — {len(all_surv)} survivor(s)")
     elif a.all and os.path.exists(SURVIVOR_FILE):
         known = load_inventory()
+        if a.shard:
+            # Compare against the entries of THIS shard's files only. Against the whole
+            # inventory, every entry of another shard's file would print as 'was here'.
+            known = {key: src for key, src in known.items()
+                     if any(key.startswith(f + ":") for f in swept)}
         added = sorted(set(all_surv) - set(known))
         gone = sorted(set(known) - set(all_surv))
         print(f"\nINVENTORY  {len(known)} known, {len(added)} new, {len(gone)} no longer found")
