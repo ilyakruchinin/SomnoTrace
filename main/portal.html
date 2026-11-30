@@ -4961,7 +4961,7 @@ var dashIsPanning = false;
 /* Shared mouse-pan state; window listeners are bound exactly once (see
  * attachDashInteractions) instead of per-panel-per-render, which previously
  * leaked stale listeners and broke pan after date changes. */
-var dashPan = { active: false, startX: 0, startRange: null, over: null };
+var dashPan = { active: false, button: -1, startX: 0, startRange: null, over: null, suppressContext: false };
 var dashWindowPanBound = false;
 var dashLoadId = 0;         /* increment to cancel in-flight loads */
 var dashIsLoading = false;   /* true while SNT files are being downloaded */
@@ -7450,7 +7450,7 @@ function renderDashboardCharts() {
     ctrls.innerHTML =
       '<button class="btn btn-icon" title="Zoom out" onclick="dashboardZoomOut()">\u2212</button>' +
       '<button class="btn btn-icon" title="Zoom in" onclick="dashboardZoomIn()">+</button>' +
-      '<button class="btn btn-icon dash-pan-btn' + panActive + '" title="Pan mode" onclick="toggleDashScroll()">\u21c4</button>' +
+      '<button class="btn btn-icon dash-pan-btn' + panActive + '" title="Pan mode (or right-drag chart)" onclick="toggleDashScroll()">\u21c4</button>' +
       '<button class="btn btn-icon" title="Reset zoom" onclick="dashboardZoomReset()">\u27f2</button>';
     row.appendChild(lbl);
     row.appendChild(ctrls);
@@ -7551,14 +7551,18 @@ function dashShowTip(chart, over, sig, clientX, clientY) {
  * recognizer in attachDashInteractions. */
 function attachDashTooltip(chart, el, sig) {
   var over = el.querySelector('.u-over') || el;
-  over.addEventListener('mousemove', function(e) { dashShowTip(chart, over, sig, e.clientX, e.clientY); });
+  over.addEventListener('mousemove', function(e) {
+    if (dashPan.active) return;
+    dashShowTip(chart, over, sig, e.clientX, e.clientY);
+  });
   over.addEventListener('mouseleave', dashHideTip);
 }
 
 /* Pointer interactions for one panel. All panels share dashXRange, so any panel
  * drives the whole stack.
- *   Desktop: wheel = zoom, drag = box-zoom select (uPlot native), pan-mode
- *            button = drag-pan, hover = value tooltip, dbl-click = reset.
+ *   Desktop: wheel = zoom, left-drag = box-zoom select (uPlot native) or
+ *            drag-pan when pan-mode is active, right-drag = drag-pan (always),
+ *            hover = value tooltip, dbl-click = reset.
  *   Touch:   tap = value tooltip + crosshair, horizontal drag = zoom to range,
  *            vertical drag = normal page scroll (touch-action: pan-y),
  *            double-tap = reset.  uPlot binds no touch events itself, so the
@@ -7583,10 +7587,10 @@ function attachDashInteractions(chart, el, sig) {
     return frac >= ZOOM_ZONE && frac <= 1 - ZOOM_ZONE;
   }
   over.addEventListener('mousemove', function(e) {
-    over.style.cursor = inZoomZone(e.clientX) ? 'ew-resize' : '';
+    over.style.cursor = dashPan.active ? 'grabbing' : (inZoomZone(e.clientX) ? 'ew-resize' : '');
   });
   over.addEventListener('mouseleave', function() {
-    over.style.cursor = '';
+    if (!dashPan.active) over.style.cursor = '';
   });
 
   over.addEventListener('wheel', function(e) {
@@ -7609,29 +7613,54 @@ function attachDashInteractions(chart, el, sig) {
     dashApplyXRange(newMin, newMax);
   }, { passive: false });
 
-  /* ── Desktop drag-pan (only when pan mode is toggled on) ──
+  /* ── Desktop drag-pan (right-drag always, or left-drag in pan mode) ──
    * Capture-phase mousedown on the panel container fires before uPlot's own
-   * mousedown (bound on the inner .u-over). When pan mode is on we claim the
-   * gesture and stop it reaching uPlot, so its native drag-zoom is suppressed
-   * without a rebuild. When pan mode is off we do nothing and uPlot box-zoom
-   * works as before. */
+   * mousedown (bound on the inner .u-over). We claim right-button presses and
+   * pan-mode left-button presses before they reach uPlot, suppressing native
+   * drag-zoom without a rebuild; non-pan left-drag still triggers box-zoom. */
   el.addEventListener('mousedown', function(e) {
-    if (!dashScrollMode || e.button !== 0) return;
+    var isRight = e.button === 2;
+    var isLeftPan = dashScrollMode && e.button === 0;
+    if (!isRight && !isLeftPan) return;
     e.preventDefault();
     e.stopPropagation();
     dashPan.active = true;
+    dashPan.button = e.button;
     dashPan.startX = e.clientX;
     dashPan.startRange = dashXRange || dashFullRange();
     dashPan.over = over;
+    if (isRight) dashPan.suppressContext = true;
     dashIsPanning = true;
+    over.style.cursor = 'grabbing';
+    dashHideTip();
   }, true);
 
-  /* Window-level move/up listeners are bound a single time for the whole
-   * dashboard (guarded), never per panel or per render. */
+  el.addEventListener('contextmenu', function(e) {
+    e.preventDefault();
+  });
+
+  /* Window-level move/up/blur/contextmenu listeners are bound a single time
+   * for the whole dashboard (guarded), never per panel or per render. */
   if (!dashWindowPanBound) {
     dashWindowPanBound = true;
+    function endDashPan() {
+      if (!dashPan.active) return;
+      var wasRight = dashPan.button === 2;
+      if (dashPan.over) dashPan.over.style.cursor = '';
+      dashPan.active = false;
+      dashPan.button = -1;
+      dashPan.startRange = null;
+      dashPan.over = null;
+      setTimeout(function() {
+        if (!dashPan.active) {
+          dashIsPanning = false;
+          if (wasRight) dashPan.suppressContext = false;
+        }
+      }, 50);
+    }
     window.addEventListener('mousemove', function(e) {
-      if (!dashPan.active || !dashScrollMode || !dashPan.startRange || !dashPan.over) return;
+      if (!dashPan.active || !dashPan.startRange || !dashPan.over) return;
+      if (dashPan.button === 0 && !dashScrollMode) { endDashPan(); return; }
       var px = dashPan.over.getBoundingClientRect().width;
       if (!px) return;
       var frac = (e.clientX - dashPan.startX) / px;
@@ -7646,11 +7675,18 @@ function attachDashInteractions(chart, el, sig) {
       dashXRange = {min: newMin, max: newMax};
       updateDashView();
     });
-    window.addEventListener('mouseup', function() {
+    window.addEventListener('mouseup', function(e) {
       if (!dashPan.active) return;
-      dashPan.active = false; dashPan.startRange = null; dashPan.over = null;
-      setTimeout(function(){ dashIsPanning = false; }, 50);
+      if (e && typeof e.button === 'number' && dashPan.button >= 0 && e.button !== dashPan.button) return;
+      endDashPan();
     });
+    window.addEventListener('blur', endDashPan);
+    window.addEventListener('contextmenu', function(e) {
+      if (dashPan.suppressContext || (dashPan.active && dashPan.button === 2)) {
+        e.preventDefault();
+        if (!dashPan.active) dashPan.suppressContext = false;
+      }
+    }, true);
   }
 
   /* ── Touch gestures ──

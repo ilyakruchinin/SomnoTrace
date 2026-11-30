@@ -221,7 +221,119 @@ testStageRefresh().then(() => {
   assert(sqEl.innerHTML.includes('+5.0s') && sqEl.innerHTML.includes('(device TZ +1h)'),
          'preserves existing SD import device_tz_delta_ms display');
 
-  console.log('dashboard missing-data panels, stage refresh, and stream quality: passed');
+  // Right-click-drag pan & context-menu suppression regression tests
+  function makeEmitter() {
+    const map = {};
+    return {
+      listeners: map,
+      addEventListener(type, fn, opts) {
+        const cap = opts === true || (opts && opts.capture);
+        (map[type] = map[type] || []).push({fn, cap: !!cap});
+      },
+      dispatch(type, extra, capOnly) {
+        let prevented = false, stopped = false;
+        const ev = Object.assign({
+          type,
+          preventDefault() { prevented = true; },
+          stopPropagation() { stopped = true; },
+        }, extra || {});
+        for (const h of (map[type] || [])) {
+          if (capOnly === undefined || h.cap === capOnly) h.fn(ev);
+        }
+        return {prevented, stopped};
+      },
+    };
+  }
+
+  let tipShown = 0, tipHidden = 0, viewUpdates = 0;
+  const winEm = makeEmitter();
+  const panCtx = vm.createContext({
+    dashScrollMode: false,
+    dashIsPanning: false,
+    dashWindowPanBound: false,
+    dashXRange: {min: 2000, max: 4000},
+    dashPan: {active: false, button: -1, startX: 0, startRange: null, over: null, suppressContext: false},
+    dashCharts: [{}],
+    dashFullRange: () => ({min: 0, max: 6000}),
+    dashShowTip: () => { tipShown++; },
+    dashHideTip: () => { tipHidden++; },
+    updateDashView: () => { viewUpdates++; },
+    dashboardZoomReset: () => {},
+    dashApplyXRange: () => {},
+    window: {addEventListener: winEm.addEventListener},
+    setTimeout,
+    Date,
+  });
+  for (const name of ['attachDashTooltip', 'attachDashInteractions']) {
+    vm.runInContext(getFunction(name), panCtx);
+  }
+
+  const overEl = Object.assign(makeEmitter(), {
+    style: {},
+    getBoundingClientRect: () => ({left: 0, width: 200, height: 100}),
+  });
+  const panelEl = Object.assign(makeEmitter(), {
+    querySelector: sel => (sel === '.u-over' ? overEl : null),
+  });
+  const mockChart = {posToVal: () => 0, setSelect: () => {}, setCursor: () => {}};
+  panCtx.attachDashInteractions(mockChart, panelEl, {key: 'flow'});
+  panCtx.attachDashTooltip(mockChart, panelEl, {key: 'flow'});
+
+  // 1. Right-drag pans even when dashScrollMode is false
+  const rDown = panelEl.dispatch('mousedown', {button: 2, clientX: 100}, true);
+  assert(rDown.prevented && rDown.stopped, 'right mousedown claimed before uPlot');
+  assert.strictEqual(panCtx.dashPan.active, true);
+  assert.strictEqual(overEl.style.cursor, 'grabbing');
+  assert.strictEqual(tipHidden, 1);
+
+  overEl.dispatch('mousemove', {clientX: 50});
+  assert.strictEqual(tipShown, 0, 'hover tooltip suppressed while right-dragging');
+  assert.strictEqual(overEl.style.cursor, 'grabbing', 'grabbing cursor kept during drag');
+
+  winEm.dispatch('mousemove', {clientX: 50});
+  assert.deepStrictEqual({min: panCtx.dashXRange.min, max: panCtx.dashXRange.max},
+                         {min: 2500, max: 4500}, 'right-drag shifts x-range proportionally');
+  assert.strictEqual(viewUpdates, 1);
+
+  winEm.dispatch('mouseup', {button: 0});
+  assert.strictEqual(panCtx.dashPan.active, true, 'unrelated left mouseup must not end right-drag');
+
+  winEm.dispatch('mouseup', {button: 2});
+  assert.strictEqual(panCtx.dashPan.active, false);
+  assert.strictEqual(overEl.style.cursor, '');
+
+  const trailingCtx = winEm.dispatch('contextmenu', {}, true);
+  assert(trailingCtx.prevented, 'trailing window contextmenu after right-drag suppressed');
+  const unrelatedCtx = winEm.dispatch('contextmenu', {}, true);
+  assert(!unrelatedCtx.prevented, 'subsequent unrelated window contextmenu allowed');
+
+  // 2. Context menu directly on chart panel is always suppressed
+  const panelCtxEv = panelEl.dispatch('contextmenu', {}, false);
+  assert(panelCtxEv.prevented, 'chart contextmenu suppressed');
+
+  // 3. Left-drag still triggers uPlot box-zoom when pan mode is off, and pans when on
+  const lDownOff = panelEl.dispatch('mousedown', {button: 0, clientX: 100}, true);
+  assert(!lDownOff.prevented && !lDownOff.stopped, 'left mousedown passes through when pan mode off');
+  assert.strictEqual(panCtx.dashPan.active, false);
+
+  panCtx.dashScrollMode = true;
+  const lDownOn = panelEl.dispatch('mousedown', {button: 0, clientX: 100}, true);
+  assert(lDownOn.prevented && lDownOn.stopped, 'left mousedown claimed when pan mode on');
+  winEm.dispatch('mousemove', {clientX: 150});
+  assert.deepStrictEqual({min: panCtx.dashXRange.min, max: panCtx.dashXRange.max},
+                         {min: 2000, max: 4000}, 'left-drag pans when pan mode on');
+  winEm.dispatch('mouseup', {button: 0});
+  assert.strictEqual(panCtx.dashPan.active, false);
+
+  // 4. Window blur aborts an active right-drag cleanly
+  panCtx.dashScrollMode = false;
+  panelEl.dispatch('mousedown', {button: 2, clientX: 80}, true);
+  assert.strictEqual(panCtx.dashPan.active, true);
+  winEm.dispatch('blur', {});
+  assert.strictEqual(panCtx.dashPan.active, false);
+  assert.strictEqual(overEl.style.cursor, '');
+
+  console.log('dashboard missing-data panels, stage refresh, stream quality, and right-drag pan: passed');
 }).catch(err => {
   console.error(err);
   process.exitCode = 1;
