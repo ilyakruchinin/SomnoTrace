@@ -2751,9 +2751,44 @@ static const imp_file_t **cluster_slot_mut(imp_cluster_t *cl, imp_kind_t k)
     }
 }
 
+static const imp_file_t *cluster_slot_get(const imp_cluster_t *cl, imp_kind_t k)
+{
+    switch (k) {
+    case K_BRP: return cl->brp;
+    case K_PLD: return cl->pld;
+    case K_SA2: return cl->sa2;
+    case K_EVE: return cl->eve;
+    case K_CSL: return cl->csl;
+    default:    return NULL;
+    }
+}
+
+static bool stem_collides_cluster(const imp_file_t *files, int n_files,
+                                  int idx, const imp_cluster_t *cl)
+{
+    int64_t ts = files[idx].ts_dev_ms;
+    bool wave = is_wave(files[idx].kind);
+    for (int k = idx - 1; k >= 0 && files[k].ts_dev_ms == ts; k--) {
+        if (is_wave(files[k].kind) != wave) continue;
+        const imp_file_t *occ = cluster_slot_get(cl, files[k].kind);
+        if (occ && occ->ts_dev_ms != ts) return true;
+    }
+    for (int k = idx + 1; k < n_files && files[k].ts_dev_ms == ts; k++) {
+        if (is_wave(files[k].kind) != wave) continue;
+        const imp_file_t *occ = cluster_slot_get(cl, files[k].kind);
+        if (occ && occ->ts_dev_ms != ts) return true;
+    }
+    return false;
+}
+
 /* Collect intra-domain candidates within IMP_CLUSTER_MS without assigning
  * annotation ownership across domains.  `files` is sorted in place and must
- * outlive the returned clusters. */
+ * outlive the returned clusters.
+ *
+ * Two passes preserve AS10 +1..2 s split stems (BRP vs PLD/SAD, EVE vs CSL)
+ * while preventing an earlier incomplete session at `t` (e.g. EVE without CSL)
+ * from stealing a fuzzy <=2 s file from a newer session at `t + 2 s` that has
+ * its own exact-stem sibling (`002550_CSL` sorted before `002550_EVE`). */
 static int cluster_files(imp_file_t *files, int n_files,
                          imp_cluster_t *out, int max_out)
 {
@@ -2763,26 +2798,33 @@ static int cluster_files(imp_file_t *files, int n_files,
     for (int i = 0; i < n_files; i++) {
         const imp_file_t *f = &files[i];
         if (!is_wave(f->kind) && !is_ann(f->kind)) continue;
-        int c = 0;
         const imp_file_t **slot = NULL;
-        for (; c < n_out; c++) {
+        /* Pass 1: exact stem match takes precedence over fuzzy <=2 s grouping. */
+        for (int c = 0; c < n_out; c++) {
             int64_t anchor = is_wave(f->kind) ? out[c].wav_ts : out[c].eve_ts;
-            if (anchor < 0) continue;
+            if (anchor != f->ts_dev_ms) continue;
             const imp_file_t **existing = cluster_slot_mut(&out[c], f->kind);
-            if (!existing) return -1;
-            if (anchor == f->ts_dev_ms) {
-                /* SA2/SAD aliases or duplicate kinds at the same stem must fail. */
-                if (*existing) return -1;
-                slot = existing;
-                break;
-            }
-            if (!*existing && f->ts_dev_ms - anchor >= 0 &&
-                f->ts_dev_ms - anchor <= IMP_CLUSTER_MS) {
-                slot = existing;
-                break;
+            if (!existing || *existing) return -1; /* SA2/SAD aliases or duplicate kinds at same stem must fail */
+            slot = existing;
+            break;
+        }
+        /* Pass 2: AS10 fuzzy <= IMP_CLUSTER_MS split fallback when no exact-stem
+         * sibling in out[c] already owns this domain's slot. */
+        if (!slot) {
+            for (int c = 0; c < n_out; c++) {
+                int64_t anchor = is_wave(f->kind) ? out[c].wav_ts : out[c].eve_ts;
+                if (anchor < 0) continue;
+                const imp_file_t **existing = cluster_slot_mut(&out[c], f->kind);
+                if (!existing) return -1;
+                if (!*existing && f->ts_dev_ms - anchor >= 0 &&
+                    f->ts_dev_ms - anchor <= IMP_CLUSTER_MS &&
+                    !stem_collides_cluster(files, n_files, i, &out[c])) {
+                    slot = existing;
+                    break;
+                }
             }
         }
-        if (c == n_out) {
+        if (!slot) {
             if (n_out >= max_out) return -1;
             memset(&out[n_out], 0, sizeof(out[n_out]));
             out[n_out].wav_ts = is_wave(f->kind) ? f->ts_dev_ms : -1;
@@ -3401,13 +3443,30 @@ static esp_err_t find_import_match(const char *dir, imp_work_t *w,
              incoming_end_dev >= old_wave))
             near = true;
         if (different && !exact && !same_stem) {
+            /* Do not treat a previously committed empty annotation-only stub
+             * (Recording starts only, zero events) as contesting a later
+             * full TherapyStart + MaskOn session on the same machine:
+             * 1. Requires import_ann_empty, so event-bearing annotation
+             *    sessions still contest (preserving arrival safety).
+             * 2. Requires incoming cl->eve_ts > old_ann && <= cl->wav_ts,
+             *    so a bare late waveform for a real 0-AHI session still defers.
+             * 3. Requires overlapping annotation kind so a >2 s split AS10
+             *    {EVE} + {CSL} pair cannot supersede itself. */
+            bool old_has_eve = cJSON_GetObjectItemCaseSensitive(sources, "eve") != NULL;
+            bool old_has_csl = cJSON_GetObjectItemCaseSensitive(sources, "csl") != NULL;
+            bool superseded_empty_stub =
+                cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "import_ann_empty")) &&
+                cl->eve_ts >= 0 && old_ann >= 0 &&
+                old_ann < cl->eve_ts && cl->eve_ts <= cl->wav_ts &&
+                ((old_has_eve && cl->eve != NULL) || (old_has_csl && cl->csl != NULL));
             /* Not the same cohort — but a stored annotation-only session
              * may still contest a wave grafted onto another annotation.
              * Mirror the wave-alone rule so a bundled source cannot bypass
              * a pending claim: a proven shared mask interval contests
              * outright, STR silence contests inside the unproven window,
              * and a proven different interval exonerates. */
-            if (old_ann >= 0 && old_wave < 0 && cl->wav_ts >= old_ann &&
+            if (!superseded_empty_stub &&
+                old_ann >= 0 && old_wave < 0 && cl->wav_ts >= old_ann &&
                 (mask_pair == 1 ||
                  (mask_pair != 0 &&
                   (cl->wav_ts - old_ann <= IMP_UNCERTAIN_MS ||
@@ -4082,6 +4141,8 @@ static esp_err_t augment_sourced_session(const char *dir, const char *id,
         if (cl->csl) manifest_add_kind(mj, "csl");
         if (old_wave < 0 && cl->wav_ts >= 0)
             manifest_set_num(mj, "import_wave_dev_ms", (double)cl->wav_ts);
+        if (cl->wav_ts >= 0 || events_changed)
+            cJSON_DeleteItemFromObjectCaseSensitive(mj, "import_ann_empty");
         manifest_set_num(mj, "start_epoch_ms", (double)start_ntp);
         manifest_set_num(mj, "end_epoch_ms", (double)end_ntp);
         manifest_set_num(mj, "waveform_offset_ms", (double)(wav_ntp - start_ntp));
@@ -4365,6 +4426,11 @@ static esp_err_t commit_session(imp_work_t *w, const imp_cluster_t *cl,
         }
         if (cl->wav_ts >= 0)
             cJSON_AddNumberToObject(r, "import_wave_dev_ms", (double)cl->wav_ts);
+        /* Tag zero-event annotation-only stubs (aborted TherapyStart with no
+         * MaskOn) so find_import_match() does not mistake them for a contest
+         * against an immediately following TherapyStart + MaskOn session. */
+        if (ann_only && n_ev == 0)
+            cJSON_AddBoolToObject(r, "import_ann_empty", true);
         cJSON_AddNumberToObject(r, "stream_notifications", 0);
         cJSON_AddNumberToObject(r, "gap_events", 0);
         cJSON_AddNumberToObject(r, "gap_missing", 0);
@@ -4589,9 +4655,9 @@ static group_state_t group_state_check(const imp_group_t *g, uint64_t sig,
     const cJSON *k = cJSON_GetObjectItemCaseSensitive(j, "skipped");
     const cJSON *mv = cJSON_GetObjectItemCaseSensitive(j, "v");
     group_state_t st = GROUP_STATE_NEW;
-    /* v3: v2 cached AS10 groups that were rejected by an exact header==stem
-     * check — re-evaluate surviving groups once under IMP_CLUSTER_MS. */
-    if (cJSON_IsNumber(mv) && mv->valuedouble == 3.0 &&
+    /* v4: v3 cached groups wedged by aborted empty TherapyStart stubs or
+     * <60 s forward mask-bounces — re-evaluate surviving groups once. */
+    if (cJSON_IsNumber(mv) && mv->valuedouble == 4.0 &&
         cJSON_IsString(s) && s->valuestring && cJSON_IsNumber(e) &&
         cJSON_IsNumber(v) && v->valueint >= 0 &&
         (uint64_t)e->valuedouble == (uint64_t)import_epoch() &&
@@ -4611,7 +4677,7 @@ static void group_state_write(const imp_group_t *g, int seen, int skipped)
     group_state_path(g, path, sizeof(path));
     FILE *f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "{\"v\":3,\"sig\":\"%llx\",\"epoch\":%lu,\"seen\":%d,\"skipped\":%d}",
+    fprintf(f, "{\"v\":4,\"sig\":\"%llx\",\"epoch\":%lu,\"seen\":%d,\"skipped\":%d}",
             (unsigned long long)group_signature(g),
             (unsigned long)import_epoch(), seen, skipped);
     fclose(f);
@@ -5447,6 +5513,58 @@ typedef struct {
     bool retain_raw[IMP_MAX_SESSIONS];
 } imp_associations_t;
 
+static bool assoc_is_verified_pair(imp_assoc_t d)
+{
+    return d == IMP_ASSOC_SAME_SOURCE ||
+           d == IMP_ASSOC_NATIVE_INTERVAL ||
+           d == IMP_ASSOC_HEURISTIC;
+}
+
+/* Distinguishes two separate TherapyStart events from an AS10 >2 s split
+ * where one cluster holds only EVE and the other holds only CSL. */
+static bool ann_kinds_overlap(const imp_cluster_t *a, const imp_cluster_t *b)
+{
+    return (a->eve != NULL && b->eve != NULL) ||
+           (a->csl != NULL && b->csl != NULL);
+}
+
+/* True iff all present annotation files in `cl` parse cleanly and carry no
+ * events beyond "Recording starts" at onset 0 (aborted TherapyStart stub). */
+static bool ann_cluster_is_empty(const imp_cluster_t *cl)
+{
+    if (!cl->eve && !cl->csl) return false;
+    const imp_file_t *srcs[2] = { cl->eve, cl->csl };
+    for (int p = 0; p < 2; p++) {
+        if (!srcs[p]) continue;
+        bool csl = (p == 1);
+        imp_ev_list_t L = {0};
+        esp_err_t err = collect_tal(srcs[p]->path, &L, csl);
+        bool empty = (err == ESP_OK);
+        for (int k = 0; empty && k < L.n; k++) {
+            if (imp_event_name(L.ev[k].label, csl) != NULL ||
+                L.ev[k].onset_ms > 0 || L.ev[k].dur_ms > 0)
+                empty = false;
+        }
+        free(L.ev);
+        if (!empty) return false;
+    }
+    return true;
+}
+
+static void apply_assoc_drops(imp_associations_t *a, int n, uint32_t *drop_mask)
+{
+    for (int i = 0; i < n; i++) {
+        if (!drop_mask[i]) continue;
+        for (int j = 0; j < n; j++) {
+            if (!(drop_mask[i] & (1u << j))) continue;
+            a->decision[i][j] = IMP_ASSOC_INDEPENDENT;
+            a->claims[i]--;
+            a->claims[j]--;
+        }
+        drop_mask[i] = 0;
+    }
+}
+
 /* Compare the complete offered set before assigning anything. Conflicting
  * candidate ownership keeps every involved source staged. */
 static void associate_clusters(imp_cluster_t *clusters, int n,
@@ -5496,6 +5614,71 @@ static void associate_clusters(imp_cluster_t *clusters, int n,
             a->claims[j]++;
         }
     }
+
+    uint32_t drop_mask[IMP_MAX_SESSIONS] = {0};
+    int8_t empty_ann[IMP_MAX_SESSIONS];
+    memset(empty_ann, -1, sizeof(empty_ann));
+
+    /* Pass A — Forward mask-bounce interlock (<60 s, AS10 & AS11):
+     * Commit 59b2726 excluded backward waves (W1 < A2), but when two sessions
+     * occur back-to-back within IMP_MATCH_MS (A1 <= W1 < A2 <= W2), A1 still
+     * forward-claims W2 and wedges all four clusters. On one verified machine,
+     * A1 cannot leapfrog its own MaskOn W1 and a new TherapyStart A2 to own W2. */
+    for (int i1 = 0; i1 < n; i1++) {
+        if (clusters[i1].eve_ts < 0 || a->claims[i1] <= 1) continue;
+        for (int j2 = 0; j2 < n; j2++) {
+            if (!assoc_is_verified_pair((imp_assoc_t)a->decision[i1][j2]) ||
+                a->claims[j2] <= 1) continue;
+            bool leapfrogs = false;
+            for (int j1 = 0; j1 < n && !leapfrogs; j1++) {
+                if (!assoc_is_verified_pair((imp_assoc_t)a->decision[i1][j1]) ||
+                    clusters[j1].wav_ts >= clusters[j2].wav_ts) continue;
+                for (int i2 = 0; i2 < n; i2++) {
+                    if (!assoc_is_verified_pair((imp_assoc_t)a->decision[i2][j2])) continue;
+                    if (clusters[j1].wav_ts < clusters[i2].eve_ts &&
+                        clusters[i2].eve_ts <= clusters[j2].wav_ts &&
+                        ann_kinds_overlap(&clusters[i1], &clusters[i2])) {
+                        leapfrogs = true;
+                        break;
+                    }
+                }
+            }
+            if (leapfrogs) drop_mask[i1] |= (1u << j2);
+        }
+    }
+    apply_assoc_drops(a, n, drop_mask);
+
+    /* Pass B — Superseded empty TherapyStart stub (AS11 & AS10):
+     * ResMed machines sometimes write an aborted TherapyStart (EVE/CSL with
+     * only "Recording starts", zero events, no waveforms) seconds before the
+     * real TherapyStart + MaskOn, often in the same 1-minute STR bucket. When
+     * a strictly later overlapping-kind TherapyStart A2 (A1 < A2 <= W) on the
+     * same verified machine also claims W and A1 has zero events, A1 was
+     * superseded before MaskOn — drop (A1, W) so A2 + W pair uniquely.
+     * Event-bearing A1 stays contested to preserve arrival-order safety. */
+    for (int j = 0; j < n; j++) {
+        if (clusters[j].wav_ts < 0 || a->claims[j] <= 1) continue;
+        for (int i1 = 0; i1 < n; i1++) {
+            if (!assoc_is_verified_pair((imp_assoc_t)a->decision[i1][j])) continue;
+            bool superseded = false;
+            for (int i2 = 0; i2 < n; i2++) {
+                if (!assoc_is_verified_pair((imp_assoc_t)a->decision[i2][j])) continue;
+                if (clusters[i1].eve_ts < clusters[i2].eve_ts &&
+                    clusters[i2].eve_ts <= clusters[j].wav_ts &&
+                    ann_kinds_overlap(&clusters[i1], &clusters[i2])) {
+                    superseded = true;
+                    break;
+                }
+            }
+            if (!superseded) continue;
+            if (empty_ann[i1] < 0)
+                empty_ann[i1] = ann_cluster_is_empty(&clusters[i1]) ? 1 : 0;
+            if (empty_ann[i1] == 1)
+                drop_mask[i1] |= (1u << j);
+        }
+    }
+    apply_assoc_drops(a, n, drop_mask);
+
     for (int i = 0; i < n; i++) {
         if (clusters[i].eve_ts < 0) continue;
         for (int j = 0; j < n; j++) {

@@ -4327,6 +4327,265 @@ static void phase_as10_timestamp_skew(void)
     printf("AS10 timestamp skew & clustering OK (%d checks)\n", g_checks);
 }
 
+static void fx_write_empty_ann_pair(const char *dir, const char *prefix,
+                                    int y, int mo, int d, int h, int mi, int s,
+                                    bool write_eve, bool write_csl)
+{
+    static const char s0[] = "+0\x15" "0\x14" "Recording starts\x14\x00";
+    const char *const anns[] = { s0 };
+    const int lens[] = { (int)sizeof(s0) - 1 };
+    char p[700];
+    mkpath(dir);
+    if (write_eve) {
+        snprintf(p, sizeof(p), "%s/%s_EVE.edf", dir, prefix);
+        fx_write_real_ann(p, y, mo, d, h, mi, s, anns, lens, 1);
+    }
+    if (write_csl) {
+        snprintf(p, sizeof(p), "%s/%s_CSL.edf", dir, prefix);
+        fx_write_real_ann(p, y, mo, d, h, mi, s, anns, lens, 1);
+    }
+}
+
+/* Aborted empty TherapyStart stubs, <60 s forward bounces, and v4 state. */
+static void phase_aborted_stub_and_bounce(void)
+{
+    char dir[300], p0[700], p1[700], mp0[700], mp1[700];
+    snprintf(dir, sizeof(dir), "%s/%s", DATALOG_DAY, DAY);
+    snprintf(mp0, sizeof(mp0), "%s/%s/20240115_221000_session.json",
+             SD_STREAMS_DIR, DAY);
+    snprintf(mp1, sizeof(mp1), "%s/%s/20240115_221002_session.json",
+             SD_STREAMS_DIR, DAY);
+    int units;
+    edf_import_ctx_t *c;
+    edf_import_unit_t t;
+    cJSON *m;
+
+    /* 1. AS11 aborted empty stub (+2 s) + real session (20261130 pattern),
+     *    first without STR.EDF, then with same-minute STR.EDF. */
+    for (int with_str = 0; with_str < 2; with_str++) {
+        fresh_tree();
+        if (with_str) fixture_mask_2210("22199999999", "AS11");
+        build_session_dir(dir, "20240115_221009", "20240115_221002", true,
+                          2024, 1, 15);
+        fx_write_empty_ann_pair(dir, "20240115_221000", 2024, 1, 15, 22, 10, 0,
+                                true, true);
+        c = edf_import_ctx_create();
+        t = drain(c, &units);
+        edf_import_ctx_destroy(c);
+        CHECK(t.sessions_imported == 2 && t.deferred_association == 0 &&
+              t.deferred_conflict == 0 && t.files_consumed == 7 &&
+              file_exists(mp0) && file_exists(mp1),
+              "aborted empty stub + real session both import cleanly");
+        m = parse_json_file(mp0);
+        CHECK(m && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "import_ann_empty")) &&
+              cJSON_GetObjectItemCaseSensitive(m, "brp_samples")->valueint == 0,
+              "aborted stub manifest marked empty with zero waveform samples");
+        cJSON_Delete(m);
+        m = parse_json_file(mp1);
+        CHECK(m && !cJSON_GetObjectItemCaseSensitive(m, "import_ann_empty") &&
+              cJSON_GetObjectItemCaseSensitive(m, "brp_samples")->valueint == 75 &&
+              cJSON_GetObjectItemCaseSensitive(m, "waveform_offset_ms")->valueint == 7000,
+              "real session owns waveforms and expected MaskOn offset");
+        cJSON_Delete(m);
+        snprintf(p0, sizeof(p0), "%s/%s/20240115_221002_events.snt",
+                 SD_STREAMS_DIR, DAY);
+        char *ev = read_text(p0);
+        CHECK(ev && strstr(ev, "ObstructiveApneaEnd"),
+              "real session preserves respiratory events");
+        free(ev);
+    }
+
+    /* 2. Double empty stubs + wave (15 s gap, 20261127 pattern). */
+    fresh_tree();
+    build_session_dir(dir, "20240115_221018", "20240115_221015", true,
+                      2024, 1, 15);
+    fx_write_empty_ann_pair(dir, "20240115_221000", 2024, 1, 15, 22, 10, 0,
+                            true, true);
+    fx_write_empty_ann_pair(dir, "20240115_221015", 2024, 1, 15, 22, 10, 15,
+                            true, true);
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    snprintf(p0, sizeof(p0), "%s/%s/20240115_221015_session.json",
+             SD_STREAMS_DIR, DAY);
+    m = parse_json_file(p0);
+    CHECK(t.sessions_imported == 2 && t.deferred_association == 0 && m &&
+          cJSON_GetObjectItemCaseSensitive(m, "brp_samples")->valueint == 75 &&
+          !cJSON_GetObjectItemCaseSensitive(m, "import_ann_empty"),
+          "double empty stubs assign waveforms to the latest start");
+    cJSON_Delete(m);
+
+    /* 3. Staggered arrival: committed empty stub still blocks a bare late
+     *    waveform (no new TherapyStart), but permits a bundled TherapyStart+wave. */
+    fresh_tree();
+    fx_write_empty_ann_pair(dir, "20240115_221000", 2024, 1, 15, 22, 10, 0,
+                            true, true);
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    m = parse_json_file(mp0);
+    CHECK(t.sessions_imported == 1 && m &&
+          cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "import_ann_empty")),
+          "standalone empty stub commits with import_ann_empty");
+    cJSON_Delete(m);
+
+    build_session_dir(dir, "20240115_221009", "20240115_221002", true,
+                      2024, 1, 15);
+    remove_fixture_kind(dir, "20240115_221002", "EVE");
+    remove_fixture_kind(dir, "20240115_221002", "CSL");
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    snprintf(p0, sizeof(p0), "%s/20240115_221009_BRP.edf", dir);
+    CHECK(t.sessions_imported == 0 && t.deferred_conflict > 0 && file_exists(p0),
+          "bare late waveform after empty stub still defers conflict");
+
+    build_session_dir(dir, "20240115_221009", "20240115_221002", true,
+                      2024, 1, 15);
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    m = parse_json_file(mp1);
+    CHECK(t.sessions_imported == 1 && t.deferred_conflict == 0 &&
+          !file_exists(p0) && m &&
+          cJSON_GetObjectItemCaseSensitive(m, "brp_samples")->valueint == 75,
+          "bundled newer TherapyStart+wave supersedes prior empty stub");
+    cJSON_Delete(m);
+
+    /* 4. AS10 disjoint {EVE} + {CSL} (>2 s split) must NOT supersede. */
+    fresh_tree();
+    build_session_dir(dir, "20240115_221008", "20240115_221003", true,
+                      2024, 1, 15);
+    remove_fixture_kind(dir, "20240115_221003", "EVE");
+    fx_write_empty_ann_pair(dir, "20240115_221003", 2024, 1, 15, 22, 10, 3,
+                            false, true);
+    fx_write_empty_ann_pair(dir, "20240115_221000", 2024, 1, 15, 22, 10, 0,
+                            true, false);
+    snprintf(p0, sizeof(p0), "%s/20240115_221008_SA2.edf", dir);
+    snprintf(p1, sizeof(p1), "%s/20240115_221008_SAD.edf", dir);
+    CHECK(rename(p0, p1) == 0, "rename AS10 SA2 to SAD for disjoint split test");
+    set_fixture_recording_id(dir, "SRN=22161122334 MID=24 VID=1");
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    snprintf(p0, sizeof(p0), "%s/20240115_221008_BRP.edf", dir);
+    CHECK(t.sessions_imported == 0 && t.deferred_association > 0 && file_exists(p0),
+          "AS10 disjoint EVE and CSL >2s apart never supersede");
+
+    /* 5. AS10 aborted empty stub + real session with header skew and +1 s wave split. */
+    fresh_tree();
+    build_session_dir(dir, "20240115_221009", "20240115_221002", true,
+                      2024, 1, 15);
+    snprintf(p0, sizeof(p0), "%s/20240115_221009_BRP.edf", dir);
+    snprintf(p1, sizeof(p1), "%s/20240115_221008_BRP.edf", dir);
+    CHECK(rename(p0, p1) == 0, "split AS10 BRP 1s before PLD/SAD");
+    snprintf(p0, sizeof(p0), "%s/20240115_221009_SA2.edf", dir);
+    snprintf(p1, sizeof(p1), "%s/20240115_221009_SAD.edf", dir);
+    CHECK(rename(p0, p1) == 0, "use AS10 SAD name with empty stub");
+    fx_write_empty_ann_pair(dir, "20240115_221000", 2024, 1, 15, 22, 10, 0,
+                            true, true);
+    set_fixture_recording_id(dir, "SRN=22161122334 MID=24 VID=1");
+    snprintf(p0, sizeof(p0), "%s/20240115_221000_EVE.edf", dir);
+    fx_set_edf_start_time(p0, 22, 10, 1);
+    snprintf(p0, sizeof(p0), "%s/20240115_221000_CSL.edf", dir);
+    fx_set_edf_start_time(p0, 22, 10, 2);
+    snprintf(p0, sizeof(p0), "%s/20240115_221002_EVE.edf", dir);
+    fx_set_edf_start_time(p0, 22, 10, 3);
+    snprintf(p0, sizeof(p0), "%s/20240115_221002_CSL.edf", dir);
+    fx_set_edf_start_time(p0, 22, 10, 4);
+    snprintf(p0, sizeof(p0), "%s/20240115_221008_BRP.edf", dir);
+    fx_set_edf_start_time(p0, 22, 10, 9);
+    snprintf(p0, sizeof(p0), "%s/20240115_221009_PLD.edf", dir);
+    fx_set_edf_start_time(p0, 22, 10, 10);
+    snprintf(p0, sizeof(p0), "%s/20240115_221009_SAD.edf", dir);
+    fx_set_edf_start_time(p0, 22, 10, 11);
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    m = parse_json_file(mp1);
+    CHECK(t.sessions_imported == 2 && t.deferred_association == 0 &&
+          t.deferred_identity == 0 && t.files_consumed == 7 && m &&
+          !strcmp(cJSON_GetObjectItemCaseSensitive(m, "source_device_family")->valuestring, "AS10") &&
+          cJSON_GetObjectItemCaseSensitive(m, "brp_samples")->valueint == 75,
+          "AS10 aborted empty stub + real split session import cleanly");
+    cJSON_Delete(m);
+
+    /* 6. Forward mask-bounce interlock within <60 s (W2 - A1 = 52 s). */
+    fresh_tree();
+    build_session_dir(dir, "20240115_221006", "20240115_221000", true,
+                      2024, 1, 15);
+    build_session_dir(dir, "20240115_221052", "20240115_221045", true,
+                      2024, 1, 15);
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    snprintf(p0, sizeof(p0), "%s/%s/20240115_221045_session.json",
+             SD_STREAMS_DIR, DAY);
+    m = parse_json_file(mp0);
+    cJSON *m2 = parse_json_file(p0);
+    CHECK(t.sessions_imported == 2 && t.deferred_association == 0 && m && m2 &&
+          !strcmp(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(m, "import_sources"), "brp")->valuestring, "20240115_221006") &&
+          !strcmp(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(m2, "import_sources"), "brp")->valuestring, "20240115_221052"),
+          "forward mask-bounce within 60s resolves both sessions unambiguously");
+    cJSON_Delete(m);
+    cJSON_Delete(m2);
+
+    /* 7. Two-pass cluster_files() prevents stealing 221002_CSL into 221000_EVE. */
+    fresh_tree();
+    build_session_dir(dir, "20240115_221009", "20240115_221002", true,
+                      2024, 1, 15);
+    fx_write_empty_ann_pair(dir, "20240115_221000", 2024, 1, 15, 22, 10, 0,
+                            true, false);
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    m = parse_json_file(mp0);
+    m2 = parse_json_file(mp1);
+    const cJSON *s0 = m ? cJSON_GetObjectItemCaseSensitive(m, "import_sources") : NULL;
+    const cJSON *s1 = m2 ? cJSON_GetObjectItemCaseSensitive(m2, "import_sources") : NULL;
+    CHECK(t.sessions_imported == 2 && t.deferred_association == 0 && s0 && s1 &&
+          cJSON_GetObjectItemCaseSensitive(s0, "eve") &&
+          !cJSON_GetObjectItemCaseSensitive(s0, "csl") &&
+          !strcmp(cJSON_GetObjectItemCaseSensitive(s1, "eve")->valuestring, "20240115_221002") &&
+          !strcmp(cJSON_GetObjectItemCaseSensitive(s1, "csl")->valuestring, "20240115_221002") &&
+          !strcmp(cJSON_GetObjectItemCaseSensitive(s1, "brp")->valuestring, "20240115_221009"),
+          "two-pass cluster_files prevents fuzzy CSL theft across +2s sessions");
+    cJSON_Delete(m);
+    cJSON_Delete(m2);
+
+    /* 8. Stale v3 .import_state marker re-evaluates after upgrade to v4. */
+    fresh_tree();
+    build_session_dir(dir, "20240115_221009", "20240115_221002", true,
+                      2024, 1, 15);
+    fx_write_empty_ann_pair(dir, "20240115_221000", 2024, 1, 15, 22, 10, 0,
+                            true, true);
+    uint64_t sig = fx_dir_signature(dir);
+    unsigned long epoch = 1;
+    snprintf(p0, sizeof(p0), "%s/.import_epoch", IMPORT_DIR);
+    cJSON *ej = parse_json_file(p0);
+    if (ej) {
+        const cJSON *ev = cJSON_GetObjectItemCaseSensitive(ej, "epoch");
+        if (cJSON_IsNumber(ev) && ev->valuedouble > 0)
+            epoch = (unsigned long)ev->valuedouble;
+        cJSON_Delete(ej);
+    }
+    snprintf(p0, sizeof(p0), "%s/.import_state", dir);
+    FILE *sf = fopen(p0, "w");
+    CHECK(sf != NULL, "write synthetic v3 .import_state");
+    if (sf) {
+        fprintf(sf, "{\"v\":3,\"sig\":\"%llx\",\"epoch\":%lu,\"seen\":2,\"skipped\":3}",
+                (unsigned long long)sig, epoch);
+        fclose(sf);
+    }
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    CHECK(t.sessions_imported == 2 && !file_exists(p0),
+          "v3 .import_state re-evaluates and drains cleanly under v4");
+
+    printf("Aborted stub & bounce association OK (%d checks)\n", g_checks);
+}
+
 int main(void)
 {
     setenv("TZ", "UTC", 1);
@@ -4345,6 +4604,7 @@ int main(void)
         phase_grouping_capacity();
         phase_stale_part_does_not_block();
         phase_as10_timestamp_skew();
+        phase_aborted_stub_and_bounce();
         rmtree(SD_MOUNT_POINT);
         printf("edf_import_test: %d checks, %d failures\n", g_checks, g_fail);
         return g_fail ? 1 : 0;
@@ -4377,6 +4637,7 @@ int main(void)
     phase_stale_part_does_not_block();
     phase_stub_write_failure();
     phase_as10_timestamp_skew();
+    phase_aborted_stub_and_bounce();
 
     rmtree(SD_MOUNT_POINT);
     printf("edf_import_test: %d checks, %d failures\n", g_checks, g_fail);
