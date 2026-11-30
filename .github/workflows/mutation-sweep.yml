@@ -28,8 +28,18 @@ permissions:
 
 jobs:
   sweep:
+    # SPLIT INTO SHARDS. With the v4.0 host tests in the map one job no longer finishes:
+    # measured on a fork, a single job was cancelled at 30 and again at 60 minutes with 22
+    # files done and no verdict. Each shard takes every 6th file of the sorted list, so the
+    # six cover the list once between them, and each reports against its own files'
+    # inventory entries. fail-fast is off: one shard's VOID must not hide the others' logs.
+    name: sweep (shard ${{ matrix.shard }} of 6)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
 
@@ -60,12 +70,12 @@ jobs:
               sudo rm -f "$f"
           done
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends libcjson-dev libmbedtls-dev
+          sudo apt-get install -y --no-install-recommends libcjson-dev libmbedtls-dev zlib1g-dev
 
       - name: Sweep
         run: |
           set -o pipefail
-          python3 scripts/mutate_host.py --all 2>&1 | tee mutation-sweep.log
+          python3 scripts/mutate_host.py --all --shard ${{ matrix.shard }}/6 2>&1 | tee mutation-sweep.log
 
       - name: Check the run actually measured something
         # THE ONLY FAILING CONDITION. A survivor count is a report; a VOID is not.
@@ -99,7 +109,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "### Mutation sweep (advisory)"
+            echo "### Mutation sweep (advisory), shard ${{ matrix.shard }} of 6"
             echo '```'
             grep -E '^SCOPE|^INVENTORY|^ *[+-] (NEW|was here)|^ *not seen|unasserted survivor\(s\)|^ *canary|^ *killed ' mutation-sweep.log || true
             echo '```'
@@ -112,6 +122,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mutation-sweep-log
+          name: mutation-sweep-log-${{ matrix.shard }}
           path: mutation-sweep.log
           retention-days: 30
