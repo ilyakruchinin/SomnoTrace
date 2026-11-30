@@ -14,25 +14,101 @@
 #
 # Format:  <path>:<line>:<operator>      # the line as it stands today
 
-components/uploader/upload_stage.c:110:relational:>→>= # if (al + bl + 2 > n) return false;
-components/uploader/upload_stage.c:120:relational:<=→< # if (size <= 0 || size > 16 * 1024) { fclose(f); return NULL; }
-components/uploader/upload_stage.c:158:relational:>→>= # while (*pp && strcmp((*pp)->day, u->day) > 0)
-main/edf_annotations.c:65:relational:<→<=            # for (size_t i = 0; i + 1 < count; i++) {   (moved into sort_and_dedup_events)
+components/uploader/upload_stage.c:111:relational:>→>= # if (al + bl + 2 > n) return false;
+components/uploader/upload_stage.c:121:relational:<=→< # if (size <= 0 || size > 16 * 1024) { fclose(f); return NULL; }
+components/uploader/upload_stage.c:159:relational:>→>= # while (*pp && strcmp((*pp)->day, u->day) > 0)
+components/uploader/upload_stage.c:168:equality:==→!= # if (*pp == u) {
+main/bridge_indicator.c:29:logical:&&→||             # if (!paired && (s->paired || s->connected)) {
+main/edf_annotations.c:65:relational:<→<=            # for (size_t i = 0; i + 1 < count; i++) {
 main/edf_annotations.c:69:relational:<→<=            # before = strcmp(ev[j].label, ev[i].label) < 0;
-#   Swapping two events that compare equal reorders entries identical in BOTH sorted keys
-#   (onset and label) and differing at most in dur_sec. The dedup keeps one of them either
-#   way, so which survives is currently unspecified rather than wrong. Asserting it would
-#   pin an arbitrary choice; making it defined needs a decision about whether a repeated
-#   event's longer or shorter duration should win, which is not this change's to make.
-main/edf_annotations.c:105:arithmetic:*→/            # snt_event_t *ev_list = malloc(capacity * sizeof(snt_event_t));
-main/edf_annotations.c:120:logical:&&→||             # if (data_id && cJSON_IsString(data_id)) {
-main/edf_gen.c:45:logical:&&→||                      # if (j && cJSON_IsString(j)) srn = j->valuestring;
-main/edf_gen.c:245:relational:<→<=                   # if (zle_ntp > 0 && zle_ntp > start_epoch_ms && zle_ntp < end_epoch_ms)
-main/edf_gen.c:258:relational:>→>=                   # if (zle_ntp > 0) {
-main/edf_gen.c:269:relational:>→>=                   # if (maskon_as11 > 0) {
-main/edf_gen.c:271:relational:<→<=                   # if (maskon_ntp > start_epoch_ms && maskon_ntp < end_epoch_ms) {
-main/edf_gen.c:309:relational:<=→<                   # if (end_ntp <= 0) {
-main/edf_gen.c:311:relational:>→>=                   # if (maskoff_as11 > 0) {
-main/edf_gen.c:316:relational:>→>=                   # if (end_ntp > 0) {
-main/edf_gen.c:317:relational:<=→<                   # if (end_ntp > maskon_start_ms && end_ntp <= end_epoch_ms) {
-main/edf_gen.c:369:relational:<→<=                   # if (brp_samples < 1500) {       /* < one 60 s record at 25 Hz */
+main/edf_annotations.c:122:logical:&&→||             # if (data_id && cJSON_IsString(data_id)) {
+main/edf_annotations.c:125:logical:&&→||             # if (events && cJSON_IsArray(events)) {
+main/edf_annotations.c:127:relational:<→<=           # for (int i = 0; i < n; i++) {
+main/edf_annotations.c:131:logical:||→&&             # if (!label_j || !cJSON_IsString(label_j)) continue;
+main/edf_annotations.c:136:logical:||→&&             # if (!rt_j || !cJSON_IsString(rt_j)) continue;
+main/edf_annotations.c:139:relational:<→<=           # if (as11_ts_ms < 0) continue;
+main/edf_annotations.c:145:logical:&&→||             # if (bd_j && cJSON_IsNumber(bd_j)) {
+main/edf_annotations.c:147:relational:<→<=           # if (backdate_sec < 0) backdate_sec = 0;
+main/edf_annotations.c:153:logical:&&→||             # if (dur_j && cJSON_IsNumber(dur_j)) {
+main/edf_annotations.c:155:relational:<→<=           # if (dur_sec < 0) dur_sec = 0;
+main/edf_annotations.c:159:arithmetic:+→-            # int64_t event_ntp_ms = as11_ts_ms + clock_drift_ms - (backdate_sec * 1
+main/edf_annotations.c:161:relational:<→<=           # if (onset_sec < 0) onset_sec = 0;
+main/edf_gen.c:47:logical:&&→||                      # if (j && cJSON_IsString(j)) srn = j->valuestring;
+main/edf_gen.c:83:equality:!=→==                     # if (!root) return errno != ENOENT;
+main/edf_gen.c:86:equality:!=→==                     # while ((day = readdir(root)) != NULL && !found) {
+main/edf_gen.c:87:equality:==→!=                     # if (day->d_name[0] == '.') continue;
+main/edf_gen.c:115:equality:==→!=                    # if (str_stat != 0 && str_errno == ENOENT && !exported_datalog_exists()
+main/edf_gen.c:139:logical:&&→||                     # bool match = cJSON_IsString(existing) && existing->valuestring &&
+main/edf_gen.c:140:logical:&&→||                     # cJSON_IsString(expected) && expected->valuestring &&
+main/edf_gen.c:141:logical:&&→||                     # !strcmp(existing->valuestring, expected->valuestring) &&
+main/edf_gen.c:155:relational:<=→<                   # if (size <= 0 || size > 65536 || fseek(f, 0, SEEK_SET) != 0) {
+main/edf_header.c:86:relational:<→<=                 # if (n < 0 || (size_t)n >= backup_len) { errno = ENAMETOOLONG; return -
+main/edf_header.c:106:relational:<→<=                # if (written < 0 || (size_t)written >= tmp_path_len) {
+main/edf_header.c:147:equality:!=→==                 # if (rename(backup, path) != 0)
+main/edf_header.c:168:logical:||→&&                  # if (!path || !out) return ESP_ERR_INVALID_ARG;
+main/edf_import.c:95:relational:>→>=                 # return p || sz > 4096 ? p : malloc(sz);
+main/edf_import.c:99:relational:>→>=                 # if (n && sz > SIZE_MAX / n) return NULL;
+main/edf_import.c:101:relational:>→>=                # return p || n * sz > 4096 ? p : calloc(n, sz);
+main/edf_import.c:106:relational:>→>=                # return r || sz > 4096 ? r : realloc(p, sz);
+main/edf_import.c:160:relational:>=→>                # const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+main/edf_import.c:162:arithmetic:+→-                 # const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) /
+main/edf_import.c:211:relational:<→<=                # if (n < 0 || (size_t)n >= backup_len) { errno = ENAMETOOLONG; return -
+main/edf_import.c:215:equality:==→!=                 # if (stat(dst, &st) == 0) {
+main/edf_summary.c:89:relational:>=→>                # if (shift >= 64) break;
+main/edf_summary.c:107:relational:>→>=               # (pos - tag_start == 10 && buf[pos - 1] > 1) ||
+main/edf_summary.c:108:relational:>→>=               # (tag >> 3) > 0x1fffffff) return -1;
+main/edf_summary.c:118:arithmetic:+→-                # f.data = buf + tag_start;
+main/edf_summary.c:123:relational:>→>=               # (vpos - pos == 10 && buf[vpos - 1] > 1)) return -1;
+main/edf_summary.c:124:arithmetic:-→+                # f.len = vpos - pos;
+main/edf_summary.c:140:relational:>→>=               # (lpos - pos == 10 && buf[lpos - 1] > 1)) return -1;
+main/edf_summary.c:169:logical:||→&&                 # if (!f || !f->data) return 0;
+main/edf_summary.c:171:relational:>→>=               # return (int64_t)pb_decode_varint(f->data, f->len > 0 ? f->len : 10, &p
+main/edf_waveform.c:124:relational:<=→<              # if (!events_snt_path || !out || max_windows <= 0) return 0;
+main/edf_waveform.c:143:relational:<→<=              # for (int i = 0; i < n; i++) {
+main/edf_waveform.c:147:logical:||→&&                # if (!val || !cJSON_IsNumber(val)) continue;
+main/sb_proto.c:99:arithmetic:-→+                    # const uint32_t produced = dst_len - zs.avail_out;
+main/sb_proto.c:128:equality:!=→==                   # if (st != TINFL_STATUS_DONE || out != dst_len || in != src_len)
+main/sb_proto.c:132:equality:==→!=                   # return st == TINFL_STATUS_DONE && out == dst_len && in == src_len;
+main/sb_proto.c:155:logical:&&→||                    # if (day && day_cap) day[0] = '\0';
+main/sb_proto.c:165:relational:<→<=                  # for (; *p && n + 1 < sizeof(norm); p++)
+main/sb_root_ledger.c:34:logical:||→&&               # if (!cJSON_IsObject(root) || !key || !key[0]) return NULL;
+main/sb_root_ledger.c:48:logical:||→&&               # if (!cJSON_IsObject(root) || !key || !key[0] || !size || !size[0] ||
+main/sdcard_api_core.c:46:relational:<→<=            # if (c == '\\' || (c != '\0' && (c < 0x20 || c == 0x7f))) {
+main/sdcard_api_core.c:66:relational:>→>=            # while (root_len > 1 && root[root_len - 1] == '/') {
+main/sdcard_api_core.c:72:relational:>=→>            # if (root_len + sep + rel_len >= out_cap) return false;
+main/sdcard_api_core.c:102:relational:<→<=           # if (c < 0x20) {
+main/sdcard_api_core.c:152:relational:>=→>           # if (ws->count >= WALK_MAX_QUEUED_DIRS) return 0;
+main/sdcard_api_core.c:154:arithmetic:*→/            # size_t next_cap = ws->cap ? ws->cap * 2 : 16;
+main/sdcard_api_core.c:155:relational:>→>=           # if (next_cap > WALK_MAX_QUEUED_DIRS) next_cap = WALK_MAX_QUEUED_DIRS;
+main/settings_provenance.c:40:relational:<=→<        # if (len <= 0 || len > 32768 || fseek(f, 0, SEEK_SET) != 0) {
+main/settings_provenance.c:46:relational:<=→<        # if (!buf && len <= 1024) buf = malloc((size_t)len + 1);
+main/settings_provenance.c:72:logical:&&→||          # if (cJSON_IsString(item) && item->valuestring &&
+main/settings_provenance.c:73:relational:<→<=        # strcmp(id, item->valuestring) < 0) break;
+main/settings_provenance.c:105:logical:||→&&         # if (!expected || !cJSON_IsString(device_family) || !device_family->val
+main/settings_provenance.c:112:relational:<→<=       # if (n < 0 || (size_t)n >= sizeof(path)) {
+main/settings_resolver.c:30:relational:<→<=          # for (int i = 0; i < 8; i++) {
+main/source_store.c:63:equality:==→!=                # return s_store_mutex && xSemaphoreTake(s_store_mutex, portMAX_DELAY) =
+main/source_store.c:89:arithmetic:*→/                # (uint64_t)lane * 0x9e3779b97f4a7c15ULL;
+main/source_store.c:90:relational:<→<=               # for (size_t i = 0; i < len; i++) {
+main/source_store.c:123:relational:>→>=              # if (!s || !s[0] || strlen(s) > 96) return false;
+main/source_store.c:126:relational:<=→<              # if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+main/source_store.c:127:relational:<=→<              # (*p >= '0' && *p <= '9') || *p == '-' || *p == '_' || *p == '.'))
+main/source_store.c:136:relational:<→<=              # return n > 0 && (size_t)n < cap ? 0 : -1;
+main/source_store.c:144:relational:<→<=              # return n > 0 && (size_t)n < cap ? 0 : -1;
+main/source_store.c:155:relational:<→<=              # if (n < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return ESP_FAIL;
+main/source_store.c:158:relational:>→>=              # size_t got = n > 0 ? fread(buf, 1, (size_t)n, f) : 0;
+main/source_store.c:173:relational:<→<=              # if (n < 0 || (size_t)n >= sizeof(tmp)) return ESP_ERR_INVALID_ARG;
+main/tx_log.c:49:arithmetic:+→-                      # #define TX_MAX_RECORD (TX_HDR_LEN + TX_LOG_ID_MAX + TX_LOG_PAYLOAD_MAX
+main/tx_log.c:64:relational:<=→<                     # if (s_fault_countdown <= 0) return false;
+main/tx_log.c:74:relational:>→>=                     # if (s_alloc_fault_countdown > 0 && --s_alloc_fault_countdown == 0)
+main/tx_log.c:89:relational:<→<=                     # for (int k = 0; k < 8; k++)
+main/tx_log.c:95:relational:<→<=                     # static void put_u32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i
+main/tx_log.c:96:relational:<→<=                     # static void put_u64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i
+main/tx_log.c:108:arithmetic:+→-                     # char id[TX_LOG_ID_MAX + 1];
+main/tx_log.c:120:relational:<→<=                    # if (avail < TX_HDR_LEN) return REC_INCOMPLETE;
+main/tx_log.c:124:relational:>→>=                    # if (id_len == 0 || id_len > TX_LOG_ID_MAX || plen > TX_LOG_PAYLOAD_MAX
+main/tx_log.c:162:arithmetic:+→-                     # typedef struct { char id[TX_LOG_ID_MAX + 1]; tx_state_t state; } id_st
+main/ws_clients.c:49:relational:<→<=                 # if (!clients || !server || fd < 0 || !added || !evicted ||
+main/ws_clients.c:79:logical:||→&&                   # if (!clients || !client) return false;
+main/ws_clients.c:88:logical:||→&&                   # if (!clients || !client) return false;
+main/ws_clients.c:97:logical:&&→||                   # if (clients && server) clients->stopping_server = server;

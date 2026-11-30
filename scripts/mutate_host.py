@@ -308,8 +308,17 @@ def sanitizer_flags() -> list[str]:
 SANITIZE = sanitizer_flags()
 
 
-# The same test run_host_tests.sh applies before it builds sb_ble_test.
-ZLIB = os.path.isfile("/usr/include/zlib.h")
+def find_zlib() -> str | None:
+    """Path to zlib.h when installed, else None (mirrors run_host_tests.sh)."""
+    for d in ("/usr/include", "/usr/local/include"):
+        h = os.path.join(d, "zlib.h")
+        if os.path.isfile(h):
+            return h
+    return None
+
+
+ZLIB_HDR = find_zlib()
+ZLIB = ZLIB_HDR is not None
 
 
 def sources_for(test: str) -> list[str] | None:
@@ -382,12 +391,30 @@ def run(exe: str, env_tz: str = "UTC") -> bool:
         return False          # a hung mutant is killed, not survived
 
 
-def suite_passes(outdir: str) -> tuple[bool, str]:
-    for t in TESTS:
+def tests_for(path: str) -> list[str] | None:
+    """Host tests that link or #include `path`, or None to run all tests.
+
+    Headers can be #included transitively by tests that do not name them in TESTS,
+    so headers fail closed and run the whole suite. For .c files (none of which
+    #include another .c under main/ or components/), only tests naming the file
+    (directly, with '#', or with '~') can observe a mutation to it."""
+    abs_p = os.path.abspath(path if os.path.isabs(path) else os.path.join(ROOT, path))
+    if abs_p.endswith(".h"):
+        return None
+    matched = [
+        t for t in TESTS
+        if any(os.path.abspath(os.path.join(ROOT, target_path(s))) == abs_p
+               for s in TESTS[t] if s not in ("@cjson", "@zlib"))
+    ]
+    return matched or None
+
+
+def suite_passes(outdir: str, tests: list[str] | None = None) -> tuple[bool, str]:
+    for t in (TESTS if tests is None else tests):
         exe = build(t, outdir)
         if exe is None:
             if sources_for(t) is None:
-                continue      # cJSON absent — that test is skipped, not failed
+                continue      # missing optional dependency — skipped, not failed
             return False, f"{t}: build failed"
         if not run(exe):
             return False, f"{t}: failed"
@@ -639,6 +666,30 @@ def self_test() -> int:
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
+    eq("measured skips @cjson", measured("@cjson"), False)
+    eq("measured skips @zlib", measured("@zlib"), False)
+    eq("measured skips ~ helper", measured("~main/source_store.c"), False)
+    eq("measured keeps # include", measured("#main/edf_gen.c"), True)
+    eq("measured keeps normal .c", measured("main/sb_proto.c"), True)
+
+    sample = [f"f{i}.c" for i in range(7)]
+    shards = [shard_targets(sample, f"{k}/3")[0] for k in range(1, 4)]
+    eq("shards cover 7 items cleanly", sorted(sum(shards, [])), sorted(sample))
+    eq("shards are disjoint", len(sum(shards, [])), len(sample))
+    for bad in ("0/3", "4/3", "1/2/3", "5/6"):
+        seq = sample[:4] if bad == "5/6" else sample
+        raised = False
+        try:
+            shard_targets(seq, bad)
+        except ValueError:
+            raised = True
+        eq(f"shard_targets rejects {bad}", raised, True)
+
+    eq("tests_for ws_clients.c", tests_for("main/ws_clients.c"), ["ws_clients_test"])
+    eq("tests_for source_store.c", set(tests_for("main/source_store.c") or []),
+       {"source_store_test", "edf_import_test", "edf_roundtrip_test"})
+    eq("tests_for header fails closed", tests_for("main/edf_data_dict.h"), None)
+
     for f in fails:
         print(f"  FAIL {f}")
     print(f"mutate_host self-test: {'PASS' if not fails else str(len(fails)) + ' FAILED'}")
@@ -708,6 +759,7 @@ def mutate_file(path: str, outdir: str, reach: dict | None, limit: int, equivs: 
     backup = path + ".mutbak"
     shutil.copy(path, backup)
     lines = open(path, encoding="utf-8").readlines()
+    rel_tests = tests_for(path)
     res = {"file": rel, "killed": 0, "stillborn": 0, "unasserted": [], "unreached": [],
            "equivalent": 0, "canary": None, "generated": 0, "reach_unknown": False}
     try:
@@ -722,7 +774,7 @@ def mutate_file(path: str, outdir: str, reach: dict | None, limit: int, equivs: 
             return res
         ln, fname, body = c
         apply(path, body, "")
-        ok, _ = suite_passes(outdir)
+        ok, _ = suite_passes(outdir, rel_tests)
         shutil.copy(backup, path)
         res["canary"] = {"fn": fname, "line": ln, "survived": ok}
         if ok:
@@ -748,7 +800,7 @@ def mutate_file(path: str, outdir: str, reach: dict | None, limit: int, equivs: 
                 res["unreached"].append((ln, op, orig.strip()[:70]))
                 continue
             apply_line(path, ln, orig, mut)
-            ok, why = suite_passes(outdir)
+            ok, why = suite_passes(outdir, rel_tests)
             shutil.copy(backup, path)
             if ok:
                 res["unasserted"].append((ln, op, orig.strip()[:70]))
@@ -813,6 +865,20 @@ def selftest(outdir: str) -> int:
     return rc
 
 
+def shard_targets(targets: list[str], spec: str) -> tuple[list[str], int, int]:
+    """Return (shard_slice, k, n) for 'K/N' over sorted `targets`, or raise ValueError."""
+    parts = spec.split("/")
+    if len(parts) != 2:
+        raise ValueError("--shard takes K/N, for example 2/4")
+    k, n = int(parts[0]), int(parts[1])
+    if not 1 <= k <= n:
+        raise ValueError("--shard needs --all, no file names, and 1 <= K <= N")
+    sliced = targets[k - 1::n]
+    if not sliced:
+        raise ValueError(f"--shard {k}/{n} selects 0 of {len(targets)} file(s)")
+    return sliced, k, n
+
+
 def main() -> int:
     # Line-buffered: a run that hangs or is killed must still show how far it got. The first version
     # buffered, was killed by a timeout, and printed nothing at all — not even the baseline result
@@ -850,6 +916,8 @@ def main() -> int:
     outdir = tempfile.mkdtemp(prefix="snt-mutate-")
     print("cJSON: " + (CJSON or (f"-lcjson from {CJSON_SYS}" if CJSON_SYS else
                                  "<not found — tests needing it are SKIPPED, not failed>")))
+    print("zlib:  " + (f"-lz ({ZLIB_HDR})" if ZLIB_HDR else
+                       "<not found — tests needing it are SKIPPED, not failed>"))
     print("SANITIZE: " + (" ".join(SANITIZE) if SANITIZE else
                           "<none — a mutant that corrupts memory instead of changing an "
                           "answer may survive>"))
@@ -877,23 +945,23 @@ def main() -> int:
                           else "UNAVAILABLE — failing closed, every mutant will be run"))
 
     targets = a.files or ([os.path.join(ROOT, target_path(s))
-                           for t in TESTS for s in TESTS[t] if measured(s)]
+                           for t in TESTS if sources_for(t) is not None
+                           for s in TESTS[t] if measured(s)]
                           if a.all else [])
     targets = sorted({os.path.abspath(t if os.path.isabs(t) else os.path.join(ROOT, t))
                       for t in targets})
     if not targets:
         ap.error("name a file, or pass --all")
     if a.shard:
-        try:
-            k, n = (int(x) for x in a.shard.split("/"))
-        except ValueError:
-            ap.error("--shard takes K/N, for example 2/4")
-        if not a.all or a.files or not 1 <= k <= n:
+        if not a.all or a.files:
             ap.error("--shard needs --all, no file names, and 1 <= K <= N")
         # Every Nth file of the SORTED list: the shards are disjoint and cover the list by
         # construction, and a file added to the map lands in exactly one of them.
         total = len(targets)
-        targets = targets[k - 1::n]
+        try:
+            targets, k, n = shard_targets(targets, a.shard)
+        except ValueError as e:
+            ap.error(str(e))
         print(f"SHARD     {k} of {n}: {len(targets)} of {total} file(s)")
 
     equivs = load_equivalents()
