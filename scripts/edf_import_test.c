@@ -989,6 +989,70 @@ static void phase_e(void)
     }
     edf_import_ctx_destroy(c);
 
+    /* Fresh just-ended fallback (estimate.reference_at_ms == best.reference_at_ms
+     * and measurement_reference_age_ms <= 15 min): use measurement_half_ms +
+     * 100 ppm instead of the flat +1000 ms 24 h allowance; genuine older-day
+     * fallback (mismatched reference_at_ms) keeps full accuracy_half_ms.   */
+    fresh_tree();
+    build_session_dir(dir, "20240115_221007", "20240115_221000", false,
+                      2024, 1, 15);
+    f = fopen(dp, "w");
+    fputs("{\"estimate\":{\"estimate_state\":\"provisional\","
+          "\"clock_drift_ms\":-480000,\"accuracy_half_ms\":850,"
+          "\"reference_at_ms\":1705356400000},"
+          "\"best_available_offset\":{\"selected_view\":"
+          "\"previous_session_fallback\",\"quality\":\"provisional\","
+          "\"interval_ms\":[-481850,-478150],\"accuracy_half_ms\":1850,"
+          "\"measurement_half_ms\":850,\"measurement_reference_age_ms\":300000,"
+          "\"reference_at_ms\":1705356400000}}", f);
+    fclose(f);
+    c = edf_import_ctx_create();
+    drain(c, &units);
+    snprintf(p, sizeof(p), "%s/%s/20240115_220200_session.json",
+             SD_STREAMS_DIR, DAY);
+    cJSON *m5b = parse_json_file(p);
+    CHECK(m5b != NULL, "fresh-fallback manifest parses");
+    if (m5b) {
+        cJSON *v = cJSON_GetObjectItem(m5b, "clock_drift_ms");
+        CHECK(v && (int64_t)v->valuedouble == -480000,
+              "fresh fallback drift -480s");
+        v = cJSON_GetObjectItem(m5b, "clock_drift_source");
+        CHECK(v && !strcmp(v->valuestring, "somnobridge_fallback"),
+              "fresh fallback keeps somnobridge_fallback source");
+        v = cJSON_GetObjectItem(m5b, "clock_drift_half_ms");
+        CHECK(v && (int64_t)v->valuedouble == 880,
+              "fresh fallback uses measurement_half + 100ppm (880ms)");
+        cJSON_Delete(m5b);
+    }
+    edf_import_ctx_destroy(c);
+
+    fresh_tree();
+    build_session_dir(dir, "20240115_221007", "20240115_221000", false,
+                      2024, 1, 15);
+    f = fopen(dp, "w");
+    fputs("{\"estimate\":{\"estimate_state\":\"provisional\","
+          "\"clock_drift_ms\":-480500,\"accuracy_half_ms\":900,"
+          "\"reference_at_ms\":1705442800000},"
+          "\"best_available_offset\":{\"selected_view\":"
+          "\"previous_session_fallback\",\"quality\":\"provisional\","
+          "\"interval_ms\":[-481850,-478150],\"accuracy_half_ms\":1850,"
+          "\"measurement_half_ms\":850,\"measurement_reference_age_ms\":86400000,"
+          "\"reference_at_ms\":1705356400000}}", f);
+    fclose(f);
+    c = edf_import_ctx_create();
+    drain(c, &units);
+    snprintf(p, sizeof(p), "%s/%s/20240115_220200_session.json",
+             SD_STREAMS_DIR, DAY);
+    cJSON *m5c = parse_json_file(p);
+    CHECK(m5c != NULL, "aged-fallback manifest parses");
+    if (m5c) {
+        cJSON *v = cJSON_GetObjectItem(m5c, "clock_drift_half_ms");
+        CHECK(v && (int64_t)v->valuedouble == 1850,
+              "aged fallback keeps full accuracy_half_ms (1850ms)");
+        cJSON_Delete(m5c);
+    }
+    edf_import_ctx_destroy(c);
+
     /* completed_session_fallback eligible record → -481000 ms */
     fresh_tree();
     build_session_dir(dir, "20240115_221007", "20240115_221000", false,

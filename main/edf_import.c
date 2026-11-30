@@ -2642,6 +2642,16 @@ static void parse_drift_sidecar(const char *path, imp_drift_t *d)
         drift_sel_parse(best, &v, &h, &at, &q, &view) &&
         (!q || strcmp(q, "none"))) {
         if (llabs(v) <= IMP_DRIFT_MAX_MS) {
+            int64_t est_ref = 0, meas_h = -1, age_ms = -1;
+            if (view && !strcmp(view, "previous_session_fallback") &&
+                cJSON_IsObject(est) && at > 0 &&
+                json_i64(est, "reference_at_ms", &est_ref) && est_ref == at &&
+                json_i64(best, "measurement_half_ms", &meas_h) && meas_h >= 0 &&
+                json_i64(best, "measurement_reference_age_ms", &age_ms) &&
+                age_ms >= 0 && age_ms <= 900000) {
+                int64_t adj_h = meas_h + (age_ms * 100 + 999999) / 1000000;
+                if (adj_h < h || h < 0) h = adj_h;
+            }
             drift = v; half = h;
             valid = true; usable = (h < 0 || h <= IMP_DRIFT_USABLE_HALF);
             src = (view && !strcmp(view, "previous_session_fallback"))
