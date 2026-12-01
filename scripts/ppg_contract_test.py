@@ -53,6 +53,16 @@ def synth_sample(idx: int) -> tuple[int, int, int]:
     return c1, c2, flg
 
 
+def synth_acc(idx: int) -> tuple[int, int, int]:
+    step = idx // 5
+    a = step * 0.23
+    return (
+        int(math.sin(a) * 6000.0),
+        int(math.cos(a * 0.7) * 5500.0),
+        int(math.cos(a * 0.4) * 5000.0),
+    )
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
@@ -129,6 +139,44 @@ def main() -> int:
         assert summary["discontinuities"] == 3
         assert summary["fifo_overflow_chunks"] == 1
         assert len(out_csv.read_text().splitlines()) == 2401
+
+        # Verify Gen2 interleaved PPG1 + ACC1 contract (--emit-acc -> --acc-csv)
+        acc_ppg_path = td_p / "synthetic_acc.ppg.gz"
+        subprocess.check_call([bin_path, "--emit-acc", str(acc_ppg_path)])
+        p_chunks, a_chunks, trunc = ppg_decoder.decode_ppg_gz_stream(
+            acc_ppg_path.read_bytes(), strict=True
+        )
+        assert not trunc
+        assert len(p_chunks) == 4 and sum(c.sample_count for c in p_chunks) == 1800
+        assert len(a_chunks) == 2 and sum(c.sample_count for c in a_chunks) == 120
+        a_idx = 0
+        for ac in a_chunks:
+            assert ac.nominal_hz_x10 == 100
+            for k in range(ac.sample_count):
+                ex, ey, ez = synth_acc(a_idx)
+                assert abs(ac.ax[k] - ex) <= 1
+                assert abs(ac.ay[k] - ey) <= 1
+                assert abs(ac.az[k] - ez) <= 1
+                a_idx += 1
+
+        out_acc_csv = td_p / "decoded_acc.csv"
+        out_acc = subprocess.check_output(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "ppg_decoder.py"),
+                str(acc_ppg_path),
+                "--acc-csv",
+                str(out_acc_csv),
+                "--json-summary",
+            ],
+            text=True,
+        )
+        acc_summary = json.loads(out_acc)
+        assert acc_summary["generation"] == "gen2"
+        assert acc_summary["samples"] == 1800
+        assert acc_summary["acc_chunks"] == 2
+        assert acc_summary["acc_samples"] == 120
+        assert len(out_acc_csv.read_text().splitlines()) == 121
 
     print("ppg_contract_test: ALL PASSED")
     return 0

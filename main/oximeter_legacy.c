@@ -255,6 +255,7 @@ static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_connect_event_handle = BLE_HS_CONN_HANDLE_NONE; /* saved in CONNECT event before DISCONNECT can overwrite */
 static volatile bool s_connecting = false;
 static uint16_t s_write_handle;
+static uint8_t s_write_props;
 static uint16_t s_notify_handle;
 static uint16_t s_cccd_handle;
 static uint16_t s_svc_start, s_svc_end;
@@ -631,10 +632,12 @@ static int on_disc_chr(uint16_t conn, const struct ble_gatt_error *err,
 {
     (void)conn; (void)arg;
     if (err && err->status == 0 && chr) {
-        if (ble_uuid_cmp(&chr->uuid.u, &LEGACY_WRITE_UUID.u) == 0)
+        if (ble_uuid_cmp(&chr->uuid.u, &LEGACY_WRITE_UUID.u) == 0) {
             s_write_handle = chr->val_handle;
-        else if (ble_uuid_cmp(&chr->uuid.u, &LEGACY_NOTIFY_UUID.u) == 0)
+            s_write_props = chr->properties;
+        } else if (ble_uuid_cmp(&chr->uuid.u, &LEGACY_NOTIFY_UUID.u) == 0) {
             s_notify_handle = chr->val_handle;
+        }
     }
     if (err && (err->status == BLE_HS_EDONE || err->status != 0)) {
         s_op_status = (err->status == BLE_HS_EDONE) ? 0 : err->status;
@@ -698,6 +701,7 @@ static esp_err_t do_connect_and_discover(ble_addr_t *target)
     }
 
     s_write_handle = s_notify_handle = s_cccd_handle = 0;
+    s_write_props = 0;
     s_svc_start = s_svc_end = 0;
     s_resp_len = 0;
 
@@ -828,27 +832,37 @@ static esp_err_t legacy_request(uint8_t cmd, uint16_t block,
         s_resp_len = 0;
     }
 
-    /* Write the frame in 20-byte chunks using write-with-response for
-     * every chunk.  The Legacy protocol requires WRITE_REQUEST for each
-     * chunk; using WRITE_CMD for subsequent chunks can cause drops or
-     * ordering issues on rings with small ATT buffers. */
+    /* Use Write Without Response when the ring advertises WRITE_NO_RSP without
+     * WRITE (e.g. Oxyfit 0677), saving an ATT ACK round-trip per chunk. */
+    bool use_no_rsp = ((s_write_props & BLE_GATT_CHR_PROP_WRITE) == 0u) &&
+                      ((s_write_props & BLE_GATT_CHR_PROP_WRITE_NO_RSP) != 0u);
     int offset = 0;
     while (offset < flen) {
         int chunk = flen - offset;
         if (chunk > LEGACY_BLE_CHUNK) chunk = LEGACY_BLE_CHUNK;
 
-        clear_op_sem();
-        int rc = ble_gattc_write_flat(s_conn_handle, s_write_handle,
-                                       frame + offset, chunk,
-                                       on_write_done, NULL);
-        if (rc != 0) {
-            ESP_LOGE(TAG, "write failed cmd=0x%02x offset=%d rc=%d",
-                     cmd, offset, rc);
-            return ESP_FAIL;
-        }
-        if (wait_op(5000) != 0) {
-            ESP_LOGE(TAG, "write timeout cmd=0x%02x offset=%d", cmd, offset);
-            return ESP_FAIL;
+        if (use_no_rsp) {
+            int rc = ble_gattc_write_no_rsp_flat(s_conn_handle, s_write_handle,
+                                                  frame + offset, chunk);
+            if (rc != 0) {
+                ESP_LOGE(TAG, "write_no_rsp failed cmd=0x%02x offset=%d rc=%d",
+                         cmd, offset, rc);
+                return ESP_FAIL;
+            }
+        } else {
+            clear_op_sem();
+            int rc = ble_gattc_write_flat(s_conn_handle, s_write_handle,
+                                           frame + offset, chunk,
+                                           on_write_done, NULL);
+            if (rc != 0) {
+                ESP_LOGE(TAG, "write failed cmd=0x%02x offset=%d rc=%d",
+                         cmd, offset, rc);
+                return ESP_FAIL;
+            }
+            if (wait_op(5000) != 0) {
+                ESP_LOGE(TAG, "write timeout cmd=0x%02x offset=%d", cmd, offset);
+                return ESP_FAIL;
+            }
         }
         offset += chunk;
     }
@@ -1497,6 +1511,11 @@ typedef struct {
     uint32_t raw_sample_idx;
     uint32_t metrics_rows;
     int64_t prev_raw_us;
+    uint64_t ir_sum;
+    uint32_t ir_min;
+    uint32_t ir_max;
+    uint32_t ir_n;
+    uint32_t sec_ppg_cnt;
     TickType_t last_sample_tick;
     bool active;
     bool resumable;
@@ -1674,6 +1693,15 @@ static void legacy_live_recover_orphan_on_boot(void)
     xSemaphoreGive(s_ops_mtx);
 }
 
+static void legacy_live_reset_ir_window(legacy_live_rec_t *rec)
+{
+    rec->ir_min = UINT32_MAX;
+    rec->ir_max = 0;
+    rec->ir_sum = 0;
+    rec->ir_n = 0;
+    rec->sec_ppg_cnt = 0;
+}
+
 static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
 {
     if (!sd_storage_is_ready() || !legacy_ensure_ppg_buffers())
@@ -1686,6 +1714,7 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
             rec->f_metrics = fopen(rec->metrics_path, "a");
             if (rec->f_metrics) {
                 rec->prev_raw_us = 0;
+                legacy_live_reset_ir_window(rec);
                 rec->active = true;
                 ESP_LOGI(TAG, "live PPG resumed id=%s (metrics=%lu raw_ppg=%lu)",
                          rec->recording_id,
@@ -1706,6 +1735,7 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
     }
     unlink(LEGACY_LIVE_ACTIVE_MARKER);
     memset(rec, 0, sizeof(*rec));
+    legacy_live_reset_ir_window(rec);
     if (!time_is_usable()) {
         static TickType_t s_last_clk_warn = 0;
         TickType_t now_t = xTaskGetTickCount();
@@ -1761,7 +1791,7 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
         return ESP_FAIL;
     }
 
-    fprintf(rec->f_metrics, "unix_ts,pkt_cnt,state,rec_flag,spo2_pct,hr_bpm,motion,motion_2,pi_raw,battery_pct,ppg_cnt\n");
+    fprintf(rec->f_metrics, "unix_ts,pkt_cnt,state,rec_flag,spo2_pct,hr_bpm,motion,motion_2,pi_raw,battery_pct,ppg_cnt,pi_ir_pct\n");
     fflush(rec->f_metrics);
 
     rec->active = true;
@@ -1775,13 +1805,13 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
 static void legacy_negotiate_fast_link(void)
 {
     if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
-    /* Request 7.5-20 ms BLE connection interval so 0x1C (50-sample, 452 B
-     * over 20 B notifications) drains faster than its 150 Hz fill rate. */
+    /* Request 7.5-20 ms BLE connection interval with 4000 ms supervision timeout
+     * (matching Oxyfit PPCP 7.5-30 ms / 4000 ms) so 0x1C drains > 150 Hz. */
     struct ble_gap_upd_params params = {
         .itvl_min = 6,
         .itvl_max = 16,
         .latency  = 0,
-        .supervision_timeout = 300,
+        .supervision_timeout = 400,
         .min_ce_len = 0,
         .max_ce_len = 0,
     };
@@ -1858,11 +1888,18 @@ static int legacy_drain_rt_ppg(legacy_live_rec_t *rec)
         uint16_t cnt = (decl < avail) ? decl : avail;
         for (uint16_t k = 0; k < cnt && total < LEGACY_PPG_BATCH_CAP; k++) {
             const uint8_t *r = s_resp_payload + 2 + (size_t)k * 9u;
-            s_ppg_ch1[total] = (uint32_t)r[0] | ((uint32_t)r[1] << 8) |
-                               ((uint32_t)r[2] << 16) | ((uint32_t)r[3] << 24);
+            uint32_t ir = (uint32_t)r[0] | ((uint32_t)r[1] << 8) |
+                          ((uint32_t)r[2] << 16) | ((uint32_t)r[3] << 24);
+            s_ppg_ch1[total] = ir;
             s_ppg_ch2[total] = (uint32_t)r[4] | ((uint32_t)r[5] << 8) |
                                ((uint32_t)r[6] << 16) | ((uint32_t)r[7] << 24);
             s_ppg_flg[total] = r[8];
+            if (ir > 0) {
+                if (ir < rec->ir_min) rec->ir_min = ir;
+                if (ir > rec->ir_max) rec->ir_max = ir;
+                rec->ir_sum += ir;
+                rec->ir_n++;
+            }
             total++;
         }
         last_cnt = (int)cnt;
@@ -1896,6 +1933,7 @@ static int legacy_drain_rt_ppg(legacy_live_rec_t *rec)
             return -2;
         }
         rec->raw_sample_idx += total;
+        rec->sec_ppg_cnt += total;
         rec->prev_raw_us = now_us;
     }
     return last_cnt;
@@ -2092,16 +2130,27 @@ static void pull_task(void *arg)
                         }
                     }
 
+                    double pi_ir_pct = -1.0;
+                    if (s_live_rec.ir_n >= 2 && s_live_rec.ir_sum > 0) {
+                        double mean = (double)s_live_rec.ir_sum / (double)s_live_rec.ir_n;
+                        if (mean > 0.0) {
+                            pi_ir_pct = ((double)(s_live_rec.ir_max - s_live_rec.ir_min) / mean) * 100.0;
+                            if (pi_ir_pct > 100.0) pi_ir_pct = 100.0;
+                        }
+                    }
                     struct timeval tv;
                     gettimeofday(&tv, NULL);
                     fprintf(s_live_rec.f_metrics,
-                            "%lld.%06ld,%lu,%u,%u,%u,%u,%u,0,%u,%u,%u\n",
+                            "%lld.%06ld,%lu,%u,%u,%u,%u,%u,0,%u,%u,%u,%.2f\n",
                             (long long)tv.tv_sec, (long)tv.tv_usec,
                             (unsigned long)s_live_rec.metrics_rows,
                             (unsigned)(st_b & 0x01u), 1u,
                             (unsigned)spo2, (unsigned)hr,
                             (unsigned)motion, (unsigned)pi_raw,
-                            (unsigned)bat, 0u);
+                            (unsigned)bat,
+                            (unsigned)(s_live_rec.sec_ppg_cnt > 65535u ? 65535u : s_live_rec.sec_ppg_cnt),
+                            pi_ir_pct);
+                    legacy_live_reset_ir_window(&s_live_rec);
                     s_live_rec.metrics_rows++;
                     s_live_rec.last_sample_tick = xTaskGetTickCount();
                     if ((s_live_rec.metrics_rows % 10) == 0) {
@@ -2150,16 +2199,23 @@ static void pull_task(void *arg)
                 xSemaphoreGive(s_ops_mtx);
                 continue;
             }
-            if (s_synced_this_idle && s_live_rec.metrics_rows == 0) {
-                ESP_LOGI(TAG, "watch: ring off-finger (already synced) — standby");
-                do_disconnect();
-                legacy_live_reset(&s_live_rec);
-                s_presence_served = true;
-                s_served_at = xTaskGetTickCount();
-                set_state(OX_STATUS_PAIRED);
-                xSemaphoreGive(s_ops_mtx);
-                continue;
+            /* Live PPG mode is live-only: skip post-session VLD3 pulls,
+             * disconnect immediately, and publish 6-ch SNTv3 (with PI%). */
+            do_disconnect();
+            if (s_live_rec.metrics_rows > 0) {
+                if (legacy_live_finalize_fallback(&s_live_rec)) {
+                    s_synced_this_idle = true;
+                }
+            } else {
+                ESP_LOGI(TAG, "watch: ring off-finger (live PPG standby)");
             }
+            legacy_live_reset(&s_live_rec);
+            s_presence_served = true;
+            s_served_at = xTaskGetTickCount();
+            s_pull_fail_count = 0;
+            set_state(OX_STATUS_PAIRED);
+            xSemaphoreGive(s_ops_mtx);
+            continue;
         } else {
             /* Standard Gen1 flow: rings only advertise when off-finger/Standby. */
             if (s_synced_this_idle) {
@@ -2195,14 +2251,6 @@ static void pull_task(void *arg)
         }
 
         do_disconnect();
-
-        if (s_probe_mode == OX_PROBE_LIVE_PPG) {
-            if (!pulled_any && legacy_live_finalize_fallback(&s_live_rec)) {
-                pulled_any = true;
-                pull_ok = true;
-            }
-            legacy_live_reset(&s_live_rec);
-        }
 
         if (pull_ok) {
             s_presence_served = true;

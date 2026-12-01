@@ -8,55 +8,69 @@
 
 ## 1. Summary
 
-When **Live PPG Recording** (`OX_PROBE_LIVE_PPG`) is selected in the SomnoTrace Web UI, the firmware holds a persistent BLE GATT connection while the oximeter ring is worn, burst-drains lossless 150 Hz dual-wavelength optical PPG (IR + Red) alongside 1 Hz vitals, and writes `/PPG/YYYYMMDD/raw_ppg_<id>.ppg.gz` (compressed chunked `PPG1` multi-member gzip) and `/PPG/YYYYMMDD/metrics_<id>.csv`. Both **Gen1 (`Oxy` / `wellue_legacy`, e.g. Oxyfit)** and **Gen2 (`OxyII`, e.g. O2 Ring S / SHQO2Pro)** rings are supported and share the same `.ppg.gz` file format.
+When **Live PPG Recording** (`OX_PROBE_LIVE_PPG`) is selected in the SomnoTrace Web UI, the firmware holds a persistent BLE GATT connection while the oximeter ring is worn, captures lossless 150 Hz dual-wavelength optical PPG (IR + Red), 1 Hz vitals + live optical Perfusion Index (`PI%`), and — on Gen2 — 3-axis accelerometer samples into `/PPG/YYYYMMDD/raw_ppg_<id>.ppg.gz` (multi-member gzip containing `PPG1` and `ACC1` chunks) and `/PPG/YYYYMMDD/metrics_<id>.csv`. On confirmed sleep end, Live PPG finalizes **live-only** straight into canonical 6-channel `SNTv3` (including `perfusion_index`), skipping post-session ring file downloads completely.
 
 ## 2. Motivation / goals
 
-- Capture full lossless ~18–22-bit dual-wavelength (IR + Red) optical waveforms for beat-by-beat perfusion index (PI%), pulse wave amplitude (PWA) drops, RERA/arousal features, and offline SpO₂ research without the amplitude scaling/clipping of the 8-bit display wave.
+- Capture full lossless ~18–22-bit dual-wavelength (IR + Red) optical waveforms (and 3-axis motion on Gen2) for beat-by-beat perfusion index (PI%), pulse wave amplitude (PWA) drops, RERA/arousal features, and ML sleep/arousal models without the amplitude scaling/clipping of the 8-bit display wave.
 - Shrink overnight storage from ~160–230 MB CSV to **~10–14 MB `.ppg.gz`** (an ~16–19× reduction) with fast on-device compression inside PSRAM.
-- Eliminate the ~32% sample drop on Gen2 where a single 1 Hz `0x05` poll capped at 102 samples could not drain a 150 Hz stream.
-- Stay resilient to toilet breaks (off-finger / BLE disconnect + resume into the same file) and sudden power loss (each ~5 s chunk is an independent RFC 1952 gzip member).
+- Eliminate post-session ring memory dependence (`Gen1` 4 h cap / memoryless rings) by building `Format A source.bin` + 6-channel `SNTv3` (`vitals.snt` + `PI%`) directly from live streams when the ring is removed.
+- Stay resilient to toilet breaks (off-finger / BLE disconnect + resume into the same file) and sudden power loss (each chunk is an independent RFC 1952 gzip member).
 - Keep the binary layout simple enough to decode directly in browser JavaScript via `DecompressionStream('gzip')` or Python (`scripts/ppg_decoder.py`).
 
 ## 3. Non-goals
 
 - In-browser waveform plotting UI (`portal.html` only exposes the Recording Mode toggle).
-- Changing the canonical `SNTv3` 1 Hz vitals format (`spec/0003-o2ring-ble-sync.md`).
+- Adding high-rate ACC hardware support to Gen1 rings where firmware does not expose an accelerometer stream.
 - Writing device settings (`0x16` / `SET_CONFIG` / `0x18` factory reset) during PPG capture.
 
-## 4. BLE Protocols & Optimal Polling
+## 4. BLE Protocols, ACC Findings & Optimal Polling
 
-Live measurements against real hardware (`Oxyfit 0677` FW `1.4.0` and `SHQO2Pro 0897` FW `2D010003`) established that **both** rings sample dual-channel raw optical PPG at **150 Hz**, while operating strictly request-response (no push notifications for raw PPG).
+Live measurements against real hardware (`Oxyfit 0677` FW `1.4.0` and `SHQO2Pro 0897` FW `2D010003`) established that **both** rings sample dual-channel raw optical PPG (IR + Red) at **150 Hz**, while **only Gen2** exposes a 3-axis accelerometer stream.
 
 ### 4.1 Gen1 (`Oxy` legacy — `14839ac4-7d7e-415c-9a42-167340cf2339`)
 
 - **Discovery note (`Oxyfit`):** Some Gen1 variants (e.g. `Oxyfit XXXX`) advertise manufacturer ID `0xF34E` without the legacy service UUID. Discovery rejects generic `0xF34E` Gen2 adverts unless the paired MAC matches or the device name matches a Gen1 pattern (`OXYFIT`, `OXYLINK`, `O2`, `CMRING`, `KIDSO2`, `CHECKME`, `SLEEPU`, excluding `S8-AW`, `SHQO2PRO`, `T8520`).
+- **TX write property:** `Oxyfit 0677` advertises `8b00ace7-...` with **`write-without-response` only** (no `write-with-response` bit). `oximeter_legacy.c` captures TX characteristic properties during discovery and selects `ble_gattc_write_no_rsp_flat()` automatically when `WRITE` is absent and `WRITE_NO_RSP` is present, cutting command round-trip latency from ~45 ms to ~15 ms while keeping `WRITE_REQ` for older Viatom devices that support it.
 - **Framing:** Client requests `0xAA | cmd | ~cmd | block(u16 LE) | len(u16 LE) | payload | crc8` (20 B write chunks); ring responses `0x55 | status | ~status | block(u16 LE) | len(u16 LE) | payload | crc8` (Poly `0x07`, init `0x00`).
-- **`0x17` (`CMD_RT_PARAM`, empty payload):** Polled every `1000 ms` for 1 Hz `metrics_<id>.csv`. Returns `spo2` (`[0]`), `pr` (`u16 LE [1..2]`), `battery` (`[7]`), `motion` (`[9]`), `pi_raw` (`[10]`, `×0.1%`), and `state_byte` (`[11]`, bit `0` = worn).
+- **`0x17` (`CMD_RT_PARAM`, empty payload):** Polled every `1000 ms` for 1 Hz `metrics_<id>.csv`. Returns `spo2` (`[0]`), `pr` (`u16 LE [1..2]`), `battery` (`[7]`), scalar `motion` (`[9]`), `pi_raw` (`[10]`, `×0.1%`), and `state_byte` (`[11]`, bit `0` = worn).
 - **`0x1B` (`CMD_RT_WAVE`, payload `0x00`/`0x01`):** Filtered/mixed 8-bit PPG waveform (`u16 LE count` at `[10..11]`, sentinels `0x9C`/`0xF6` inline). Not recorded when full raw `0x1C` is active.
 - **`0x1C` (`CMD_PPG_RT`, payload `0x00`):** Raw dual-sensor optical IR + Red PPG (`150 Hz`).
-  - Response payload: `count (u16 LE)` at `[0..1]`, followed by `count × 9` bytes: `ir_raw (u32 LE)`, `red_raw (u32 LE)`, `motion (u8)`.
+  - Response payload: `count (u16 LE)` at `[0..1]`, followed by `count × 9` bytes: `ir_raw (u32 LE)`, `red_raw (u32 LE)`, `motion_byte (u8)`.
   - Per-packet ceiling: **50 records** (`452 B` payload / `460 B` frame, ~23 notifications at ATT MTU 23).
   - Ring FIFO depth: **~256 samples (~1.7 s at 150 Hz)**; `0x1C` drains oldest unread samples without disturbing `0x1B`.
   - Older Gen1 firmware lacking `0x1C` returns `status != 0` (e.g. `0x01`); SomnoTrace stops polling `0x1C` cleanly and keeps recording `metrics_<id>.csv`.
-- **Optimal Gen1 link & drain loop:** On entering `OX_PROBE_LIVE_PPG`, request faster connection interval (`7.5–20 ms`) via `ble_gap_update_params()` and non-fatal ATT MTU exchange. Poll `0x17` at `1000 ms`, burst-drain `0x1C(0x00)` back-to-back until `cnt < 50` (up to 12 calls), then sleep adaptively (`450 ms` or time until next `1000 ms` metrics tick) once drained cleanly.
+- **Exhaustive Gen1 ACC investigation (no 3-axis accelerometer stream exists):**
+  - Clean-room inspection of vendor AAR (`doad/ifgm`) confirms Gen1 `Oxy` command table has no accelerometer stream (`S3RtAcc` exists only for the encrypted `0xA5` `BBSM S3` protocol).
+  - Live GATT discovery on `Oxyfit 0677` (`E7:9D:9A:62:6B:62`, FW `1.4.0`) exposed only Viatom service `14839ac4-...`, Nordic DFU `0000fe59-...`, GAP `1800`, GATT `1801`, and DIS `180A`.
+  - Moving-hand tests confirmed `0x1C` byte `8` stays constant (`0xE0` = `224`) even while `0x17[9]` scalar `motion` rises (`28 → 44`).
+  - Live opcode sweeps across `0x06..0x0F` and `0x25..0xF0` returned only existing documented commands — Gen1 hardware exposes motion solely as the 1 Hz scalar `0x17[9]`.
+- **Optimal Gen1 link & drain loop:** On entering `OX_PROBE_LIVE_PPG`, request faster connection parameters matching `Oxyfit` GAP PPCP (`itvl = 7.5–20 ms`, `latency = 0`, `supervision_timeout = 4000 ms`) via `ble_gap_update_params()` and non-fatal ATT MTU exchange. Poll `0x17` at `1000 ms`, burst-drain `0x1C(0x00)` back-to-back until `cnt < 50` (up to 12 calls), accumulate 1 Hz optical IR `pi_ir_pct`, then sleep adaptively (`450 ms` or time until next `1000 ms` metrics tick).
 
 ### 4.2 Gen2 (`OxyII` — `e8fb0001-a14b-98f9-831b-4e2941d01248`)
 
 - **MTU:** ATT MTU exchange (`517`) is performed when entering Live PPG mode.
-- **`0x04` (`OP_LIVE_B`, empty payload):** Polled every `1000 ms` (`metrics_<id>.csv` + worn check `payload[5] == 0x00`).
-- **`0x05` (`OP_RT_PPG`, empty payload):** Raw dual-channel optical PPG (`150 Hz`).
-  - Response payload: `count (u8)` at `[0]`, followed by `count × 9` bytes: `flag (u8)`, `ch1_raw (u32 LE)`, `ch2_raw (u32 LE)`.
-  - Per-packet ceiling: **102 records** (`922 B` payload); internal FIFO depth: **~600 samples (~4.0 s)**.
-- **Optimal Gen2 drain loop:** Every `1000 ms`, after `0x04`, burst-drain `0x05` back-to-back until `cnt < 102` (typically 2 calls: `102 + 48 = 150` samples in ~170 ms, up to 8 calls max), eliminating the previous ~32% drop caused by a single `0x05` request per second.
+- **Auto-push streaming (`0x10` `AUTO_RT_SWITCH = 0x0D`):**
+  - Bitmask `0x0D` (`0x01 | 0x04 | 0x08`) instructs the ring to push notifications autonomously without poll RTT:
+    - **`0x11` (`AUTO_RT_PARAM`, `len = 20`):** ~1.65 Hz vitals (`pkt_cnt` `u16 LE [0..1]`, `rec_flag [4]`, `state [5]`, `spo2 [6]`, `motion [7]`, `hr [8]`, `pi_raw [10]`, `motion_2 [11]`, `battery [13]`). Deduplicated to integer-second Unix boundaries (`1.00 Hz`) when written to `metrics_<id>.csv`.
+    - **`0x13` (`AUTO_RT_PPG`, `len = 920`):** `150 Hz` raw optical IR + Red pushed ~1.5×/s (`102` samples per frame).
+    - **`0x14` (`AUTO_RT_ACC`, `len = 32..122`):** `u16 LE count` at `[0..1]`, followed by `count × 6` bytes (`ax: i16 LE, ay: i16 LE, az: i16 LE`). Delivered at **10 Hz** (`5` samples every ~0.5 s) from a ~2 Hz unique MEMS register update (~8192 LSB ≈ `1g`), lossless-archived in interleaved `ACC1` chunks inside `.ppg.gz`.
+  - Notifications reassemble cleanly in PSRAM (`handle_notify_rx` multi-frame loop + dedicated `s_rx_scratch`) and feed a lockless PSRAM SPSC queue (`16 × 1024 B` slots) before disk compression so SD writes never stall BLE callbacks.
+- **Polled fallback (`0x04` `OP_LIVE_B` + `0x05` `OP_RT_PPG`):**
+  - If auto-push produces no `0x11`/`0x13` frames within `3 s` of enabling (or stalls `> 5 s`), SomnoTrace automatically falls back to `1000 ms` `0x04` + burst-drained `0x05` (`cnt < 102`, up to 8 calls/s).
+  - Live hex inspection of `0x05` (`6600 4a2a0300 0b430000 00 ...`, `len = 922`) confirmed **`[0..1]` is `u16 LE count`** and records start at **`offset 2`** with `(ir_raw: u32 LE, red_raw: u32 LE, motion: u8)` — identical to `0x13` (`len = 920`) and Gen1 `0x1C` (the `motion` byte inside `0x05`/`0x13` stays `0`, while `0x14` carries 3-axis ACC).
 
-### 4.3 Lifecycle, Toilet Breaks & Finalization
+### 4.3 Lifecycle, Toilet Breaks & Live-Only Finalization
 
-- While worn (`metrics_rows > 0`), transient off-finger readings are debounced for **12 s** (`12` consecutive `1 Hz` off-finger ticks) before finalizing.
-- On BLE disconnect or SD pause while worn, `.ppg.gz` and `metrics_*.csv` are flushed, `fsync()`ed, and kept resumable for **30 minutes** (`5 s` scan cadence). On reconnect within the window, `metrics_*.csv` appends (`"a"`) and `.ppg.gz` appends (`"ab"`) new gzip members marked with `PPG_FLAG_DISCONTINUITY`.
-- On confirmed sleep end: stored ring files (`Format A` on Gen2, `VLD3` on Gen1) are pulled as usual; if none are pulled and `metrics_rows >= 10`, `oximetry_canonical_convert_live_metrics()` synthesizes canonical `SNTv3` vitals so UI plots and SleepHQ/SMB uploads still succeed. An active marker (`.active.json` / `.active_legacy.json`) recovers orphaned sessions after unexpected reboot.
+- While worn (`metrics_rows > 0`), transient off-finger readings are debounced time-based (**12 s** continuous off-finger) before finalizing (safe across both 1.65 Hz `0x11` auto-push and 1 Hz polled ticks).
+- On BLE disconnect or SD pause while worn, `.ppg.gz` (`PPG1` + `ACC1`) and `metrics_*.csv` (12 columns including 1 Hz optical IR `pi_ir_pct`) are flushed, `fsync()`ed, and kept resumable for **30 minutes** (`5 s` scan cadence). On reconnect within the window, `metrics_*.csv` appends (`"a"`) and `.ppg.gz` appends (`"ab"`) new gzip members marked with `PPG_FLAG_DISCONTINUITY`.
+- **Live-only sleep end (`OX_PROBE_LIVE_PPG`):** When off-finger is confirmed:
+  1. SomnoTrace stops `0x10(0x00)` (if streaming), flushes/closes `.ppg.gz` & `metrics_*.csv`, and **disconnects immediately without downloading ring memory files** (`Format A` or `VLD3`).
+  2. `oximetry_canonical_convert_live_metrics()` converts the 12-column `metrics_*.csv` into canonical Format A `source.bin` + **6-channel `SNTv3` `vitals.snt`** (`spo2`, `pulse_rate`, `motion`, `sample_status`, `source_status`, `perfusion_index` scale `0.01`, unit `%`), sets `source_kind: "live_ppg"` in `recording.json`, and queues `somno_ml` + SleepHQ/SMB uploads.
+  3. An active marker (`.active.json` / `.active_legacy.json`) recovers orphaned sessions into 6-channel `SNTv3` after an unexpected reboot.
+- Standard `OX_PROBE_PERSISTENT` and `OX_PROBE_LEGACY` modes remain 100% unchanged (downloading stored ring files into 5-channel `SNTv3`).
 
-## 5. `.ppg.gz` Binary Format Specification (`PPG1`)
+## 5. `.ppg.gz` Binary Format Specification (`PPG1` & `ACC1`)
 
 ### 5.1 Container (Multi-Member RFC 1952 Gzip)
 
@@ -64,11 +78,11 @@ Live measurements against real hardware (`Oxyfit 0677` FW `1.4.0` and `SHQO2Pro 
 
 `[Gzip Member #1][Gzip Member #2]...[Gzip Member #K]`
 
-Each member holds up to **`750` samples** (~5 s at 150 Hz), uses standard RFC 1952 10-byte header (`1F 8B 08 00 00 00 00 00 04 FF`), fast raw DEFLATE payload, and standard 8-byte trailer (`CRC-32 LE`, `ISIZE LE`), followed by `fflush()` (and `fsync()` every 2 chunks and on pause/close).
+Each member holds either one `PPG1` chunk (up to **`750` samples**, ~5 s at 150 Hz) or one `ACC1` chunk (up to **`100` samples**, ~10 s at 10 Hz delivered rate, Gen2 only), uses the standard RFC 1952 10-byte header (`1F 8B 08 00 00 00 00 00 04 FF`), fast raw DEFLATE payload, and standard 8-byte trailer (`CRC-32 LE`, `ISIZE LE`), followed by `fflush()` (and `fsync()` every 2 chunks and on pause/close).
 
-### 5.2 Uncompressed Chunk Layout (Little-Endian)
+### 5.2 Uncompressed `PPG1` Chunk Layout (Little-Endian)
 
-Each decompressed member is one self-contained `PPG1` chunk:
+Each decompressed `PPG1` member is one self-contained optical PPG chunk:
 
 | Offset | Size | Type | Field | Description |
 |---|---|---|---|---|
@@ -79,14 +93,14 @@ Each decompressed member is one self-contained `PPG1` chunk:
 | `8` | `8` | `int64 LE` | `start_epoch_us` | UTC Unix timestamp of sample `0` (microseconds) |
 | `16` | `4` | `uint32 LE` | `duration_us` | Elapsed chunk span (`ts[k] = start_epoch_us + floor(duration_us * k / sample_count)`) |
 | `20` | `2` | `uint16 LE` | `sample_count` | `N` (`1 .. 750`) |
-| `22` | `2` | `uint16 LE` | `nominal_hz_x10` | Nominal rate × 10 (e.g. `1500` = `150.0 Hz`) |
-| `24` | `var` | binary | `ch1_plane` | Channel 1 encoded sequence (`N` samples) |
-| `...` | `var` | binary | `ch2_plane` | Channel 2 encoded sequence (`N` samples) |
-| `...` | `N` | `uint8[N]` | `sample_flags` | Per-sample flag/motion byte (`0x05[0]` on Gen2, `0x1C` byte `8` on Gen1) |
+| `22` | `2` | `uint16 LE` | `nominal_hz_x10` | Nominal rate × 10 (`1500` = `150.0 Hz`) |
+| `24` | `var` | binary | `ch1_plane` | IR channel encoded sequence (`N` samples) |
+| `...` | `var` | binary | `ch2_plane` | Red channel encoded sequence (`N` samples) |
+| `...` | `N` | `uint8[N]` | `sample_flags` | Per-sample byte (`0x05`/`0x13` `motion` on Gen2, `0x1C` byte `8` on Gen1) |
 
-### 5.3 Channel Encoding (Lossless 32-Bit Modular Arithmetic)
+### 5.3 PPG Channel Encoding (Lossless 32-Bit Modular Arithmetic)
 
-Each channel plane starts with `seed = sample[0]` stored verbatim as `uint32 LE` (4 bytes), followed by `N - 1` unsigned LEB128 varints (1–5 bytes each):
+Each PPG channel plane starts with `seed = sample[0]` stored verbatim as `uint32 LE` (4 bytes), followed by `N - 1` unsigned LEB128 varints (1–5 bytes each):
 
 1. Let `d1[i] = (sample[i] - sample[i-1]) mod 2^32` for `i >= 1`.
 2. **Codec `1` (`delta1`):** Encode `ZigZag32(d1[i])` for `i = 1 .. N-1`.
@@ -95,27 +109,49 @@ Each channel plane starts with `seed = sample[0]` stored verbatim as `uint32 LE`
 
 Because every operation uses exact 32-bit modular arithmetic and each chunk stores an explicit 32-bit `seed`, reconstruction is bit-for-bit lossless across `[0, 2^32 - 1]` (including AFE baseline jumps or 32-bit signed-underflow transients).
 
-### 5.4 Browser JavaScript Decoding Outline
+### 5.4 Uncompressed `ACC1` Chunk Layout (Gen2 3-Axis Accelerometer)
+
+When Gen2 `0x14` notifications are active, accelerometer batches are buffered separately and emitted as independent `"ACC1"` gzip members inside the same `.ppg.gz` file:
+
+| Offset | Size | Type | Field | Description |
+|---|---|---|---|---|
+| `0` | `4` | `char[4]` | `magic` | `"ACC1"` (`0x41 0x43 0x43 0x31`) |
+| `4` | `1` | `uint8` | `version` | `1` |
+| `5` | `1` | `uint8` | `codec` | `1` (planar signed 16-bit `delta1` + ZigZag32-varint) |
+| `6` | `2` | `uint16 LE` | `flags` | Same `PPG_FLAG_*` bitmask (`DISCONTINUITY`, etc.) |
+| `8` | `8` | `int64 LE` | `start_epoch_us` | UTC Unix timestamp of sample `0` (microseconds) |
+| `16` | `4` | `uint32 LE` | `duration_us` | Elapsed chunk span |
+| `20` | `2` | `uint16 LE` | `sample_count` | `N` (`1 .. 100`) |
+| `22` | `2` | `uint16 LE` | `nominal_hz_x10` | `100` (`10.0 Hz` delivered rate) |
+| `24` | `var` | binary | `ax_plane` | `int16 LE` seed (`2 B`) + `N - 1` `ZigZag32(d1)` varints |
+| `...` | `var` | binary | `ay_plane` | `int16 LE` seed (`2 B`) + `N - 1` `ZigZag32(d1)` varints |
+| `...` | `var` | binary | `az_plane` | `int16 LE` seed (`2 B`) + `N - 1` `ZigZag32(d1)` varints |
+
+In each `ACC1` plane, `d1[i] = (int32)sample[i] - (int32)sample[i-1]` is ZigZag32-encoded (sign-extended back to `int32` on decode and bounds-checked against `[-32768, 32767]`).
+
+### 5.5 Browser JavaScript Decoding Outline
 
 ```js
 const raw = new Uint8Array(await new Response(
   resp.body.pipeThrough(new DecompressionStream('gzip'))
 ).arrayBuffer());
-// Multi-member gzip decompresses to concatenated PPG1 chunks in raw:
-// walk offset while offset + 24 <= raw.length, decode header + 2 channels + flags.
+// Multi-member gzip decompresses to concatenated PPG1 and ACC1 chunks in raw:
+// inspect magic ('PPG1' vs 'ACC1') at offset 0..3 and walk chunks sequentially.
 ```
 
 ## 6. Acceptance Criteria
 
 - [x] `OX_PROBE_LIVE_PPG` is selectable in the Web UI and `/api/ox/pair` / `/api/ox/probe-mode` for both Gen1 and Gen2 rings.
-- [x] Gen2 burst-drains `0x05` until `cnt < 102` and Gen1 burst-drains `0x1C(0x00)` until `cnt < 50`, writing `/PPG/YYYYMMDD/raw_ppg_<id>.ppg.gz` cleanly.
-- [x] Torn-tail `.ppg.gz` truncation preserves all prior gzip members, and pause/resume appends cleanly with `PPG_FLAG_DISCONTINUITY`.
-- [x] Sample Python decoder (`scripts/ppg_decoder.py`) and host tests (`ppg_writer_test.c`, `ppg_contract_test.py`) pass.
+- [x] Gen2 enables `0x10(0x0D)` auto-push (`0x11` vitals + `0x13` 150 Hz PPG + `0x14` 3-axis ACC) with automatic fallback to `0x04` + burst-drained `0x05`; Gen1 uses `write-without-response` when advertised and burst-drains `0x1C(0x00)`.
+- [x] `OX_PROBE_LIVE_PPG` skips post-session ring file downloads, disconnects immediately on confirmed off-finger, and emits 6-channel `SNTv3` (`vitals.snt` + `perfusion_index`).
+- [x] Torn-tail `.ppg.gz` truncation preserves all prior `PPG1`/`ACC1` gzip members, and pause/resume appends cleanly with `PPG_FLAG_DISCONTINUITY`.
+- [x] Sample Python decoder (`scripts/ppg_decoder.py`) and host tests (`ppg_writer_test.c`, `ppg_contract_test.py`) pass for both `PPG1` and `ACC1`.
 
 ## 7. Security / privacy considerations
 
-`.ppg.gz` recordings contain optical pulse waveforms and timing metadata on SD under `/PPG/` (accessible only via configured user interfaces/FTP/SMB shares matching existing `.csv` behavior). Unit tests and contract fixtures use strictly synthetic mathematical waveforms — zero real patient data.
+`.ppg.gz` recordings contain optical pulse waveforms, accelerometer samples, and timing metadata on SD under `/PPG/` (accessible only via configured user interfaces/FTP/SMB shares matching existing `.csv` behavior). Unit tests and contract fixtures use strictly synthetic mathematical waveforms — zero real patient data.
 
 ## 8. Changelog
 
+- 2026-12-01: Added Gen2 `0x10(0x0D)`/`0x14` 3-axis ACC (`ACC1` chunks), fixed `0x05`/`0x13` offset-2 header layout, added Gen1 `write-no-rsp` + exhaustive ACC absence documentation, and switched `OX_PROBE_LIVE_PPG` to live-only 6-channel `SNTv3` (+ optical IR `PI%`) finalization.
 - 2026-12-01: Initial implementation covering Gen1 (`0x17`/`0x1C`), Gen2 (`0x04`/`0x05` burst-drain), and `PPG1` `.ppg.gz` binary format.

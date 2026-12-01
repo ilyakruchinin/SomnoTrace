@@ -54,7 +54,7 @@ struct ppg_writer {
     uint16_t nominal_hz_x10;
     uint32_t chunks_written;
 
-    /* Staging buffer for the currently accumulating chunk */
+    /* Staging buffer for the currently accumulating PPG1 chunk */
     uint32_t ch1[PPG_CHUNK_MAX_SAMPLES];
     uint32_t ch2[PPG_CHUNK_MAX_SAMPLES];
     uint8_t  sflags[PPG_CHUNK_MAX_SAMPLES];
@@ -63,6 +63,16 @@ struct ppg_writer {
     bool     next_discont;
     int64_t  chunk_start_us;
     int64_t  last_batch_end_us;
+
+    /* Staging buffer for currently accumulating ACC1 chunk */
+    int16_t  acc_x[PPG_ACC_MAX_SAMPLES];
+    int16_t  acc_y[PPG_ACC_MAX_SAMPLES];
+    int16_t  acc_z[PPG_ACC_MAX_SAMPLES];
+    uint16_t acc_count;
+    uint16_t acc_chunk_flags;
+    bool     acc_next_discont;
+    int64_t  acc_chunk_start_us;
+    int64_t  acc_last_batch_end_us;
 
     uint8_t  raw_buf[PPG_RAW_BUF_CAP];
     uint8_t  comp_buf[PPG_COMP_BUF_CAP];
@@ -211,6 +221,72 @@ static bool decode_channel(const uint8_t *in, size_t len, size_t *pos,
     return true;
 }
 
+static bool encode_acc_channel(uint8_t *out, size_t cap, size_t *pos,
+                               const int16_t *vals, uint16_t count)
+{
+    if (*pos + 2u > cap) return false;
+    put_u16_le(out + *pos, (uint16_t)vals[0]);
+    *pos += 2u;
+
+    int32_t prev = (int32_t)vals[0];
+    for (uint16_t i = 1; i < count; i++) {
+        int32_t cur = (int32_t)vals[i];
+        uint32_t diff = (uint32_t)(cur - prev);
+        prev = cur;
+        if (!write_uvarint32(out, cap, pos, zz32_encode(diff)))
+            return false;
+    }
+    return true;
+}
+
+static bool decode_acc_channel(const uint8_t *in, size_t len, size_t *pos,
+                               int16_t *out, uint16_t count)
+{
+    if (*pos + 2u > len) return false;
+    int32_t prev = (int32_t)(int16_t)get_u16_le(in + *pos);
+    *pos += 2u;
+    out[0] = (int16_t)prev;
+
+    for (uint16_t i = 1; i < count; i++) {
+        uint32_t zz = 0;
+        if (!read_uvarint32(in, len, pos, &zz))
+            return false;
+        int32_t diff = (int32_t)zz32_decode(zz);
+        int32_t val = prev + diff;
+        if (val < INT16_MIN || val > INT16_MAX) return false;
+        prev = val;
+        out[i] = (int16_t)val;
+    }
+    return true;
+}
+
+static void write_chunk_hdr(uint8_t *out, const char magic[4],
+                            uint8_t codec, uint16_t flags,
+                            int64_t start_epoch_us, uint32_t duration_us,
+                            uint16_t count, uint16_t nominal_hz_x10)
+{
+    memcpy(out, magic, 4);
+    out[4] = (uint8_t)PPG_CHUNK_VERSION;
+    out[5] = codec;
+    put_u16_le(out + 6, flags);
+    put_i64_le(out + 8, start_epoch_us);
+    put_u32_le(out + 16, duration_us);
+    put_u16_le(out + 20, count);
+    put_u16_le(out + 22, nominal_hz_x10);
+}
+
+static void read_chunk_hdr(const uint8_t *in, ppg_chunk_hdr_t *hdr)
+{
+    memcpy(hdr->magic, in, 4);
+    hdr->version = in[4];
+    hdr->codec = in[5];
+    hdr->flags = get_u16_le(in + 6);
+    hdr->start_epoch_us = get_i64_le(in + 8);
+    hdr->duration_us = get_u32_le(in + 16);
+    hdr->sample_count = get_u16_le(in + 20);
+    hdr->nominal_hz_x10 = get_u16_le(in + 22);
+}
+
 /* ── Pure chunk codec ──────────────────────────────────────────────── */
 
 size_t ppg_encode_chunk(uint8_t *out, size_t out_cap,
@@ -226,17 +302,11 @@ size_t ppg_encode_chunk(uint8_t *out, size_t out_cap,
         out_cap < PPG_CHUNK_HDR_SIZE)
         return 0;
 
-    out[0] = PPG_CHUNK_MAGIC_0;
-    out[1] = PPG_CHUNK_MAGIC_1;
-    out[2] = PPG_CHUNK_MAGIC_2;
-    out[3] = PPG_CHUNK_MAGIC_3;
-    out[4] = (uint8_t)PPG_CHUNK_VERSION;
-    out[5] = codec;
-    put_u16_le(out + 6, flags);
-    put_i64_le(out + 8, start_epoch_us);
-    put_u32_le(out + 16, duration_us);
-    put_u16_le(out + 20, count);
-    put_u16_le(out + 22, nominal_hz_x10);
+    static const char magic[4] = {
+        PPG_CHUNK_MAGIC_0, PPG_CHUNK_MAGIC_1, PPG_CHUNK_MAGIC_2, PPG_CHUNK_MAGIC_3
+    };
+    write_chunk_hdr(out, magic, codec, flags, start_epoch_us,
+                    duration_us, count, nominal_hz_x10);
 
     size_t pos = PPG_CHUNK_HDR_SIZE;
     if (!encode_channel(out, out_cap, &pos, codec, ch1, count)) return 0;
@@ -261,14 +331,7 @@ int ppg_decode_chunk(const uint8_t *in, size_t in_len,
         return -1;
 
     ppg_chunk_hdr_t hdr;
-    memcpy(hdr.magic, in, 4);
-    hdr.version = in[4];
-    hdr.codec = in[5];
-    hdr.flags = get_u16_le(in + 6);
-    hdr.start_epoch_us = get_i64_le(in + 8);
-    hdr.duration_us = get_u32_le(in + 16);
-    hdr.sample_count = get_u16_le(in + 20);
-    hdr.nominal_hz_x10 = get_u16_le(in + 22);
+    read_chunk_hdr(in, &hdr);
 
     if (hdr.version != PPG_CHUNK_VERSION ||
         (hdr.codec != PPG_CODEC_DELTA1 && hdr.codec != PPG_CODEC_DELTA2) ||
@@ -287,6 +350,65 @@ int ppg_decode_chunk(const uint8_t *in, size_t in_len,
 
     memcpy(flags_out, in + pos, hdr.sample_count);
     pos += hdr.sample_count;
+    *hdr_out = hdr;
+    return (int)pos;
+}
+
+size_t ppg_encode_acc_chunk(uint8_t *out, size_t out_cap,
+                            uint16_t flags,
+                            int64_t start_epoch_us, uint32_t duration_us,
+                            uint16_t nominal_hz_x10,
+                            const int16_t *ax, const int16_t *ay, const int16_t *az,
+                            uint16_t count)
+{
+    if (!out || !ax || !ay || !az ||
+        count == 0 || count > PPG_ACC_MAX_SAMPLES ||
+        out_cap < PPG_CHUNK_HDR_SIZE)
+        return 0;
+
+    static const char magic[4] = {
+        PPG_ACC_MAGIC_0, PPG_ACC_MAGIC_1, PPG_ACC_MAGIC_2, PPG_ACC_MAGIC_3
+    };
+    write_chunk_hdr(out, magic, PPG_CODEC_DELTA1, flags, start_epoch_us,
+                    duration_us, count, nominal_hz_x10);
+
+    size_t pos = PPG_CHUNK_HDR_SIZE;
+    if (!encode_acc_channel(out, out_cap, &pos, ax, count)) return 0;
+    if (!encode_acc_channel(out, out_cap, &pos, ay, count)) return 0;
+    if (!encode_acc_channel(out, out_cap, &pos, az, count)) return 0;
+    return pos;
+}
+
+int ppg_decode_acc_chunk(const uint8_t *in, size_t in_len,
+                         ppg_chunk_hdr_t *hdr_out,
+                         int16_t *ax_out, int16_t *ay_out, int16_t *az_out,
+                         uint16_t max_samples)
+{
+    if (!in || in_len < PPG_CHUNK_HDR_SIZE || !hdr_out ||
+        !ax_out || !ay_out || !az_out)
+        return -1;
+
+    if (in[0] != PPG_ACC_MAGIC_0 || in[1] != PPG_ACC_MAGIC_1 ||
+        in[2] != PPG_ACC_MAGIC_2 || in[3] != PPG_ACC_MAGIC_3)
+        return -1;
+
+    ppg_chunk_hdr_t hdr;
+    read_chunk_hdr(in, &hdr);
+
+    if (hdr.version != PPG_CHUNK_VERSION ||
+        hdr.codec != PPG_CODEC_DELTA1 ||
+        hdr.sample_count == 0 ||
+        hdr.sample_count > PPG_ACC_MAX_SAMPLES ||
+        hdr.sample_count > max_samples)
+        return -1;
+
+    size_t pos = PPG_CHUNK_HDR_SIZE;
+    if (!decode_acc_channel(in, in_len, &pos, ax_out, hdr.sample_count))
+        return -1;
+    if (!decode_acc_channel(in, in_len, &pos, ay_out, hdr.sample_count))
+        return -1;
+    if (!decode_acc_channel(in, in_len, &pos, az_out, hdr.sample_count))
+        return -1;
     *hdr_out = hdr;
     return (int)pos;
 }
@@ -409,29 +531,43 @@ int ppg_writer_open(ppg_writer_t *w, const char *path, bool append,
     w->next_discont = true;
     w->chunk_start_us = 0;
     w->last_batch_end_us = 0;
+    w->acc_count = 0;
+    w->acc_chunk_flags = 0;
+    w->acc_next_discont = true;
+    w->acc_chunk_start_us = 0;
+    w->acc_last_batch_end_us = 0;
     return 0;
 }
 
-int ppg_writer_flush(ppg_writer_t *w, bool do_fsync)
+static uint32_t compute_chunk_dur_us(int64_t start_us, int64_t end_us,
+                                     uint16_t count, uint16_t nominal_hz_x10)
 {
-    if (!w || !w->f) return -1;
-    if (w->count == 0) {
-        if (do_fsync) {
-            if (fflush(w->f) != 0 || fsync(fileno(w->f)) != 0)
-                return -1;
-        }
-        return 0;
-    }
-
-    int64_t span = w->last_batch_end_us - w->chunk_start_us;
+    int64_t span = end_us - start_us;
     if (span <= 0) {
-        span = ((int64_t)w->count * 10000000LL) /
-               (int64_t)(w->nominal_hz_x10 ? w->nominal_hz_x10 : 1500u);
+        span = ((int64_t)count * 10000000LL) /
+               (int64_t)(nominal_hz_x10 ? nominal_hz_x10 : 1500u);
     }
-    uint32_t dur_us = (span > 0 && span <= (int64_t)UINT32_MAX)
-                          ? (uint32_t)span
-                          : (uint32_t)UINT32_MAX;
+    return (span > 0 && span <= (int64_t)UINT32_MAX)
+               ? (uint32_t)span
+               : (uint32_t)UINT32_MAX;
+}
 
+static int finish_member_io(ppg_writer_t *w, bool do_fsync)
+{
+    if (fflush(w->f) != 0) return -1;
+    if ((do_fsync || (w->chunks_written % 2u) == 0u) &&
+        fsync(fileno(w->f)) != 0)
+        return -1;
+    return 0;
+}
+
+static int flush_ppg_chunk(ppg_writer_t *w, bool do_io)
+{
+    if (w->count == 0) return 0;
+
+    uint32_t dur_us = compute_chunk_dur_us(w->chunk_start_us,
+                                           w->last_batch_end_us,
+                                           w->count, w->nominal_hz_x10);
     uint16_t flags = (uint16_t)(w->base_flags | w->chunk_flags);
     size_t raw_len = ppg_encode_chunk(w->raw_buf, PPG_RAW_BUF_CAP,
                                       w->codec, flags,
@@ -444,12 +580,46 @@ int ppg_writer_flush(ppg_writer_t *w, bool do_fsync)
     w->chunks_written++;
     w->count = 0;
     w->chunk_flags = 0;
+    return do_io ? finish_member_io(w, false) : 0;
+}
 
-    if (fflush(w->f) != 0) return -1;
-    if ((do_fsync || (w->chunks_written % 2u) == 0u) &&
-        fsync(fileno(w->f)) != 0)
-        return -1;
-    return 0;
+static int flush_acc_chunk(ppg_writer_t *w, bool do_io)
+{
+    if (w->acc_count == 0) return 0;
+
+    uint32_t dur_us = compute_chunk_dur_us(w->acc_chunk_start_us,
+                                           w->acc_last_batch_end_us,
+                                           w->acc_count, 100u);
+    uint16_t flags = (uint16_t)(w->base_flags | w->acc_chunk_flags);
+    size_t raw_len = ppg_encode_acc_chunk(w->raw_buf, PPG_RAW_BUF_CAP,
+                                          flags,
+                                          w->acc_chunk_start_us, dur_us,
+                                          100u,
+                                          w->acc_x, w->acc_y, w->acc_z,
+                                          w->acc_count);
+    if (raw_len == 0) return -1;
+    if (write_gzip_member(w, w->raw_buf, raw_len) != 0) return -1;
+
+    w->chunks_written++;
+    w->acc_count = 0;
+    w->acc_chunk_flags = 0;
+    return do_io ? finish_member_io(w, false) : 0;
+}
+
+int ppg_writer_flush(ppg_writer_t *w, bool do_fsync)
+{
+    if (!w || !w->f) return -1;
+    if (w->count == 0 && w->acc_count == 0) {
+        if (do_fsync) {
+            if (fflush(w->f) != 0 || fsync(fileno(w->f)) != 0)
+                return -1;
+        }
+        return 0;
+    }
+
+    if (flush_ppg_chunk(w, false) != 0) return -1;
+    if (flush_acc_chunk(w, false) != 0) return -1;
+    return finish_member_io(w, do_fsync);
 }
 
 int ppg_writer_push_batch(ppg_writer_t *w,
@@ -474,7 +644,7 @@ int ppg_writer_push_batch(ppg_writer_t *w,
     bool explicit_break = ((extra_flags &
                             (PPG_FLAG_DISCONTINUITY | PPG_FLAG_FIFO_OVERFLOW)) != 0u);
     if (time_jump || explicit_break) {
-        if (w->count > 0 && ppg_writer_flush(w, false) != 0)
+        if (w->count > 0 && flush_ppg_chunk(w, true) != 0)
             return -1;
         w->next_discont = true;
     }
@@ -483,7 +653,7 @@ int ppg_writer_push_batch(ppg_writer_t *w,
     while (off < count) {
         uint16_t avail = (uint16_t)(PPG_CHUNK_MAX_SAMPLES - w->count);
         if (avail == 0) {
-            if (ppg_writer_flush(w, false) != 0) return -1;
+            if (flush_ppg_chunk(w, true) != 0) return -1;
             avail = PPG_CHUNK_MAX_SAMPLES;
         }
         uint16_t take = (uint16_t)(count - off);
@@ -510,7 +680,68 @@ int ppg_writer_push_batch(ppg_writer_t *w,
         extra_flags &= (uint16_t)~(PPG_FLAG_DISCONTINUITY | PPG_FLAG_FIFO_OVERFLOW);
 
         if (w->count == PPG_CHUNK_MAX_SAMPLES) {
-            if (ppg_writer_flush(w, false) != 0) return -1;
+            if (flush_ppg_chunk(w, true) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
+int ppg_writer_push_acc(ppg_writer_t *w,
+                        int64_t batch_start_us, uint32_t batch_duration_us,
+                        const int16_t *ax, const int16_t *ay, const int16_t *az,
+                        uint16_t count, uint16_t extra_flags)
+{
+    if (!w || !w->f || !ax || !ay || !az) return -1;
+    if (count == 0) return 0;
+
+    int64_t dur = (int64_t)batch_duration_us;
+    if (dur <= 0) {
+        dur = ((int64_t)count * 10000000LL) / 100LL; /* nominal 10 Hz */
+    }
+
+    bool has_prev = (w->acc_last_batch_end_us > 0);
+    int64_t gap = has_prev ? (batch_start_us - w->acc_last_batch_end_us) : 0;
+    bool time_jump = has_prev &&
+                     ((gap < -PPG_GAP_THRESHOLD_US) || (gap > PPG_GAP_THRESHOLD_US));
+    bool explicit_break = ((extra_flags &
+                            (PPG_FLAG_DISCONTINUITY | PPG_FLAG_FIFO_OVERFLOW)) != 0u);
+    if (time_jump || explicit_break) {
+        if (w->acc_count > 0 && flush_acc_chunk(w, true) != 0)
+            return -1;
+        w->acc_next_discont = true;
+    }
+
+    uint16_t off = 0;
+    while (off < count) {
+        uint16_t avail = (uint16_t)(PPG_ACC_MAX_SAMPLES - w->acc_count);
+        if (avail == 0) {
+            if (flush_acc_chunk(w, true) != 0) return -1;
+            avail = PPG_ACC_MAX_SAMPLES;
+        }
+        uint16_t take = (uint16_t)(count - off);
+        if (take > avail) take = avail;
+
+        int64_t slice_start_us = batch_start_us + (dur * (int64_t)off) / (int64_t)count;
+        int64_t slice_end_us   = batch_start_us + (dur * (int64_t)(off + take)) / (int64_t)count;
+
+        if (w->acc_count == 0) {
+            w->acc_chunk_start_us = slice_start_us;
+            w->acc_chunk_flags = w->acc_next_discont ? PPG_FLAG_DISCONTINUITY : 0u;
+            w->acc_next_discont = false;
+        }
+        w->acc_chunk_flags |= (uint16_t)(extra_flags & ~PPG_FLAG_DISCONTINUITY);
+
+        memcpy(w->acc_x + w->acc_count, ax + off, take * sizeof(int16_t));
+        memcpy(w->acc_y + w->acc_count, ay + off, take * sizeof(int16_t));
+        memcpy(w->acc_z + w->acc_count, az + off, take * sizeof(int16_t));
+        w->acc_count += take;
+        w->acc_last_batch_end_us = slice_end_us;
+        off += take;
+
+        extra_flags &= (uint16_t)~(PPG_FLAG_DISCONTINUITY | PPG_FLAG_FIFO_OVERFLOW);
+
+        if (w->acc_count == PPG_ACC_MAX_SAMPLES) {
+            if (flush_acc_chunk(w, true) != 0) return -1;
         }
     }
     return 0;
@@ -527,6 +758,9 @@ int ppg_writer_close(ppg_writer_t *w)
     w->count = 0;
     w->chunk_flags = 0;
     w->next_discont = true;
+    w->acc_count = 0;
+    w->acc_chunk_flags = 0;
+    w->acc_next_discont = true;
     return rc;
 }
 

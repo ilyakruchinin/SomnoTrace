@@ -45,8 +45,9 @@ extern "C" {
 #define OXIMETRY_CANONICAL_SNT_MAGIC       0x33544e53u /* little-endian "SNT3" */
 #define OXIMETRY_CANONICAL_SNT_VERSION     3u
 #define OXIMETRY_CANONICAL_SNT_HEADER_LEN  64u
-#define OXIMETRY_CANONICAL_SNT_MISSING     INT16_MIN
-#define OXIMETRY_CANONICAL_VITALS_CHANNELS 5u
+#define OXIMETRY_CANONICAL_SNT_MISSING        INT16_MIN
+#define OXIMETRY_CANONICAL_VITALS_CHANNELS    5u
+#define OXIMETRY_CANONICAL_VITALS_CHANNELS_PI 6u
 
 /* Interleaved INT16 channels in vitals.snt.  The canonical status is a bit
  * mask: bit 0 means missing SpO2, bit 1 means missing pulse. */
@@ -55,6 +56,7 @@ extern "C" {
 #define OXIMETRY_CANONICAL_VITALS_MOTION_FLAGS  2u
 #define OXIMETRY_CANONICAL_VITALS_STATUS        3u
 #define OXIMETRY_CANONICAL_VITALS_SOURCE_STATUS 4u
+#define OXIMETRY_CANONICAL_VITALS_PI            5u  /* x0.01 % (live PPG only) */
 
 /* Create .somnotrace/oximetry and its canonical children:
  * devices, inbox, staging, recordings, quarantine, and state. */

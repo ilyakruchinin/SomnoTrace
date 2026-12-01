@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Iterator
 
 PPG_MAGIC = b"PPG1"
+ACC_MAGIC = b"ACC1"
 PPG_HDR_STRUCT = struct.Struct("<4sBBHqIHH")  # 24 bytes
 PPG_CODEC_DELTA1 = 1
 PPG_CODEC_DELTA2 = 2
@@ -91,6 +92,37 @@ class PpgChunk:
         ]
 
 
+@dataclasses.dataclass
+class AccChunk:
+    chunk_idx: int
+    version: int
+    codec: int
+    flags: int
+    start_epoch_us: int
+    duration_us: int
+    nominal_hz_x10: int
+    ax: list[int]
+    ay: list[int]
+    az: list[int]
+
+    @property
+    def sample_count(self) -> int:
+        return len(self.ax)
+
+    @property
+    def is_discontinuity(self) -> bool:
+        return bool(self.flags & PPG_FLAG_DISCONTINUITY)
+
+    def sample_timestamps_us(self) -> list[int]:
+        n = len(self.ax)
+        if n <= 0:
+            return []
+        return [
+            self.start_epoch_us + (self.duration_us * k) // n
+            for k in range(n)
+        ]
+
+
 def _read_uvarint32(buf: bytes, pos: int) -> tuple[int, int]:
     val = 0
     for shift in range(0, 35, 7):
@@ -125,6 +157,59 @@ def _decode_channel(buf: bytes, pos: int, codec: int, count: int) -> tuple[list[
         out.append(prev)
         prev_d1 = d1
     return out, pos
+
+
+def _decode_acc_channel(buf: bytes, pos: int, count: int) -> tuple[list[int], int]:
+    if pos + 2 > len(buf):
+        raise ValueError("Truncated channel seed in ACC1 payload")
+    prev = struct.unpack_from("<h", buf, pos)[0]
+    pos += 2
+    out = [prev]
+    for _ in range(1, count):
+        zz, pos = _read_uvarint32(buf, pos)
+        u32 = _zz32_decode(zz)
+        diff = u32 - 0x100000000 if (u32 & 0x80000000) else u32
+        val = prev + diff
+        if val < -32768 or val > 32767:
+            raise ValueError(f"ACC1 sample out of int16 range: {val}")
+        out.append(val)
+        prev = val
+    return out, pos
+
+
+def decode_acc1_chunk(raw: bytes, chunk_idx: int = 0) -> tuple[AccChunk, int]:
+    """Decode one uncompressed ACC1 chunk from bytes; returns (AccChunk, consumed)."""
+    if len(raw) < PPG_HDR_STRUCT.size:
+        raise ValueError(f"ACC1 chunk too short ({len(raw)} < {PPG_HDR_STRUCT.size})")
+    magic, ver, codec, flags, start_us, dur_us, cnt, hz10 = PPG_HDR_STRUCT.unpack_from(raw, 0)
+    if magic != ACC_MAGIC:
+        raise ValueError(f"Bad ACC1 magic: {magic!r}")
+    if ver != 1:
+        raise ValueError(f"Unsupported ACC1 version: {ver}")
+    if codec != PPG_CODEC_DELTA1:
+        raise ValueError(f"Unsupported ACC1 codec: {codec}")
+    if cnt == 0:
+        raise ValueError("ACC1 chunk has sample_count == 0")
+
+    pos = PPG_HDR_STRUCT.size
+    ax, pos = _decode_acc_channel(raw, pos, cnt)
+    ay, pos = _decode_acc_channel(raw, pos, cnt)
+    az, pos = _decode_acc_channel(raw, pos, cnt)
+    return (
+        AccChunk(
+            chunk_idx=chunk_idx,
+            version=ver,
+            codec=codec,
+            flags=flags,
+            start_epoch_us=start_us,
+            duration_us=dur_us,
+            nominal_hz_x10=hz10,
+            ax=ax,
+            ay=ay,
+            az=az,
+        ),
+        pos,
+    )
 
 
 def decode_ppg1_chunk(raw: bytes, chunk_idx: int = 0) -> tuple[PpgChunk, int]:
@@ -198,24 +283,40 @@ def iter_ppg_gz_members(data: bytes, strict: bool = False) -> tuple[list[bytes],
     return members, False
 
 
-def decode_ppg_gz_bytes(data: bytes, strict: bool = False) -> tuple[list[PpgChunk], bool]:
-    """Decode all intact PPG1 chunks from .ppg.gz file bytes."""
+def decode_ppg_gz_stream(data: bytes, strict: bool = False) -> tuple[list[PpgChunk], list[AccChunk], bool]:
+    """Decode all intact PPG1 and ACC1 chunks from .ppg.gz file bytes."""
     members, truncated = iter_ppg_gz_members(data, strict=strict)
-    chunks: list[PpgChunk] = []
-    idx = 0
+    ppg_chunks: list[PpgChunk] = []
+    acc_chunks: list[AccChunk] = []
+    ppg_idx = 0
+    acc_idx = 0
     for member in members:
         off = 0
         while off < len(member):
+            magic = member[off : off + 4]
             try:
-                chunk, used = decode_ppg1_chunk(member[off:], chunk_idx=idx)
+                if magic == PPG_MAGIC:
+                    chunk, used = decode_ppg1_chunk(member[off:], chunk_idx=ppg_idx)
+                    ppg_chunks.append(chunk)
+                    ppg_idx += 1
+                elif magic == ACC_MAGIC:
+                    achunk, used = decode_acc1_chunk(member[off:], chunk_idx=acc_idx)
+                    acc_chunks.append(achunk)
+                    acc_idx += 1
+                else:
+                    raise ValueError(f"Unknown chunk magic {magic!r}")
             except ValueError:
                 if strict:
                     raise
-                return chunks, True
-            chunks.append(chunk)
-            idx += 1
+                return ppg_chunks, acc_chunks, True
             off += used
-    return chunks, truncated
+    return ppg_chunks, acc_chunks, truncated
+
+
+def decode_ppg_gz_bytes(data: bytes, strict: bool = False) -> tuple[list[PpgChunk], bool]:
+    """Decode all intact PPG1 chunks from .ppg.gz file bytes (skipping ACC1)."""
+    ppg_chunks, _, truncated = decode_ppg_gz_stream(data, strict=strict)
+    return ppg_chunks, truncated
 
 
 def decode_ppg_gz_file(path: Path, strict: bool = False) -> tuple[list[PpgChunk], bool]:
@@ -223,16 +324,11 @@ def decode_ppg_gz_file(path: Path, strict: bool = False) -> tuple[list[PpgChunk]
 
 
 def write_csv(chunks: list[PpgChunk], out_csv: Path) -> int:
-    """Export decoded chunks to CSV matching SomnoTrace's lossless raw schema."""
+    """Export decoded PPG1 chunks to CSV matching SomnoTrace's lossless raw schema."""
     rows = 0
-    is_gen1 = any(c.is_gen1 for c in chunks)
-    c1_name = "ir_raw" if is_gen1 else "ch1_raw"
-    c2_name = "red_raw" if is_gen1 else "ch2_raw"
-    f_name = "motion" if is_gen1 else "flag"
-
     with out_csv.open("w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["unix_ts", "sample_idx", "chunk_idx", "discont", f_name, c1_name, c2_name])
+        w.writerow(["unix_ts", "sample_idx", "chunk_idx", "discont", "motion", "ir_raw", "red_raw"])
         sample_idx = 0
         for ch in chunks:
             tss = ch.sample_timestamps_us()
@@ -252,31 +348,65 @@ def write_csv(chunks: list[PpgChunk], out_csv: Path) -> int:
     return rows
 
 
+def write_acc_csv(chunks: list[AccChunk], out_csv: Path) -> int:
+    """Export decoded ACC1 3-axis accelerometer chunks to CSV."""
+    rows = 0
+    with out_csv.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["unix_ts", "sample_idx", "chunk_idx", "discont", "ax", "ay", "az"])
+        sample_idx = 0
+        for ch in chunks:
+            tss = ch.sample_timestamps_us()
+            dis = 1 if ch.is_discontinuity else 0
+            for k in range(ch.sample_count):
+                w.writerow([
+                    f"{tss[k] / 1_000_000:.6f}",
+                    sample_idx,
+                    ch.chunk_idx,
+                    dis if k == 0 else 0,
+                    ch.ax[k],
+                    ch.ay[k],
+                    ch.az[k],
+                ])
+                sample_idx += 1
+                rows += 1
+    return rows
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Decode SomnoTrace .ppg.gz (PPG1) binary files")
+    ap = argparse.ArgumentParser(description="Decode SomnoTrace .ppg.gz (PPG1 + ACC1) binary files")
     ap.add_argument("input", type=Path, help="Path to raw_ppg_*.ppg.gz")
-    ap.add_argument("--csv", type=Path, help="Write decoded samples to CSV")
+    ap.add_argument("--csv", type=Path, help="Write decoded PPG1 samples to CSV")
+    ap.add_argument("--acc-csv", type=Path, help="Write decoded ACC1 3-axis samples to CSV")
     ap.add_argument("--json-summary", action="store_true", help="Print JSON summary")
     ap.add_argument("--strict", action="store_true", help="Fail instead of recovering from truncated tails")
     args = ap.parse_args()
 
     raw_bytes = args.input.read_bytes()
-    chunks, truncated = decode_ppg_gz_file(args.input, strict=args.strict)
+    chunks, acc_chunks, truncated = decode_ppg_gz_stream(raw_bytes, strict=args.strict)
     total_samples = sum(c.sample_count for c in chunks)
+    total_acc = sum(c.sample_count for c in acc_chunks)
     disconts = sum(1 for c in chunks if c.is_discontinuity)
     overflows = sum(1 for c in chunks if c.flags & PPG_FLAG_FIFO_OVERFLOW)
 
     if args.csv:
         written = write_csv(chunks, args.csv)
         if not args.json_summary:
-            print(f"Wrote {written} samples ({len(chunks)} chunks, truncated_tail={truncated}) -> {args.csv}")
+            print(f"Wrote {written} PPG samples ({len(chunks)} chunks, truncated_tail={truncated}) -> {args.csv}")
 
-    if args.json_summary or not args.csv:
+    if args.acc_csv:
+        acc_written = write_acc_csv(acc_chunks, args.acc_csv)
+        if not args.json_summary:
+            print(f"Wrote {acc_written} ACC samples ({len(acc_chunks)} chunks) -> {args.acc_csv}")
+
+    if args.json_summary or (not args.csv and not args.acc_csv):
         summary = {
             "file": str(args.input),
             "compressed_bytes": len(raw_bytes),
             "chunks": len(chunks),
             "samples": total_samples,
+            "acc_chunks": len(acc_chunks),
+            "acc_samples": total_acc,
             "bytes_per_sample": round(len(raw_bytes) / total_samples, 3) if total_samples else 0.0,
             "discontinuities": disconts,
             "fifo_overflow_chunks": overflows,

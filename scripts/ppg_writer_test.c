@@ -46,6 +46,16 @@ static void synth_sample(uint32_t idx, uint32_t *ch1, uint32_t *ch2, uint8_t *fl
     *flg = (uint8_t)((idx % 150u == 0u) ? 1u : 0xE0u);
 }
 
+static void synth_acc(uint32_t idx, int16_t *ax, int16_t *ay, int16_t *az)
+{
+    /* Stepped ~2 Hz updates delivered at 10 Hz (~8192 LSB ≈ 1g) */
+    uint32_t step = idx / 5u;
+    double a = (double)step * 0.23;
+    *ax = (int16_t)(sin(a) * 6000.0);
+    *ay = (int16_t)(cos(a * 0.7) * 5500.0);
+    *az = (int16_t)(cos(a * 0.4) * 5000.0);
+}
+
 static size_t read_all_bytes(const char *path, uint8_t **out)
 {
     FILE *f = fopen(path, "rb");
@@ -65,21 +75,25 @@ static size_t read_all_bytes(const char *path, uint8_t **out)
 
 /* Decompress concatenated RFC 1952 gzip members via zlib (16 + MAX_WBITS),
  * stopping on torn tail if allow_truncated=true. */
-static int verify_gz_file(const char *path, bool allow_truncated,
-                          int *chunks_out, uint32_t *samples_out,
-                          uint32_t *discont_out, uint32_t *overflow_out,
-                          uint32_t *expected_idx_base)
+static int verify_gz_file_ex(const char *path, bool allow_truncated,
+                             int *chunks_out, uint32_t *samples_out,
+                             int *acc_chunks_out, uint32_t *acc_samples_out,
+                             uint32_t *discont_out, uint32_t *overflow_out,
+                             uint32_t *expected_idx_base)
 {
     uint8_t *gz = NULL;
     size_t gz_len = read_all_bytes(path, &gz);
     size_t pos = 0;
-    int chunks = 0;
-    uint32_t samples = 0, discont = 0, overflow = 0;
+    int chunks = 0, acc_chunks = 0;
+    uint32_t samples = 0, acc_samples = 0, discont = 0, overflow = 0;
 
     static uint8_t member_buf[16384];
     static uint32_t dec1[PPG_CHUNK_MAX_SAMPLES];
     static uint32_t dec2[PPG_CHUNK_MAX_SAMPLES];
     static uint8_t decf[PPG_CHUNK_MAX_SAMPLES];
+    static int16_t dax[PPG_ACC_MAX_SAMPLES];
+    static int16_t day[PPG_ACC_MAX_SAMPLES];
+    static int16_t daz[PPG_ACC_MAX_SAMPLES];
 
     while (pos < gz_len) {
         z_stream zs;
@@ -106,25 +120,44 @@ static int verify_gz_file(const char *path, bool allow_truncated,
 
         size_t off = 0;
         while (off < out_len) {
+            assert(out_len - off >= PPG_CHUNK_HDR_SIZE);
             ppg_chunk_hdr_t hdr;
-            int used = ppg_decode_chunk(member_buf + off, out_len - off,
+            int used = -1;
+            if (member_buf[off] == 'A' && member_buf[off + 1] == 'C' &&
+                member_buf[off + 2] == 'C' && member_buf[off + 3] == '1') {
+                used = ppg_decode_acc_chunk(member_buf + off, out_len - off,
+                                            &hdr, dax, day, daz,
+                                            PPG_ACC_MAX_SAMPLES);
+                assert(used > 0);
+                for (uint16_t i = 0; i < hdr.sample_count; i++) {
+                    int16_t ex, ey, ez;
+                    synth_acc(acc_samples + i, &ex, &ey, &ez);
+                    assert(dax[i] == ex);
+                    assert(day[i] == ey);
+                    assert(daz[i] == ez);
+                }
+                acc_samples += hdr.sample_count;
+                acc_chunks++;
+            } else {
+                used = ppg_decode_chunk(member_buf + off, out_len - off,
                                         &hdr, dec1, dec2, decf,
                                         PPG_CHUNK_MAX_SAMPLES);
-            assert(used > 0);
-            if (hdr.flags & PPG_FLAG_DISCONTINUITY) discont++;
-            if (hdr.flags & PPG_FLAG_FIFO_OVERFLOW) overflow++;
+                assert(used > 0);
+                if (hdr.flags & PPG_FLAG_DISCONTINUITY) discont++;
+                if (hdr.flags & PPG_FLAG_FIFO_OVERFLOW) overflow++;
 
-            for (uint16_t i = 0; i < hdr.sample_count; i++) {
-                uint32_t exp1, exp2;
-                uint8_t expf;
-                uint32_t gidx = expected_idx_base ? (expected_idx_base[0] + samples + i) : (samples + i);
-                synth_sample(gidx, &exp1, &exp2, &expf);
-                assert(dec1[i] == exp1);
-                assert(dec2[i] == exp2);
-                assert(decf[i] == expf);
+                for (uint16_t i = 0; i < hdr.sample_count; i++) {
+                    uint32_t exp1, exp2;
+                    uint8_t expf;
+                    uint32_t gidx = expected_idx_base ? (expected_idx_base[0] + samples + i) : (samples + i);
+                    synth_sample(gidx, &exp1, &exp2, &expf);
+                    assert(dec1[i] == exp1);
+                    assert(dec2[i] == exp2);
+                    assert(decf[i] == expf);
+                }
+                samples += hdr.sample_count;
+                chunks++;
             }
-            samples += hdr.sample_count;
-            chunks++;
             off += (size_t)used;
         }
     }
@@ -132,9 +165,21 @@ static int verify_gz_file(const char *path, bool allow_truncated,
     free(gz);
     if (chunks_out) *chunks_out = chunks;
     if (samples_out) *samples_out = samples;
+    if (acc_chunks_out) *acc_chunks_out = acc_chunks;
+    if (acc_samples_out) *acc_samples_out = acc_samples;
     if (discont_out) *discont_out = discont;
     if (overflow_out) *overflow_out = overflow;
     return 0;
+}
+
+static int verify_gz_file(const char *path, bool allow_truncated,
+                          int *chunks_out, uint32_t *samples_out,
+                          uint32_t *discont_out, uint32_t *overflow_out,
+                          uint32_t *expected_idx_base)
+{
+    return verify_gz_file_ex(path, allow_truncated, chunks_out, samples_out,
+                             NULL, NULL, discont_out, overflow_out,
+                             expected_idx_base);
 }
 
 static void test_chunk_codec_lossless_and_edge_cases(void)
@@ -285,14 +330,123 @@ static void test_streaming_resume_gap_and_truncation(void)
     remove(gap_path);
 }
 
+static void test_acc_chunk_codec_and_edge_cases(void)
+{
+    static int16_t ax[PPG_ACC_MAX_SAMPLES], ay[PPG_ACC_MAX_SAMPLES], az[PPG_ACC_MAX_SAMPLES];
+    static int16_t dx[PPG_ACC_MAX_SAMPLES], dy[PPG_ACC_MAX_SAMPLES], dz[PPG_ACC_MAX_SAMPLES];
+    static uint8_t raw[2048];
+    ppg_chunk_hdr_t hdr;
+
+    for (uint16_t i = 0; i < PPG_ACC_MAX_SAMPLES; i++)
+        synth_acc(i, &ax[i], &ay[i], &az[i]);
+    ax[0] = INT16_MIN;
+    ax[1] = INT16_MAX;
+    ay[0] = INT16_MAX;
+    ay[1] = INT16_MIN;
+    az[0] = -1;
+    az[1] = 0;
+
+    uint16_t counts[] = {1, 2, PPG_ACC_MAX_SAMPLES};
+    for (size_t ci = 0; ci < sizeof(counts) / sizeof(counts[0]); ci++) {
+        uint16_t n = counts[ci];
+        size_t len = ppg_encode_acc_chunk(raw, sizeof(raw),
+                                          PPG_FLAG_DISCONTINUITY,
+                                          1796090000000000LL, 10000000u, 100u,
+                                          ax, ay, az, n);
+        assert(len > PPG_CHUNK_HDR_SIZE);
+        int dec = ppg_decode_acc_chunk(raw, len, &hdr, dx, dy, dz, PPG_ACC_MAX_SAMPLES);
+        assert(dec == (int)len);
+        assert(hdr.magic[0] == 'A' && hdr.magic[1] == 'C' &&
+               hdr.magic[2] == 'C' && hdr.magic[3] == '1');
+        assert(hdr.version == PPG_CHUNK_VERSION);
+        assert(hdr.codec == PPG_CODEC_DELTA1);
+        assert(hdr.sample_count == n);
+        assert(hdr.nominal_hz_x10 == 100u);
+        assert(memcmp(dx, ax, n * sizeof(int16_t)) == 0);
+        assert(memcmp(dy, ay, n * sizeof(int16_t)) == 0);
+        assert(memcmp(dz, az, n * sizeof(int16_t)) == 0);
+    }
+
+    assert(ppg_encode_acc_chunk(NULL, sizeof(raw), 0, 0, 0, 100, ax, ay, az, 1) == 0);
+    assert(ppg_encode_acc_chunk(raw, 10, 0, 0, 0, 100, ax, ay, az, 1) == 0);
+    assert(ppg_encode_acc_chunk(raw, sizeof(raw), 0, 0, 0, 100, ax, ay, az, 0) == 0);
+    assert(ppg_decode_acc_chunk(raw, 10, &hdr, dx, dy, dz, PPG_ACC_MAX_SAMPLES) == -1);
+    raw[0] = 'P';
+    assert(ppg_decode_acc_chunk(raw, 100, &hdr, dx, dy, dz, PPG_ACC_MAX_SAMPLES) == -1);
+}
+
+static void emit_synthetic_acc_session(const char *path)
+{
+    ppg_writer_t *w = ppg_writer_create();
+    assert(w != NULL);
+    assert(ppg_writer_open(w, path, false, 0u, 1500u) == 0);
+
+    uint32_t b1[150], b2[150];
+    uint8_t bf[150];
+    int16_t ax[10], ay[10], az[10];
+    int64_t t0 = 1796090000000000LL;
+
+    /* 900 PPG samples (6s) + 120 ACC samples (12s at 10Hz) across 1s/0.5s pushes */
+    for (uint32_t s = 0; s < 6u; s++) {
+        for (uint16_t i = 0; i < 150u; i++)
+            synth_sample(s * 150u + i, &b1[i], &b2[i], &bf[i]);
+        assert(ppg_writer_push_batch(w, t0 + (int64_t)s * 1000000LL, 1000000u,
+                                     b1, b2, bf, 150u, 0u) == 0);
+        for (uint16_t i = 0; i < 10u; i++)
+            synth_acc(s * 10u + i, &ax[i], &ay[i], &az[i]);
+        assert(ppg_writer_push_acc(w, t0 + (int64_t)s * 1000000LL, 1000000u,
+                                   ax, ay, az, 10u, 0u) == 0);
+    }
+    assert(ppg_writer_close(w) == 0);
+
+    /* Resume append with additional PPG + ACC */
+    assert(ppg_writer_open(w, path, true, 0u, 1500u) == 0);
+    int64_t t_res = t0 + 600000000LL;
+    for (uint32_t s = 0; s < 6u; s++) {
+        for (uint16_t i = 0; i < 150u; i++)
+            synth_sample(900u + s * 150u + i, &b1[i], &b2[i], &bf[i]);
+        assert(ppg_writer_push_batch(w, t_res + (int64_t)s * 1000000LL, 1000000u,
+                                     b1, b2, bf, 150u, 0u) == 0);
+        for (uint16_t i = 0; i < 10u; i++)
+            synth_acc(60u + s * 10u + i, &ax[i], &ay[i], &az[i]);
+        assert(ppg_writer_push_acc(w, t_res + (int64_t)s * 1000000LL, 1000000u,
+                                   ax, ay, az, 10u, 0u) == 0);
+    }
+    assert(ppg_writer_close(w) == 0);
+    ppg_writer_destroy(w);
+}
+
+static void test_interleaved_ppg_acc_and_truncation(void)
+{
+    const char *path = "/tmp/somnotrace_ppg_acc_test.ppg.gz";
+    emit_synthetic_acc_session(path);
+
+    int ppg_c = 0, acc_c = 0;
+    uint32_t ppg_s = 0, acc_s = 0;
+    assert(verify_gz_file_ex(path, false, &ppg_c, &ppg_s, &acc_c, &acc_s,
+                             NULL, NULL, NULL) == 0);
+    assert(ppg_s == 1800u);
+    assert(acc_s == 120u);
+    assert(ppg_c == 4);  /* 750+150 (part 1) + 750+150 (part 2) */
+    assert(acc_c == 2);  /* 60 (part 1) + 60 (part 2) */
+
+    remove(path);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "--emit") == 0) {
         emit_synthetic_session(argv[2]);
         return 0;
     }
+    if (argc == 3 && strcmp(argv[1], "--emit-acc") == 0) {
+        emit_synthetic_acc_session(argv[2]);
+        return 0;
+    }
     test_chunk_codec_lossless_and_edge_cases();
     test_streaming_resume_gap_and_truncation();
+    test_acc_chunk_codec_and_edge_cases();
+    test_interleaved_ppg_acc_and_truncation();
     printf("ppg_writer_test: ALL PASSED\n");
     return 0;
 }

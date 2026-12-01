@@ -384,6 +384,7 @@ static bool read_format_a_trailer(const char *path, oxyii_trailer_t *out)
 
 static bool write_snt3_format_a(const char *src, const char *dst,
                                 int64_t start_ms, uint32_t period_us,
+                                const char *pi_s16_path,
                                 uint32_t *out_count, uint32_t *out_crc)
 {
     struct stat st;
@@ -394,19 +395,23 @@ static bool write_snt3_format_a(const char *src, const char *dst,
 
     FILE *in = fopen(src, "rb");
     FILE *out = fopen(dst, "wb");
-    if (!in || !out) {
+    FILE *pi_in = pi_s16_path ? fopen(pi_s16_path, "rb") : NULL;
+    if (!in || !out || (pi_s16_path && !pi_in)) {
         if (in) fclose(in);
         if (out) fclose(out);
+        if (pi_in) fclose(pi_in);
         return false;
     }
 
+    uint8_t n_ch = pi_in ? OXIMETRY_CANONICAL_VITALS_CHANNELS_PI
+                         : OXIMETRY_CANONICAL_VITALS_CHANNELS;
     ox_snt3_header_t hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic = OXIMETRY_CANONICAL_SNT_MAGIC;
     hdr.version = OXIMETRY_CANONICAL_SNT_VERSION;
     hdr.tier = 0;
     hdr.timing = 0;
-    hdr.n_channels = OXIMETRY_CANONICAL_VITALS_CHANNELS;
+    hdr.n_channels = n_ch;
     hdr.sample_bytes = sizeof(int16_t);
     hdr.header_bytes = OX_SNT_HEADER_BYTES;
     hdr.period_num_us = period_us;
@@ -418,9 +423,10 @@ static bool write_snt3_format_a(const char *src, const char *dst,
 
     if (fseek(in, OX_SOURCE_HEADER, SEEK_SET) != 0) goto fail;
     uint32_t crc = 0;
+    size_t rec_bytes = (size_t)n_ch * sizeof(int16_t);
     for (uint32_t i = 0; i < hdr.sample_count; i++) {
         uint8_t raw[3];
-        int16_t rec[OXIMETRY_CANONICAL_VITALS_CHANNELS];
+        int16_t rec[OXIMETRY_CANONICAL_VITALS_CHANNELS_PI];
         if (fread(raw, 1, sizeof(raw), in) != sizeof(raw)) goto fail;
         bool spo2_missing = raw[0] == 0 || raw[0] == 0xff;
         bool pulse_missing = raw[1] == 0 || raw[1] == 0xff;
@@ -433,8 +439,14 @@ static bool write_snt3_format_a(const char *src, const char *dst,
                           (pulse_missing ? OX_STATUS_PULSE_MISSING : 0);
         rec[OXIMETRY_CANONICAL_VITALS_STATUS] = (int16_t)status;
         rec[OXIMETRY_CANONICAL_VITALS_SOURCE_STATUS] = (int16_t)raw[2];
-        if (fwrite(rec, sizeof(rec), 1, out) != 1) goto fail;
-        crc = esp_rom_crc32_le(crc, (const uint8_t *)rec, sizeof(rec));
+        if (pi_in) {
+            int16_t pi_val = OXIMETRY_CANONICAL_SNT_MISSING;
+            if (fread(&pi_val, sizeof(pi_val), 1, pi_in) != 1)
+                pi_val = OXIMETRY_CANONICAL_SNT_MISSING;
+            rec[OXIMETRY_CANONICAL_VITALS_PI] = pi_val;
+        }
+        if (fwrite(rec, 1, rec_bytes, out) != rec_bytes) goto fail;
+        crc = esp_rom_crc32_le(crc, (const uint8_t *)rec, rec_bytes);
     }
 
     if (fseek(in, st.st_size - OX_SOURCE_TRAILER + OX_TRAILER_MAGIC_OFFSET,
@@ -451,6 +463,7 @@ static bool write_snt3_format_a(const char *src, const char *dst,
         fflush(out) != 0 || fsync(fileno(out)) != 0)
         goto fail;
     fclose(in);
+    if (pi_in) fclose(pi_in);
     if (fclose(out) != 0) return false;
     if (out_count) *out_count = hdr.sample_count;
     if (out_crc) *out_crc = crc;
@@ -458,6 +471,7 @@ static bool write_snt3_format_a(const char *src, const char *dst,
 
 fail:
     fclose(in);
+    if (pi_in) fclose(pi_in);
     fclose(out);
     unlink(dst);
     return false;
@@ -671,6 +685,25 @@ fail:
     return false;
 }
 
+static void add_vitals_channels(cJSON *track, uint8_t n_channels)
+{
+    cJSON *channels = cJSON_AddArrayToObject(track, "channels");
+    const char *semantics[] = { "spo2", "pulse_rate", "motion", "sample_status", "source_status", "perfusion_index" };
+    const char *units[] = { "%", "bpm", "source_index", "bitset", "bitset", "%" };
+    const double scales[] = { 0.01, 0.01, 1.0, 1.0, 1.0, 0.01 };
+    size_t ch_n = n_channels >= OXIMETRY_CANONICAL_VITALS_CHANNELS_PI
+                      ? OXIMETRY_CANONICAL_VITALS_CHANNELS_PI
+                      : OXIMETRY_CANONICAL_VITALS_CHANNELS;
+    for (size_t i = 0; i < ch_n; i++) {
+        cJSON *ch = cJSON_CreateObject();
+        cJSON_AddStringToObject(ch, "semantic", semantics[i]);
+        cJSON_AddStringToObject(ch, "storage", "i16");
+        cJSON_AddNumberToObject(ch, "scale", scales[i]);
+        cJSON_AddStringToObject(ch, "unit", units[i]);
+        cJSON_AddItemToArray(channels, ch);
+    }
+}
+
 static esp_err_t build_generation_manifest_vld3(const char *path,
                                                   const char *device_id,
                                                   const char *recording_id,
@@ -746,17 +779,7 @@ static esp_err_t build_generation_manifest_vld3(const char *path,
     cJSON_AddNumberToObject(track, "period_den", 1);
     cJSON_AddNumberToObject(track, "sample_count", sample_count);
     cJSON_AddNumberToObject(track, "data_crc32", data_crc);
-    cJSON *channels = cJSON_AddArrayToObject(track, "channels");
-    const char *semantics[] = { "spo2", "pulse_rate", "motion", "sample_status", "source_status" };
-    const char *units[] = { "%", "bpm", "source_index", "bitset", "bitset" };
-    for (size_t i = 0; i < 5; i++) {
-        cJSON *ch = cJSON_CreateObject();
-        cJSON_AddStringToObject(ch, "semantic", semantics[i]);
-        cJSON_AddStringToObject(ch, "storage", "i16");
-        cJSON_AddNumberToObject(ch, "scale", i < 2 ? 0.01 : 1);
-        cJSON_AddStringToObject(ch, "unit", units[i]);
-        cJSON_AddItemToArray(channels, ch);
-    }
+    add_vitals_channels(track, OXIMETRY_CANONICAL_VITALS_CHANNELS);
     cJSON_AddItemToArray(tracks, track);
 
     cJSON *integrity = cJSON_AddObjectToObject(root, "integrity");
@@ -957,7 +980,7 @@ static esp_err_t build_generation_manifest(const char *path, const char *device_
                                            int64_t start_ms, int64_t end_ms,
                                            uint32_t source_size, uint32_t source_crc,
                                            uint32_t sample_count, uint32_t period_us,
-                                           uint32_t data_crc)
+                                           uint32_t data_crc, uint8_t n_channels)
 {
     cJSON *root = cJSON_CreateObject();
     if (!root) return ESP_ERR_NO_MEM;
@@ -1013,17 +1036,7 @@ static esp_err_t build_generation_manifest(const char *path, const char *device_
     cJSON_AddNumberToObject(track, "period_den", 1);
     cJSON_AddNumberToObject(track, "sample_count", sample_count);
     cJSON_AddNumberToObject(track, "data_crc32", data_crc);
-    cJSON *channels = cJSON_AddArrayToObject(track, "channels");
-    const char *semantics[] = { "spo2", "pulse_rate", "motion", "sample_status", "source_status" };
-    const char *units[] = { "%", "bpm", "source_index", "bitset", "bitset" };
-    for (size_t i = 0; i < 5; i++) {
-        cJSON *ch = cJSON_CreateObject();
-        cJSON_AddStringToObject(ch, "semantic", semantics[i]);
-        cJSON_AddStringToObject(ch, "storage", "i16");
-        cJSON_AddNumberToObject(ch, "scale", i < 2 ? 0.01 : 1);
-        cJSON_AddStringToObject(ch, "unit", units[i]);
-        cJSON_AddItemToArray(channels, ch);
-    }
+    add_vitals_channels(track, n_channels);
     cJSON_AddItemToArray(tracks, track);
 
     cJSON *integrity = cJSON_AddObjectToObject(root, "integrity");
@@ -1046,14 +1059,15 @@ static esp_err_t publish_format_a_package(convert_ctx_t *p,
                                           const char *source_name,
                                           const char *source_path,
                                           bool source_is_staged,
-                                          bool is_live_fallback,
+                                          const char *source_kind,
+                                          const char *pi_s16_path,
                                           bool replace_existing,
                                           int64_t start_utc_ms,
                                           uint32_t period_us,
                                           uint32_t expected_source_size)
 {
     uint32_t count = (expected_source_size - OX_SOURCE_HEADER - OX_SOURCE_TRAILER) / 3;
-    int64_t end_ms = start_utc_ms + (int64_t)(count - 1) * (int64_t)(period_us / 1000);
+    int64_t end_ms = start_utc_ms + (count > 1 ? (int64_t)(count - 1) * (int64_t)(period_us / 1000) : 0);
 
     if (!path_join2(p->stage_pointer, sizeof(p->stage_pointer), p->stage_dir, "recording.json")) {
         return ESP_ERR_INVALID_SIZE;
@@ -1077,14 +1091,16 @@ static esp_err_t publish_format_a_package(convert_ctx_t *p,
     bool source_ok = (source_is_staged || strcmp(source_path, p->stage_source) == 0)
         ? file_crc_size(p->stage_source, &source_crc, &source_size)
         : copy_file_crc(source_path, p->stage_source, &source_crc, &source_size);
+    uint8_t n_channels = pi_s16_path ? OXIMETRY_CANONICAL_VITALS_CHANNELS_PI
+                                     : OXIMETRY_CANONICAL_VITALS_CHANNELS;
     if (!source_ok || source_size != expected_source_size ||
         !write_snt3_format_a(p->stage_source, p->stage_track_tmp, start_utc_ms, period_us,
-                             &count, &track_crc) ||
+                             pi_s16_path, &count, &track_crc) ||
         (unlink(p->stage_track), rename(p->stage_track_tmp, p->stage_track) != 0) ||
         build_generation_manifest(p->stage_gen_manifest, device_id, recording_id,
                                   source_name, start_utc_ms, end_ms,
                                   (uint32_t)source_size, source_crc, count, period_us,
-                                  track_crc) != ESP_OK) {
+                                  track_crc, n_channels) != ESP_OK) {
         ESP_LOGW(TAG, "convert %s: conversion step failed", recording_id);
         unlink(p->stage_track_tmp);
         return ESP_FAIL;
@@ -1097,7 +1113,7 @@ static esp_err_t publish_format_a_package(convert_ctx_t *p,
     cJSON_AddNumberToObject(pointer, "active_generation", 1);
     cJSON_AddStringToObject(pointer, "state", "ready");
     cJSON_AddStringToObject(pointer, "source_kind",
-                            is_live_fallback ? "live_metrics_fallback" : "device_file");
+                            source_kind ? source_kind : "device_file");
     cJSON_AddStringToObject(pointer, "device_key", device_id);
     cJSON_AddStringToObject(pointer, "noon_day", day);
     cJSON_AddNumberToObject(pointer, "start_epoch_ms", (double)start_utc_ms);
@@ -1372,7 +1388,7 @@ esp_err_t oximetry_canonical_convert_format_a(const char *device_id,
 
     esp_err_t ret = publish_format_a_package(p, device_id, recording_id, day,
                                              basename_safe(source_path), source_path,
-                                             false, false, replace_existing,
+                                             false, "device_file", NULL, replace_existing,
                                              start_utc_ms, period_us,
                                              (uint32_t)st.st_size);
     free(p);
@@ -1402,11 +1418,20 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
                                             &replace_existing);
     if (prep != ESP_OK || already_ready) return prep;
 
+    char pi_tmp[OXIMETRY_CANONICAL_MAX_PATH];
+    if (!path_join2(pi_tmp, sizeof(pi_tmp), p->stage_data_dir, "pi.tmp")) {
+        free(p);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
     FILE *csv = fopen(metrics_csv_path, "r");
     FILE *bin = fopen(p->stage_source, "wb");
-    if (!csv || !bin) {
+    FILE *pi_f = fopen(pi_tmp, "wb");
+    if (!csv || !bin || !pi_f) {
         if (csv) fclose(csv);
         if (bin) fclose(bin);
+        if (pi_f) fclose(pi_f);
+        unlink(pi_tmp);
         free(p);
         return ESP_FAIL;
     }
@@ -1425,16 +1450,21 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
         }
         double ts = 0.0;
         unsigned pkt = 0, state_u = 0, rec_flag = 0, spo2_u = 0, hr_u = 0, mot_u = 0;
-        if (sscanf(line, "%lf,%u,%u,%u,%u,%u,%u",
-                   &ts, &pkt, &state_u, &rec_flag, &spo2_u, &hr_u, &mot_u) != 7)
-            continue;
+        unsigned mot2_u = 0, pi_raw_u = 0, bat_u = 0, ppg_cnt_u = 0;
+        double pi_ir_pct = -1.0;
+        int nf = sscanf(line, "%lf,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%lf",
+                        &ts, &pkt, &state_u, &rec_flag, &spo2_u, &hr_u, &mot_u,
+                        &mot2_u, &pi_raw_u, &bat_u, &ppg_cnt_u, &pi_ir_pct);
+        if (nf < 7) continue;
         int64_t cur_sec = (int64_t)ts;
         if (prev_sec >= 0 && cur_sec > prev_sec + 1) {
             int64_t gap = cur_sec - prev_sec - 1;
             if (gap > 3600) gap = 3600;
             uint8_t miss[3] = { 0xff, 0xff, 0x00 };
+            int16_t pi_miss = OXIMETRY_CANONICAL_SNT_MISSING;
             for (int64_t g = 0; g < gap; g++) {
-                if (fwrite(miss, 1, sizeof(miss), bin) != sizeof(miss)) {
+                if (fwrite(miss, 1, sizeof(miss), bin) != sizeof(miss) ||
+                    fwrite(&pi_miss, sizeof(pi_miss), 1, pi_f) != 1) {
                     ok = false;
                     break;
                 }
@@ -1447,7 +1477,18 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
         rec3[0] = (spo2_u > 0 && spo2_u <= 100) ? (uint8_t)spo2_u : 0xff;
         rec3[1] = (hr_u > 0 && hr_u <= 250) ? (uint8_t)hr_u : 0xff;
         rec3[2] = (mot_u <= 255) ? (uint8_t)mot_u : 255;
-        if (fwrite(rec3, 1, sizeof(rec3), bin) != sizeof(rec3)) {
+
+        int16_t pi_x100 = OXIMETRY_CANONICAL_SNT_MISSING;
+        if (nf >= 12 && pi_ir_pct >= 0.0) {
+            double scaled = pi_ir_pct * 100.0 + 0.5;
+            if (scaled > 30000.0) scaled = 30000.0;
+            pi_x100 = (int16_t)scaled;
+        } else if (nf >= 9 && pi_raw_u > 0 && pi_raw_u <= 255) {
+            pi_x100 = (int16_t)(pi_raw_u * 10u);
+        }
+
+        if (fwrite(rec3, 1, sizeof(rec3), bin) != sizeof(rec3) ||
+            fwrite(&pi_x100, sizeof(pi_x100), 1, pi_f) != 1) {
             ok = false;
             break;
         }
@@ -1468,15 +1509,18 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
         trailer[OXYII_TRAILER_COUNT_OFFSET + 3] = (uint8_t)((count >> 24) & 0xFF);
         trailer[OXYII_TRAILER_INTERVAL_OFFSET] = 1;
         if (fwrite(trailer, 1, sizeof(trailer), bin) != sizeof(trailer) ||
-            fflush(bin) != 0 || fsync(fileno(bin)) != 0)
+            fflush(bin) != 0 || fsync(fileno(bin)) != 0 ||
+            fflush(pi_f) != 0)
             ok = false;
     } else {
         ok = false;
     }
     if (fclose(bin) != 0) ok = false;
+    if (fclose(pi_f) != 0) ok = false;
 
     if (!ok) {
         unlink(p->stage_source);
+        unlink(pi_tmp);
         free(p);
         return ESP_FAIL;
     }
@@ -1484,9 +1528,11 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
     uint32_t expected_size = OX_SOURCE_HEADER + count * 3u + OX_SOURCE_TRAILER;
     esp_err_t ret = publish_format_a_package(p, device_id, recording_id, day,
                                              recording_id, metrics_csv_path,
-                                             true, true, replace_existing,
+                                             true, "live_ppg", pi_tmp,
+                                             replace_existing,
                                              start_utc_ms, 1000000u,
                                              expected_size);
+    unlink(pi_tmp);
     free(p);
     return ret;
 }

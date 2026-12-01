@@ -768,7 +768,7 @@ Scan for O2 Ring
 <option value="persistent">Download after sleep (standard)</option>
 <option value="live_ppg">Live PPG Recording (compressed raw PPG + vitals to /PPG/)</option>
 </select>
-<div id="ox-mode-hint" style="font-size:.78rem;color:var(--text-muted);margin-top:4px">Standard mode downloads stored oximetry after you take the ring off. Live PPG (Gen1 &amp; Gen2) streams lossless 150 Hz dual-wavelength raw PPG + vitals while worn, saves compressed .ppg.gz &amp; metrics CSV to /PPG/ on SD, and updates the Web UI &amp; uploads on finish.</div>
+<div id="ox-mode-hint" style="font-size:.78rem;color:var(--text-muted);margin-top:4px">Standard mode downloads stored oximetry after you take the ring off. Live PPG (Gen1 &amp; Gen2) streams lossless 150 Hz raw IR+Red PPG (+ 3-axis ACC on Gen2) into /PPG/ .ppg.gz, builds live 1 Hz vitals + Perfusion Index (PI%) into 6-ch SNTv3 on finish (skipping post-session ring downloads), and updates Web UI &amp; uploads immediately.</div>
 </div>
 <button class="btn btn-danger btn-sm" type="button" id="btn-ox-forget" style="display:none;margin-top:10px;width:fit-content" onclick="oxForget()">Unpair Device</button>
 <div id="ox-status" class="status-msg"></div>
