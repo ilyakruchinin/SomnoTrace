@@ -3051,13 +3051,13 @@ static void oxyii_init(void)
     if (s_paired)
         set_state(OX_STATUS_PAIRED);
 
-    TaskHandle_t h = psram_task_create(pull_task, "ox_pull", 8192, NULL, 3,
+    TaskHandle_t h = psram_task_create(pull_task, "ox_pull", 16384, NULL, 3,
                                        tskNO_AFFINITY, NULL, NULL);
     if (!h) {
         ESP_LOGW(TAG, "failed to create pull task");
     }
     TaskHandle_t migration = psram_task_create(canonical_migration_task,
-                                               "ox_migrate", 12288, NULL, 1,
+                                               "ox_migrate", 16384, NULL, 1,
                                                0, NULL, NULL);
     if (!migration) ESP_LOGW(TAG, "failed to create canonical migration task");
 }
@@ -3138,7 +3138,7 @@ static esp_err_t oxyii_pair(const char *addr_str)
         }
     }
 
-    TaskHandle_t h = psram_task_create(pair_task, "ox_pair", 8192, pa, 5,
+    TaskHandle_t h = psram_task_create(pair_task, "ox_pair", 12288, pa, 5,
                                        tskNO_AFFINITY, NULL, NULL);
     if (!h) {
         free(pa);

@@ -240,20 +240,37 @@ static void rm_tree(const char *path, int max_depth)
     rmdir(path);
 }
 
+static bool path_join_parts(char *out, size_t out_size,
+                            const char *const *parts, size_t n)
+{
+    if (!out || out_size == 0 || !parts || n == 0) return false;
+    size_t pos = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!parts[i]) return false;
+        size_t len = strlen(parts[i]);
+        size_t sep = (i + 1 < n) ? 1u : 0u;
+        if (len >= out_size - pos || pos + len + sep >= out_size)
+            return false;
+        memcpy(out + pos, parts[i], len);
+        pos += len;
+        if (sep) out[pos++] = '/';
+    }
+    out[pos] = '\0';
+    return true;
+}
+
 static bool path_join3(char *out, size_t out_size, const char *a,
                        const char *b, const char *c)
 {
-    char tmp[OXIMETRY_CANONICAL_MAX_PATH];
-    return path_join2(tmp, sizeof(tmp), a, b) &&
-           path_join2(out, out_size, tmp, c);
+    const char *parts[3] = { a, b, c };
+    return path_join_parts(out, out_size, parts, 3);
 }
 
 static bool path_join4(char *out, size_t out_size, const char *a,
                        const char *b, const char *c, const char *d)
 {
-    char tmp[OXIMETRY_CANONICAL_MAX_PATH];
-    return path_join3(tmp, sizeof(tmp), a, b, c) &&
-           path_join2(out, out_size, tmp, d);
+    const char *parts[4] = { a, b, c, d };
+    return path_join_parts(out, out_size, parts, 4);
 }
 
 static bool valid_day_name(const char *s);
@@ -283,12 +300,16 @@ static bool find_recording_day(const char *recording_id, char out[9])
     if (!recording_id || !out) return false;
     DIR *days = opendir(OX_RECORDINGS);
     if (!days) return false;
+    char *pointer = malloc(OXIMETRY_CANONICAL_MAX_PATH);
+    if (!pointer) {
+        closedir(days);
+        return false;
+    }
     bool found = false;
     struct dirent *de;
     while ((de = readdir(days)) != NULL) {
         if (!valid_day_name(de->d_name)) continue;
-        char pointer[OXIMETRY_CANONICAL_MAX_PATH];
-        if (!path_join4(pointer, sizeof(pointer), OX_RECORDINGS, de->d_name,
+        if (!path_join4(pointer, OXIMETRY_CANONICAL_MAX_PATH, OX_RECORDINGS, de->d_name,
                         recording_id, "recording.json") ||
             access(pointer, F_OK) != 0)
             continue;
@@ -296,6 +317,7 @@ static bool find_recording_day(const char *recording_id, char out[9])
             snprintf(out, 9, "%s", de->d_name);
         found = true;
     }
+    free(pointer);
     closedir(days);
     return found;
 }
@@ -524,6 +546,8 @@ typedef struct {
     char stage_gen_manifest[OXIMETRY_CANONICAL_MAX_PATH];
     char gen_parent[OXIMETRY_CANONICAL_MAX_PATH];
     char stage_pointer[OXIMETRY_CANONICAL_MAX_PATH];
+    char pi_tmp[OXIMETRY_CANONICAL_MAX_PATH];
+    char replaced_path[OXIMETRY_CANONICAL_MAX_PATH];
 } convert_ctx_t;
 
 /* ── VLD3 (Gen1 Legacy) source validation and conversion ──────────── */
@@ -945,11 +969,11 @@ esp_err_t oximetry_canonical_convert_vld3(const char *device_id,
     cJSON_Delete(pointer);
     if (pe != ESP_OK) { free(p); return pe; }
 
-    char replaced_path[OXIMETRY_CANONICAL_MAX_PATH] = {0};
+    p->replaced_path[0] = '\0';
     if (replace_existing) {
-        if (snprintf(replaced_path, sizeof(replaced_path), "%s/%s-decoder-v1",
-                     OX_QUARANTINE, recording_id) >= (int)sizeof(replaced_path) ||
-            rename(p->final_dir, replaced_path) != 0) {
+        if (snprintf(p->replaced_path, sizeof(p->replaced_path), "%s/%s-decoder-v1",
+                     OX_QUARANTINE, recording_id) >= (int)sizeof(p->replaced_path) ||
+            rename(p->final_dir, p->replaced_path) != 0) {
             ESP_LOGW(TAG, "preserve old recording %s failed: %s", p->final_dir, strerror(errno));
             free(p);
             return ESP_FAIL;
@@ -957,7 +981,7 @@ esp_err_t oximetry_canonical_convert_vld3(const char *device_id,
     }
     if (rename(p->stage_dir, p->final_dir) != 0) {
         ESP_LOGW(TAG, "publish %s -> %s failed: %s", p->stage_dir, p->final_dir, strerror(errno));
-        if (replaced_path[0]) rename(replaced_path, p->final_dir);
+        if (p->replaced_path[0]) rename(p->replaced_path, p->final_dir);
         free(p);
         return ESP_FAIL;
     }
@@ -1122,14 +1146,14 @@ static esp_err_t publish_format_a_package(convert_ctx_t *p,
     cJSON_Delete(pointer);
     if (pe != ESP_OK) return pe;
 
-    char replaced_path[OXIMETRY_CANONICAL_MAX_PATH] = {0};
+    p->replaced_path[0] = '\0';
     if (replace_existing) {
-        if (snprintf(replaced_path, sizeof(replaced_path), "%s/%s-live-fallback",
-                     OX_QUARANTINE, recording_id) >= (int)sizeof(replaced_path)) {
+        if (snprintf(p->replaced_path, sizeof(p->replaced_path), "%s/%s-live-fallback",
+                     OX_QUARANTINE, recording_id) >= (int)sizeof(p->replaced_path)) {
             return ESP_ERR_INVALID_SIZE;
         }
-        rm_tree(replaced_path, 5);
-        if (rename(p->final_dir, replaced_path) != 0) {
+        rm_tree(p->replaced_path, 5);
+        if (rename(p->final_dir, p->replaced_path) != 0) {
             ESP_LOGW(TAG, "preserve fallback %s failed: %s", p->final_dir, strerror(errno));
             return ESP_FAIL;
         }
@@ -1139,11 +1163,11 @@ static esp_err_t publish_format_a_package(convert_ctx_t *p,
      * pointer is written before publication and is the final readiness gate. */
     if (rename(p->stage_dir, p->final_dir) != 0) {
         ESP_LOGW(TAG, "publish %s -> %s failed: %s", p->stage_dir, p->final_dir, strerror(errno));
-        if (replaced_path[0]) rename(replaced_path, p->final_dir);
+        if (p->replaced_path[0]) rename(p->replaced_path, p->final_dir);
         return ESP_FAIL;
     }
-    if (replaced_path[0]) {
-        rm_tree(replaced_path, 5);
+    if (p->replaced_path[0]) {
+        rm_tree(p->replaced_path, 5);
         ESP_LOGI(TAG, "real ring recording %s replaced live fallback", recording_id);
     }
     /* Recording published: queue post-session sleep staging (no-op on stub
@@ -1418,20 +1442,19 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
                                             &replace_existing);
     if (prep != ESP_OK || already_ready) return prep;
 
-    char pi_tmp[OXIMETRY_CANONICAL_MAX_PATH];
-    if (!path_join2(pi_tmp, sizeof(pi_tmp), p->stage_data_dir, "pi.tmp")) {
+    if (!path_join2(p->pi_tmp, sizeof(p->pi_tmp), p->stage_data_dir, "pi.tmp")) {
         free(p);
         return ESP_ERR_INVALID_SIZE;
     }
 
     FILE *csv = fopen(metrics_csv_path, "r");
     FILE *bin = fopen(p->stage_source, "wb");
-    FILE *pi_f = fopen(pi_tmp, "wb");
+    FILE *pi_f = fopen(p->pi_tmp, "wb");
     if (!csv || !bin || !pi_f) {
         if (csv) fclose(csv);
         if (bin) fclose(bin);
         if (pi_f) fclose(pi_f);
-        unlink(pi_tmp);
+        unlink(p->pi_tmp);
         free(p);
         return ESP_FAIL;
     }
@@ -1520,7 +1543,7 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
 
     if (!ok) {
         unlink(p->stage_source);
-        unlink(pi_tmp);
+        unlink(p->pi_tmp);
         free(p);
         return ESP_FAIL;
     }
@@ -1528,11 +1551,11 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
     uint32_t expected_size = OX_SOURCE_HEADER + count * 3u + OX_SOURCE_TRAILER;
     esp_err_t ret = publish_format_a_package(p, device_id, recording_id, day,
                                              recording_id, metrics_csv_path,
-                                             true, "live_ppg", pi_tmp,
+                                             true, "live_ppg", p->pi_tmp,
                                              replace_existing,
                                              start_utc_ms, 1000000u,
                                              expected_size);
-    unlink(pi_tmp);
+    unlink(p->pi_tmp);
     free(p);
     return ret;
 }

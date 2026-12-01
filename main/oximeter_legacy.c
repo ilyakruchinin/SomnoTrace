@@ -265,13 +265,14 @@ static uint16_t s_svc_start, s_svc_end;
 static struct ox_scan_result *s_scan;
 static int s_scan_count;
 
-/* Notification accumulation buffer — PSRAM-allocated at init */
+/* Notification accumulation & TX buffers — PSRAM-allocated at init */
 static uint8_t *s_resp_buf;
 static int s_resp_len;
 static uint8_t s_resp_status;
 static uint16_t s_resp_block;
 static uint8_t *s_resp_payload;
 static int s_resp_payload_len;
+static uint8_t *s_tx_frame_buf;
 
 /* ── Helpers ───────────────────────────────────────────────────────── */
 static void set_state(const char *st)
@@ -840,8 +841,8 @@ static esp_err_t legacy_request(uint8_t cmd, uint16_t block,
                                  const uint8_t *payload, int plen,
                                  bool expect_reply, int timeout_ms)
 {
-    uint8_t frame[LEGACY_MAX_FRAME];
-    int flen = legacy_encode(frame, sizeof(frame), cmd, block,
+    if (!s_tx_frame_buf) return ESP_ERR_NO_MEM;
+    int flen = legacy_encode(s_tx_frame_buf, LEGACY_MAX_FRAME, cmd, block,
                               payload, plen);
     if (flen < 0) return ESP_FAIL;
 
@@ -861,7 +862,7 @@ static esp_err_t legacy_request(uint8_t cmd, uint16_t block,
 
         if (use_no_rsp) {
             int rc = ble_gattc_write_no_rsp_flat(s_conn_handle, s_write_handle,
-                                                  frame + offset, chunk);
+                                                  s_tx_frame_buf + offset, chunk);
             if (rc != 0) {
                 ESP_LOGE(TAG, "write_no_rsp failed cmd=0x%02x offset=%d rc=%d",
                          cmd, offset, rc);
@@ -870,7 +871,7 @@ static esp_err_t legacy_request(uint8_t cmd, uint16_t block,
         } else {
             clear_op_sem();
             int rc = ble_gattc_write_flat(s_conn_handle, s_write_handle,
-                                           frame + offset, chunk,
+                                           s_tx_frame_buf + offset, chunk,
                                            on_write_done, NULL);
             if (rc != 0) {
                 ESP_LOGE(TAG, "write failed cmd=0x%02x offset=%d rc=%d",
@@ -2321,7 +2322,8 @@ static void legacy_init(void)
                               MALLOC_CAP_SPIRAM);
     s_resp_buf = heap_caps_malloc(LEGACY_MAX_FRAME, MALLOC_CAP_SPIRAM);
     s_resp_payload = heap_caps_malloc(LEGACY_MAX_FRAME, MALLOC_CAP_SPIRAM);
-    if (!s_scan || !s_resp_buf || !s_resp_payload) {
+    s_tx_frame_buf = heap_caps_malloc(LEGACY_MAX_FRAME, MALLOC_CAP_SPIRAM);
+    if (!s_scan || !s_resp_buf || !s_resp_payload || !s_tx_frame_buf) {
         ESP_LOGE(TAG, "init: failed to allocate PSRAM buffers");
         return;
     }
@@ -2333,7 +2335,7 @@ static void legacy_init(void)
     if (s_paired)
         set_state(OX_STATUS_PAIRED);
 
-    TaskHandle_t h = psram_task_create(pull_task, "ox_leg_pull", 8192, NULL, 3,
+    TaskHandle_t h = psram_task_create(pull_task, "ox_leg_pull", 16384, NULL, 3,
                                        tskNO_AFFINITY, NULL, NULL);
     if (!h) {
         ESP_LOGW(TAG, "failed to create pull task");
@@ -2416,7 +2418,7 @@ static esp_err_t legacy_pair(const char *addr_str)
         }
     }
 
-    TaskHandle_t h = psram_task_create(pair_task, "ox_leg_pair", 8192, pa, 5,
+    TaskHandle_t h = psram_task_create(pair_task, "ox_leg_pair", 12288, pa, 5,
                                        tskNO_AFFINITY, NULL, NULL);
     if (!h) {
         free(pa);
