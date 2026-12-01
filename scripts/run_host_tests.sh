@@ -172,8 +172,12 @@ run_test bridge_indicator_test -I"$MAIN_DIR" scripts/bridge_indicator_test.c "$M
 if [ -f /usr/include/zlib.h ]; then
     run_test sb_ble_test     -I"$SHIM" -I"$MAIN_DIR" -DSB_PROTO_HOST \
         scripts/sb_ble_test.c "$MAIN_DIR/sb_proto.c" "$MAIN_DIR/sb_root.c" -lz
+    run_test ppg_writer_test -I"$MAIN_DIR" -DPPG_WRITER_HOST \
+        -Werror=frame-larger-than=3072 \
+        scripts/ppg_writer_test.c "$MAIN_DIR/ppg_writer.c" -lz -lm
 else
     skip_test sb_ble_test "no zlib (apt install zlib1g-dev)"
+    skip_test ppg_writer_test "no zlib (apt install zlib1g-dev)"
 fi
 # ntfy credential encoding: Basic/Bearer headers + the ?auth= query form
 run_test alert_auth_test     -I"$SHIM" -Icomponents/therapy_alert scripts/alert_auth_test.c components/therapy_alert/alert_auth.c
@@ -295,9 +299,16 @@ if command -v python3 >/dev/null 2>&1; then
     # guard must bound retries without stranding a day.
     run_check sleephq_split_upload_contract_test \
         python3 scripts/sleephq_split_upload_contract_test.py
+    if [ -f /usr/include/zlib.h ]; then
+        run_check ppg_contract_test env PPG_WRITER_TEST_BIN="$OUT/ppg_writer_test" \
+            python3 scripts/ppg_contract_test.py
+    else
+        skip_test ppg_contract_test "no zlib (apt install zlib1g-dev)"
+    fi
 else
     skip_test mutate_host_self_test "no python3"
     skip_test sleephq_split_upload_contract_test "no python3"
+    skip_test ppg_contract_test "no python3"
 fi
 
 # somno_ml_test is a parity harness for the SomnoStage C runtime.  Its

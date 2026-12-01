@@ -763,12 +763,12 @@ Scan for O2 Ring
 </div>
 </div>
 <div class="form-group" id="ox-mode-group" style="margin-top:10px">
-<label for="ox-rec-mode">Recording Mode (Gen2 / O2 Ring S)</label>
+<label for="ox-rec-mode">Recording Mode</label>
 <select id="ox-rec-mode" class="form-control" onchange="oxSetMode(this.value)">
 <option value="persistent">Download after sleep (standard)</option>
-<option value="live_ppg">Live PPG Recording (raw PPG + vitals to /PPG/)</option>
+<option value="live_ppg">Live PPG Recording (compressed raw PPG + vitals to /PPG/)</option>
 </select>
-<div id="ox-mode-hint" style="font-size:.78rem;color:var(--text-muted);margin-top:4px">Standard mode downloads stored oximetry after you take the ring off. Live PPG streams raw dual-wavelength PPG + vitals continuously while worn, saves CSVs to /PPG/ on SD, and updates the Web UI &amp; uploads on finish.</div>
+<div id="ox-mode-hint" style="font-size:.78rem;color:var(--text-muted);margin-top:4px">Standard mode downloads stored oximetry after you take the ring off. Live PPG (Gen1 &amp; Gen2) streams lossless 150 Hz dual-wavelength raw PPG + vitals while worn, saves compressed .ppg.gz &amp; metrics CSV to /PPG/ on SD, and updates the Web UI &amp; uploads on finish.</div>
 </div>
 <button class="btn btn-danger btn-sm" type="button" id="btn-ox-forget" style="display:none;margin-top:10px;width:fit-content" onclick="oxForget()">Unpair Device</button>
 <div id="ox-status" class="status-msg"></div>
@@ -3356,8 +3356,7 @@ function updateOxUI(ox) {
   var modeGroup = document.getElementById('ox-mode-group');
   var modeSel = document.getElementById('ox-rec-mode');
 
-  var isLegacy = !!(ox.paired && ox.device && ox.device.driver === 'wellue_legacy');
-  if (modeGroup) modeGroup.style.display = isLegacy ? 'none' : '';
+  if (modeGroup) modeGroup.style.display = '';
   if (modeSel && ox.probe_mode && document.activeElement !== modeSel) {
     if (ox.probe_mode === 'live_ppg' || ox.probe_mode === 'persistent') modeSel.value = ox.probe_mode;
   }

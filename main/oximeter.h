@@ -48,7 +48,7 @@ typedef enum {
 #define OX_STATUS_PAIRED     "paired"
 #define OX_STATUS_ERROR         "error"
 #define OX_STATUS_MONITORING    "monitoring"     /* persistent connection held, polling LIVE_B */
-#define OX_STATUS_RECORDING_PPG "recording_ppg"  /* live PPG mode held, polling LIVE_B + RT_PPG */
+#define OX_STATUS_RECORDING_PPG "recording_ppg"  /* live PPG mode held, streaming raw PPG + vitals */
 
 /* Probe mode determines how the watch task monitors a worn ring.
  *
@@ -59,10 +59,11 @@ typedef enum {
  *                      (cmd=0x04) every 30 s.  AUTH/SETUP/GET_INFO and file
  *                      transfer are deferred until off-finger is detected.
  *                      Recommended mode (see .ai/OXIMETRY2.md).
- * OX_PROBE_LIVE_PPG:   Gen2 (OxyII) only. Hold one GATT connection, poll
- *                      LIVE_B (cmd=0x04) + RT_PPG (cmd=0x05) at 1 Hz while worn,
- *                      save raw PPG & metrics CSVs under /PPG/, and finalize
- *                      canonical SNTv3 + uploads on off-finger. */
+ * OX_PROBE_LIVE_PPG:   Gen1 (Legacy 0x17 + 0x1C) and Gen2 (OxyII 0x04 + 0x05).
+ *                      Hold one GATT connection while worn, burst-drain 150 Hz
+ *                      dual-wavelength raw PPG into chunked .ppg.gz + 1 Hz
+ *                      metrics CSV under /PPG/, and finalize SNTv3 + uploads
+ *                      on off-finger. */
 typedef enum {
     OX_PROBE_LEGACY     = 0,
     OX_PROBE_PERSISTENT = 1,

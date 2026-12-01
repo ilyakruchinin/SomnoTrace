@@ -4,7 +4,7 @@
 - **Author(s):** Ilya Kruchinin (@ilyakruchinin)
 - **Created:** 2026-06-17
 - **Last updated:** 2026-08-19 (sync-window / mandatory power-off)
-- **Related specs:** `0001-airsense11-ble-sync.md`, `0002-edf-export.md`
+- **Related specs:** `0001-airsense11-ble-sync.md`, `0002-edf-export.md`, `0017-live-ppg-recording-and-format.md`
 - **Rationale / measurements:** `.ai/OXY/DESIGN.md`
 - **Host POC (do not port verbatim):** `.ai/OXY/POC/`
 - **Protocol study only (do not copy):** `.ai/OXY/o2ring-s-protocol/` (MIT; listed in `THIRD-PARTY-NOTICES.md`)

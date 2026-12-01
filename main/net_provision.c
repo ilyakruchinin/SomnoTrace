@@ -1673,7 +1673,7 @@ static esp_err_t ox_pair_handler(httpd_req_t *req)
             driver = OX_DRIVER_AUTO;
     }
     cJSON *pm_j = j ? cJSON_GetObjectItem(j, "probe_mode") : NULL;
-    if (cJSON_IsString(pm_j) && driver != OX_DRIVER_LEGACY) {
+    if (cJSON_IsString(pm_j)) {
         if (strcmp(pm_j->valuestring, "live_ppg") == 0)
             oximeter_set_probe_mode(OX_PROBE_LIVE_PPG);
         else if (strcmp(pm_j->valuestring, "persistent") == 0)

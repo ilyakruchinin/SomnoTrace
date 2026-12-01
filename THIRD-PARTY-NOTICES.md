@@ -95,14 +95,27 @@ copyrightable material is ever determined to have been incorporated.
 - **Source:** https://github.com/viatom-develop/LepuBle ,
   https://github.com/viatom-develop/LepuDemo
 - **Referenced for:** confirming GATT UUIDs, device protocol compatibility,
-  and understanding the OxyII (Gen2) AES-128 session key negotiation and
-  payload encryption mechanism.
+  understanding the OxyII (Gen2) AES-128 session key negotiation and payload
+  encryption mechanism, and Gen1 real-time PPG command opcodes (`0x1B`,
+  `0x1C`) and binary payload field layouts (`Oxyfit` / `Oxy`).
 - **License:** Proprietary (vendor SDKs of unclear licence terms)
 - **Notes:** Clean-room reference only.  No source code was copied, adapted,
   or included in SomnoTrace.  Only protocol facts (command opcodes, XOR key
-  derivation, AES-128-ECB payload handling) were used to inform SomnoTrace's
-  independent C implementation.  Listed here for transparency; this listing is
-  not a licence obligation.
+  derivation, AES-128-ECB payload handling, raw PPG record byte offsets) were
+  used to inform SomnoTrace's independent C implementation.  Listed here for
+  transparency; this listing is not a licence obligation.
+
+## miniz (ESP-IDF ROM deflate)
+
+- **Project:** miniz (`tdefl_*` / `tinfl_*` API)
+- **Source:** https://github.com/richgel999/miniz (bundled via ESP-IDF
+  `esp_rom/include/miniz.h`)
+- **Used for:** on-device DEFLATE compression in `main/ppg_writer.c` and
+  decompression in `main/sb_proto.c`
+- **License:** MIT (Copyright 2013-2014 RAD Game Tools and Valve Software;
+  Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC)
+- **Notes:** Provided by ESP-IDF / ESP32-S3 ROM headers; no separate copy is
+  vendored in this repository.
 
 ## Roboto Font
 

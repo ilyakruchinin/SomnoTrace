@@ -38,6 +38,7 @@
 #include "oxyii_codec.h"
 #include "oxyii_trailer.h"
 #include "oximetry_time.h"
+#include "ppg_writer.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -317,6 +318,8 @@ static bool s_f1_reset_pending = false; /* reset sent, no file list served since
  * See .ai/OXIMETRY2.md for the experiment that established this value. */
 #define OX_PERSISTENT_POLL_MS       30000
 #define OX_LIVE_PPG_POLL_MS         1000
+#define OX_OXYII_PPG_PKT_CAP        102
+#define OX_OXYII_PPG_MAX_DRAIN      8
 #define OX_LIVE_OFF_FINGER_DEBOUNCE 12
 #define OX_LIVE_RESUME_WINDOW_MS    (30 * 60 * 1000)
 #define OX_LIVE_MIN_FREE_BYTES      (10ULL * 1024ULL * 1024ULL)
@@ -1735,9 +1738,10 @@ static bool do_pull_and_mark(bool *pulled_any)
     return pull_ok;
 }
 
-/* ── Live PPG + metrics CSV session (OX_PROBE_LIVE_PPG) ───────────── */
+/* ── Live PPG (.ppg.gz) + metrics CSV session (OX_PROBE_LIVE_PPG) ─── */
+#define OX_OXYII_PPG_BATCH_CAP (OX_OXYII_PPG_MAX_DRAIN * OX_OXYII_PPG_PKT_CAP)
+
 typedef struct {
-    FILE *f_raw_ppg;
     FILE *f_metrics;
     char recording_id[16];
     char raw_path[256];
@@ -1752,16 +1756,30 @@ typedef struct {
 } oxyii_live_rec_t;
 
 static EXT_RAM_BSS_ATTR oxyii_live_rec_t s_live_rec;
+/* Kept outside s_live_rec so live_rec_reset() never leaks PSRAM allocations. */
+static ppg_writer_t *s_ppg_writer = NULL;
+static uint32_t *s_ppg_ch1 = NULL;
+static uint32_t *s_ppg_ch2 = NULL;
+static uint8_t *s_ppg_flg = NULL;
+
+static bool oxyii_ensure_ppg_buffers(void)
+{
+    if (!s_ppg_writer)
+        s_ppg_writer = ppg_writer_create();
+    if (!s_ppg_ch1)
+        s_ppg_ch1 = heap_caps_malloc(OX_OXYII_PPG_BATCH_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+    if (!s_ppg_ch2)
+        s_ppg_ch2 = heap_caps_malloc(OX_OXYII_PPG_BATCH_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+    if (!s_ppg_flg)
+        s_ppg_flg = heap_caps_malloc(OX_OXYII_PPG_BATCH_CAP * sizeof(uint8_t), MALLOC_CAP_SPIRAM);
+    return s_ppg_writer && s_ppg_ch1 && s_ppg_ch2 && s_ppg_flg;
+}
 
 static void live_rec_pause(oxyii_live_rec_t *rec)
 {
     if (!rec) return;
-    if (rec->f_raw_ppg) {
-        fflush(rec->f_raw_ppg);
-        fsync(fileno(rec->f_raw_ppg));
-        fclose(rec->f_raw_ppg);
-        rec->f_raw_ppg = NULL;
-    }
+    if (s_ppg_writer && ppg_writer_is_open(s_ppg_writer))
+        ppg_writer_close(s_ppg_writer);
     if (rec->f_metrics) {
         fflush(rec->f_metrics);
         fsync(fileno(rec->f_metrics));
@@ -1912,22 +1930,24 @@ static void live_rec_recover_orphan_on_boot(void)
  * Returns ESP_OK, ESP_ERR_INVALID_STATE (clock unsynced), or ESP_FAIL (SD error). */
 static esp_err_t live_rec_open_or_resume(oxyii_live_rec_t *rec)
 {
-    if (!sd_storage_is_ready())
+    if (!sd_storage_is_ready() || !oxyii_ensure_ppg_buffers())
         return ESP_FAIL;
 
     /* Resume within OX_LIVE_RESUME_WINDOW_MS (e.g. after toilet break / BLE drop). */
     if (rec->resumable && rec->raw_path[0] && rec->metrics_path[0] &&
         (xTaskGetTickCount() - rec->last_sample_tick) < pdMS_TO_TICKS(OX_LIVE_RESUME_WINDOW_MS)) {
-        rec->f_raw_ppg = fopen(rec->raw_path, "a");
-        rec->f_metrics = fopen(rec->metrics_path, "a");
-        if (rec->f_raw_ppg && rec->f_metrics) {
-            rec->prev_raw_us = 0;
-            rec->active = true;
-            ESP_LOGI(TAG, "live PPG resumed id=%s (metrics=%lu raw_ppg=%lu)",
-                     rec->recording_id,
-                     (unsigned long)rec->metrics_rows,
-                     (unsigned long)rec->raw_sample_idx);
-            return ESP_OK;
+        if (ppg_writer_open(s_ppg_writer, rec->raw_path, true, 0, 1500) == 0) {
+            rec->f_metrics = fopen(rec->metrics_path, "a");
+            if (rec->f_metrics) {
+                rec->prev_raw_us = 0;
+                rec->active = true;
+                ESP_LOGI(TAG, "live PPG resumed id=%s (metrics=%lu raw_ppg=%lu)",
+                         rec->recording_id,
+                         (unsigned long)rec->metrics_rows,
+                         (unsigned long)rec->raw_sample_idx);
+                return ESP_OK;
+            }
+            ppg_writer_close(s_ppg_writer);
         }
         ESP_LOGW(TAG, "live PPG resume failed (%s) — starting fresh", strerror(errno));
         live_rec_reset(rec);
@@ -1979,20 +1999,22 @@ static esp_err_t live_rec_open_or_resume(oxyii_live_rec_t *rec)
     snprintf(day_dir, sizeof(day_dir), "%s/%s", SD_PPG_DIR, day);
     mkdir(day_dir, 0775);
 
-    snprintf(rec->raw_path, sizeof(rec->raw_path), "%s/raw_ppg_%s.csv", day_dir, rec->recording_id);
+    snprintf(rec->raw_path, sizeof(rec->raw_path), "%s/raw_ppg_%s.ppg.gz", day_dir, rec->recording_id);
     snprintf(rec->metrics_path, sizeof(rec->metrics_path), "%s/metrics_%s.csv", day_dir, rec->recording_id);
 
-    rec->f_raw_ppg = fopen(rec->raw_path, "w");
-    rec->f_metrics = fopen(rec->metrics_path, "w");
-    if (!rec->f_raw_ppg || !rec->f_metrics) {
+    if (ppg_writer_open(s_ppg_writer, rec->raw_path, false, 0, 1500) != 0) {
         ESP_LOGW(TAG, "live PPG open failed (%s): %s", rec->raw_path, strerror(errno));
         live_rec_reset(rec);
         return ESP_FAIL;
     }
+    rec->f_metrics = fopen(rec->metrics_path, "w");
+    if (!rec->f_metrics) {
+        ESP_LOGW(TAG, "live metrics open failed (%s): %s", rec->metrics_path, strerror(errno));
+        live_rec_reset(rec);
+        return ESP_FAIL;
+    }
 
-    fprintf(rec->f_raw_ppg, "unix_ts,sample_idx,flag,ch1_raw,ch2_raw,pi_ch1_pct,pi_ch2_pct\n");
     fprintf(rec->f_metrics, "unix_ts,pkt_cnt,state,rec_flag,spo2_pct,hr_bpm,motion,motion_2,pi_raw,battery_pct,ppg_cnt\n");
-    fflush(rec->f_raw_ppg);
     fflush(rec->f_metrics);
 
     rec->active = true;
@@ -2057,74 +2079,69 @@ static int live_rec_step(oxyii_live_rec_t *rec)
     rec->metrics_rows++;
     rec->last_sample_tick = xTaskGetTickCount();
 
-    if (oxyii_request(OP_RT_PPG, NULL, 0, true, 2000) == ESP_OK &&
-        s_resp_payload_len >= 10) {
+    /* Burst-drain OP_RT_PPG (0x05): Gen2 generates 150 Hz raw IR+Red into a
+     * ~600-sample FIFO while each 0x05 response caps at 102 samples (922 B).
+     * Polling once and stopping at 102 dropped ~32% of samples every second;
+     * draining until cnt < 102 (~2 calls/s) captures the full 150 Hz stream. */
+    uint16_t total = 0;
+    bool hit_drain_cap = false;
+    for (int d = 0; d < OX_OXYII_PPG_MAX_DRAIN; d++) {
+        if (oxyii_request(OP_RT_PPG, NULL, 0, true, 2000) != ESP_OK ||
+            s_resp_payload_len < 10) {
+            break;
+        }
+        uint8_t cnt = s_resp_payload[0];
+        uint8_t valid = 0;
+        for (uint8_t k = 0; k < cnt && total < OX_OXYII_PPG_BATCH_CAP; k++) {
+            int off = 1 + (int)k * 9;
+            if (off + 9 > s_resp_payload_len) break;
+            const uint8_t *r = s_resp_payload + off;
+            s_ppg_flg[total] = r[0];
+            s_ppg_ch1[total] = (uint32_t)r[1] | ((uint32_t)r[2] << 8) |
+                               ((uint32_t)r[3] << 16) | ((uint32_t)r[4] << 24);
+            s_ppg_ch2[total] = (uint32_t)r[5] | ((uint32_t)r[6] << 8) |
+                               ((uint32_t)r[7] << 16) | ((uint32_t)r[8] << 24);
+            total++;
+            valid++;
+        }
+        if (cnt < OX_OXYII_PPG_PKT_CAP || valid == 0)
+            break;
+        if (d == OX_OXYII_PPG_MAX_DRAIN - 1)
+            hit_drain_cap = true;
+    }
+
+    if (total > 0) {
         struct timeval tv5;
         gettimeofday(&tv5, NULL);
         int64_t now_us = (int64_t)tv5.tv_sec * 1000000LL + (int64_t)tv5.tv_usec;
         int64_t start_us;
         int64_t dt_us;
+        uint16_t extra_flags = hit_drain_cap ? PPG_FLAG_FIFO_OVERFLOW : 0u;
         if (rec->prev_raw_us > 0 && now_us > rec->prev_raw_us &&
-            (now_us - rec->prev_raw_us) <= 1500000LL) {
+            (now_us - rec->prev_raw_us) <= 2500000LL) {
             start_us = rec->prev_raw_us;
             dt_us = now_us - start_us;
-            if (dt_us < 500000LL) dt_us = 500000LL;
         } else {
-            dt_us = 1000000LL;
+            dt_us = ((int64_t)total * 1000000LL) / 150LL;
+            if (dt_us <= 0) dt_us = 1000000LL;
             start_us = now_us - dt_us;
+            extra_flags |= PPG_FLAG_DISCONTINUITY;
         }
-
-        uint8_t cnt = s_resp_payload[0];
-        uint8_t valid = 0;
-        uint32_t min1 = UINT32_MAX, max1 = 0, min2 = UINT32_MAX, max2 = 0;
-        uint64_t sum1 = 0, sum2 = 0;
-        for (uint8_t k = 0; k < cnt; k++) {
-            int off = 1 + (int)k * 9;
-            if (off + 9 > s_resp_payload_len) break;
-            const uint8_t *r = s_resp_payload + off;
-            uint32_t c1 = (uint32_t)r[1] | ((uint32_t)r[2] << 8) |
-                          ((uint32_t)r[3] << 16) | ((uint32_t)r[4] << 24);
-            uint32_t c2 = (uint32_t)r[5] | ((uint32_t)r[6] << 8) |
-                          ((uint32_t)r[7] << 16) | ((uint32_t)r[8] << 24);
-            if (c1 < min1) min1 = c1;
-            if (c1 > max1) max1 = c1;
-            if (c2 < min2) min2 = c2;
-            if (c2 > max2) max2 = c2;
-            sum1 += c1;
-            sum2 += c2;
-            valid++;
+        if (ppg_writer_push_batch(s_ppg_writer, start_us, (uint32_t)dt_us,
+                                  s_ppg_ch1, s_ppg_ch2, s_ppg_flg,
+                                  total, extra_flags) != 0) {
+            ESP_LOGE(TAG, "live PPG SD write error — closing files");
+            live_rec_pause(rec);
+            return -1;
         }
-        if (valid > 0) {
-            double dc1 = (double)sum1 / (double)valid;
-            double dc2 = (double)sum2 / (double)valid;
-            double pi1 = (dc1 > 0.0) ? ((double)(max1 - min1) / dc1) * 100.0 : 0.0;
-            double pi2 = (dc2 > 0.0) ? ((double)(max2 - min2) / dc2) * 100.0 : 0.0;
-            for (uint8_t k = 0; k < valid; k++) {
-                int off = 1 + (int)k * 9;
-                const uint8_t *r = s_resp_payload + off;
-                uint32_t c1 = (uint32_t)r[1] | ((uint32_t)r[2] << 8) |
-                              ((uint32_t)r[3] << 16) | ((uint32_t)r[4] << 24);
-                uint32_t c2 = (uint32_t)r[5] | ((uint32_t)r[6] << 8) |
-                              ((uint32_t)r[7] << 16) | ((uint32_t)r[8] << 24);
-                int64_t ts_us = start_us + (dt_us * (int64_t)(k + 1)) / (int64_t)valid;
-                fprintf(rec->f_raw_ppg,
-                        "%lld.%06lld,%lu,%u,%lu,%lu,%.4f,%.4f\n",
-                        (long long)(ts_us / 1000000LL),
-                        (long long)(ts_us % 1000000LL),
-                        (unsigned long)rec->raw_sample_idx++,
-                        (unsigned)r[0],
-                        (unsigned long)c1, (unsigned long)c2,
-                        pi1, pi2);
-            }
-            rec->prev_raw_us = now_us;
-        }
+        rec->raw_sample_idx += total;
+        rec->prev_raw_us = now_us;
     }
 
     if ((rec->metrics_rows % 10) == 0) {
         fflush(rec->f_metrics);
-        fflush(rec->f_raw_ppg);
-        if (ferror(rec->f_metrics) || ferror(rec->f_raw_ppg)) {
-            ESP_LOGE(TAG, "live PPG SD write error — closing files");
+        if (ferror(rec->f_metrics)) {
+            ESP_LOGE(TAG, "live PPG SD metrics error — closing files");
             live_rec_pause(rec);
             return -1;
         }

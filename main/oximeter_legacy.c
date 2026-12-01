@@ -35,15 +35,20 @@
 #include "psram_task.h"
 #include "nvs_writer.h"
 #include "oximetry_canonical.h"
+#include "ppg_writer.h"
 #include "time_sync.h"
 #include "upload_sched.h"
 #include "log_stream.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
+#include <unistd.h>
 #include <stdbool.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -104,6 +109,19 @@ void ox_store_part_remove(const char *name);
 #define CMD_INFO            0x14
 #define CMD_PING            0x15
 #define CMD_CONFIG          0x16
+#define CMD_RT_PARAM        0x17
+#define CMD_RT_WAVE         0x1B
+#define CMD_PPG_RT          0x1C
+
+#define LEGACY_PPG_PKT_CAP          50
+#define LEGACY_PPG_MAX_DRAIN        12
+#define LEGACY_PPG_BATCH_CAP        (LEGACY_PPG_MAX_DRAIN * LEGACY_PPG_PKT_CAP)
+#define LEGACY_LIVE_METRICS_MS      1000
+#define LEGACY_LIVE_DRAIN_SLEEP_MS  450
+#define LEGACY_LIVE_OFF_FINGER_DEBOUNCE 12
+#define LEGACY_LIVE_RESUME_WINDOW_MS    (30 * 60 * 1000)
+#define LEGACY_LIVE_MIN_FREE_BYTES      (10ULL * 1024ULL * 1024ULL)
+#define LEGACY_LIVE_ACTIVE_MARKER       SD_PPG_DIR "/.active_legacy.json"
 
 /* VLD3 file format constants */
 #define VLD3_HEADER_LEN     40
@@ -330,6 +348,8 @@ static bool name_is_legacy(const char *name)
         return false;
 
     if (strstr(up, "O2") != NULL ||
+        strstr(up, "OXYFIT") != NULL ||
+        strstr(up, "OXYLINK") != NULL ||
         strstr(up, "CMRING") != NULL ||
         strstr(up, "KIDSO2") != NULL ||
         strstr(up, "CHECKME") != NULL ||
@@ -478,17 +498,22 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         if (f.mfg_data && f.mfg_data_len >= 2)
             cid = f.mfg_data[0] | (f.mfg_data[1] << 8);
 
-        /* Explicitly exclude Gen2 OxyII sync advertisements (0xF34E) */
-        if (cid == 0xF34E)
+        bool has_uuid = adv_has_legacy_service_uuid(raw, raw_len);
+        bool paired_match = (s_paired && s_paired_addr[0] != '\0' &&
+                             strcmp(addr_str, s_paired_addr) == 0);
+        bool name_match = name_is_legacy(name);
+
+        /* Exclude Gen2 OxyII sync advertisements (0xF34E) unless this is our
+         * paired Gen1 MAC or a known Gen1 name (e.g. Oxyfit advertises
+         * mfg 0xF34E with name "Oxyfit XXXX" and no service UUID). */
+        if (cid == 0xF34E && !paired_match && !name_match)
             return 0;
 
         /* Match Gen1 rings using multi-criteria matching:
          * 1. 128-bit Legacy Service UUID in advertisement data (14839ac4-...)
          * 2. Known paired MAC address match (resilient across name/UUID variations)
          * 3. Gen1 device name pattern (with Gen2 name/mfg exclusions) */
-        bool is_legacy = adv_has_legacy_service_uuid(raw, raw_len) ||
-                         (s_paired && s_paired_addr[0] != '\0' && strcmp(addr_str, s_paired_addr) == 0) ||
-                         name_is_legacy(name);
+        bool is_legacy = has_uuid || paired_match || name_match;
         if (!is_legacy) return 0;
         if (name[0] == '\0')
             strlcpy(name, "O2Ring", sizeof(name));
@@ -1155,7 +1180,7 @@ static esp_err_t do_save_probe_mode(void *arg)
     return e;
 }
 
-static ox_probe_mode_t s_probe_mode = OX_PROBE_PERSISTENT;
+static volatile ox_probe_mode_t s_probe_mode = OX_PROBE_PERSISTENT;
 
 static void load_paired_from_nvs(void)
 {
@@ -1181,7 +1206,7 @@ static void load_paired_from_nvs(void)
         s_serial[0] = '\0';
     }
     uint8_t pm;
-    if (nvs_get_u8(h, "probe_mode", &pm) == ESP_OK && pm <= 1)
+    if (nvs_get_u8(h, "probe_mode", &pm) == ESP_OK && pm <= OX_PROBE_LIVE_PPG)
         s_probe_mode = (ox_probe_mode_t)pm;
     nvs_close(h);
     nvs_writer_unlock();
@@ -1462,6 +1487,420 @@ static bool do_pull_and_mark(bool *pulled_any, const char *cand_addr)
     return pull_ok;
 }
 
+/* ── Live PPG (.ppg.gz) + metrics CSV session (OX_PROBE_LIVE_PPG) ─── */
+typedef struct {
+    FILE *f_metrics;
+    char recording_id[16];
+    char raw_path[256];
+    char metrics_path[256];
+    int64_t start_utc_ms;
+    uint32_t raw_sample_idx;
+    uint32_t metrics_rows;
+    int64_t prev_raw_us;
+    TickType_t last_sample_tick;
+    bool active;
+    bool resumable;
+    bool raw_ppg_unsupported;
+} legacy_live_rec_t;
+
+static EXT_RAM_BSS_ATTR legacy_live_rec_t s_live_rec;
+/* Kept outside s_live_rec so legacy_live_reset() never leaks PSRAM allocations. */
+static ppg_writer_t *s_ppg_writer = NULL;
+static uint32_t *s_ppg_ch1 = NULL;
+static uint32_t *s_ppg_ch2 = NULL;
+static uint8_t *s_ppg_flg = NULL;
+
+static bool legacy_ensure_ppg_buffers(void)
+{
+    if (!s_ppg_writer)
+        s_ppg_writer = ppg_writer_create();
+    if (!s_ppg_ch1)
+        s_ppg_ch1 = heap_caps_malloc(LEGACY_PPG_BATCH_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+    if (!s_ppg_ch2)
+        s_ppg_ch2 = heap_caps_malloc(LEGACY_PPG_BATCH_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+    if (!s_ppg_flg)
+        s_ppg_flg = heap_caps_malloc(LEGACY_PPG_BATCH_CAP * sizeof(uint8_t), MALLOC_CAP_SPIRAM);
+    return s_ppg_writer && s_ppg_ch1 && s_ppg_ch2 && s_ppg_flg;
+}
+
+static void legacy_live_pause(legacy_live_rec_t *rec)
+{
+    if (!rec) return;
+    if (s_ppg_writer && ppg_writer_is_open(s_ppg_writer))
+        ppg_writer_close(s_ppg_writer);
+    if (rec->f_metrics) {
+        fflush(rec->f_metrics);
+        fsync(fileno(rec->f_metrics));
+        fclose(rec->f_metrics);
+        rec->f_metrics = NULL;
+    }
+    if (rec->active) {
+        ESP_LOGI(TAG, "live PPG paused/saved id=%s metrics=%lu raw_ppg=%lu",
+                 rec->recording_id,
+                 (unsigned long)rec->metrics_rows,
+                 (unsigned long)rec->raw_sample_idx);
+        rec->active = false;
+    }
+    if (rec->metrics_rows == 0)
+        rec->resumable = false;
+}
+
+static void legacy_live_reset(legacy_live_rec_t *rec)
+{
+    if (!rec) return;
+    legacy_live_pause(rec);
+    unlink(LEGACY_LIVE_ACTIVE_MARKER);
+    memset(rec, 0, sizeof(*rec));
+}
+
+static bool legacy_live_finalize_fallback(const legacy_live_rec_t *rec)
+{
+    if (!rec || rec->metrics_rows < 10 || !rec->metrics_path[0] ||
+        !rec->recording_id[0] || !s_serial[0])
+        return false;
+    if (oximetry_canonical_convert_live_metrics(s_serial, rec->recording_id,
+                                                rec->metrics_path,
+                                                rec->start_utc_ms) == ESP_OK) {
+        ESP_LOGI(TAG, "live PPG fallback converted %lu samples to SNTv3 (%s)",
+                 (unsigned long)rec->metrics_rows, rec->recording_id);
+        upload_sched_request_scan();
+        return true;
+    }
+    return false;
+}
+
+static void legacy_live_write_active_marker(const legacy_live_rec_t *rec)
+{
+    if (!rec || !rec->recording_id[0] || !rec->metrics_path[0] ||
+        rec->start_utc_ms <= 0 || !s_serial[0])
+        return;
+    cJSON *obj = cJSON_CreateObject();
+    if (!obj) return;
+    cJSON_AddStringToObject(obj, "device_id", s_serial);
+    cJSON_AddStringToObject(obj, "recording_id", rec->recording_id);
+    cJSON_AddStringToObject(obj, "metrics_path", rec->metrics_path);
+    cJSON_AddNumberToObject(obj, "start_utc_ms", (double)rec->start_utc_ms);
+    char *txt = cJSON_PrintUnformatted(obj);
+    cJSON_Delete(obj);
+    if (!txt) return;
+    char tmp[128];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", LEGACY_LIVE_ACTIVE_MARKER);
+    FILE *f = fopen(tmp, "w");
+    if (f) {
+        size_t len = strlen(txt);
+        bool ok = fwrite(txt, 1, len, f) == len && fflush(f) == 0 &&
+                  fsync(fileno(f)) == 0;
+        if (fclose(f) != 0) ok = false;
+        if (ok) {
+            unlink(LEGACY_LIVE_ACTIVE_MARKER);
+            if (rename(tmp, LEGACY_LIVE_ACTIVE_MARKER) != 0) unlink(tmp);
+        } else {
+            unlink(tmp);
+        }
+    }
+    cJSON_free(txt);
+}
+
+static void legacy_live_recover_orphan_on_boot(void)
+{
+    if (!sd_storage_is_ready() || !s_ops_mtx) return;
+    if (xSemaphoreTake(s_ops_mtx, pdMS_TO_TICKS(5000)) != pdTRUE) return;
+    if (s_live_rec.active || s_live_rec.resumable) {
+        xSemaphoreGive(s_ops_mtx);
+        return;
+    }
+    struct stat st;
+    if (stat(LEGACY_LIVE_ACTIVE_MARKER, &st) != 0 || st.st_size <= 0 || st.st_size > 1024) {
+        xSemaphoreGive(s_ops_mtx);
+        return;
+    }
+    FILE *f = fopen(LEGACY_LIVE_ACTIVE_MARKER, "r");
+    if (!f) {
+        xSemaphoreGive(s_ops_mtx);
+        return;
+    }
+    char *buf = malloc((size_t)st.st_size + 1);
+    if (!buf) {
+        fclose(f);
+        xSemaphoreGive(s_ops_mtx);
+        return;
+    }
+    size_t rd = fread(buf, 1, (size_t)st.st_size, f);
+    fclose(f);
+    buf[rd] = '\0';
+    cJSON *obj = cJSON_Parse(buf);
+    free(buf);
+    if (obj) {
+        cJSON *dev = cJSON_GetObjectItemCaseSensitive(obj, "device_id");
+        cJSON *rid = cJSON_GetObjectItemCaseSensitive(obj, "recording_id");
+        cJSON *mpath = cJSON_GetObjectItemCaseSensitive(obj, "metrics_path");
+        cJSON *stms = cJSON_GetObjectItemCaseSensitive(obj, "start_utc_ms");
+        if (cJSON_IsString(dev) && dev->valuestring[0] &&
+            cJSON_IsString(rid) && rid->valuestring[0] &&
+            cJSON_IsString(mpath) && mpath->valuestring[0] &&
+            cJSON_IsNumber(stms) && stms->valuedouble > 0) {
+            FILE *mf = fopen(mpath->valuestring, "r");
+            uint32_t rows = 0;
+            if (mf) {
+                char line[128];
+                bool first = true;
+                while (fgets(line, sizeof(line), mf)) {
+                    if (first) {
+                        first = false;
+                        if (strncmp(line, "unix_ts", 7) == 0) continue;
+                    }
+                    if (line[0] && line[0] != '\n') rows++;
+                }
+                fclose(mf);
+            }
+            int64_t start_ms = (int64_t)stms->valuedouble;
+            int64_t end_ms = start_ms + (int64_t)rows * 1000LL;
+            if (rows >= 10 &&
+                !oximetry_canonical_has_overlapping_recording(dev->valuestring,
+                                                              start_ms, end_ms)) {
+                if (oximetry_canonical_convert_live_metrics(dev->valuestring,
+                                                            rid->valuestring,
+                                                            mpath->valuestring,
+                                                            start_ms) == ESP_OK) {
+                    ESP_LOGI(TAG, "live PPG boot recovery converted %lu samples (%s)",
+                             (unsigned long)rows, rid->valuestring);
+                    upload_sched_request_scan();
+                }
+            }
+        }
+        cJSON_Delete(obj);
+    }
+    unlink(LEGACY_LIVE_ACTIVE_MARKER);
+    xSemaphoreGive(s_ops_mtx);
+}
+
+static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
+{
+    if (!sd_storage_is_ready() || !legacy_ensure_ppg_buffers())
+        return ESP_FAIL;
+
+    if (rec->resumable && rec->raw_path[0] && rec->metrics_path[0] &&
+        (xTaskGetTickCount() - rec->last_sample_tick) < pdMS_TO_TICKS(LEGACY_LIVE_RESUME_WINDOW_MS)) {
+        if (ppg_writer_open(s_ppg_writer, rec->raw_path, true,
+                            PPG_FLAG_GEN1_OXY, 1500) == 0) {
+            rec->f_metrics = fopen(rec->metrics_path, "a");
+            if (rec->f_metrics) {
+                rec->prev_raw_us = 0;
+                rec->active = true;
+                ESP_LOGI(TAG, "live PPG resumed id=%s (metrics=%lu raw_ppg=%lu)",
+                         rec->recording_id,
+                         (unsigned long)rec->metrics_rows,
+                         (unsigned long)rec->raw_sample_idx);
+                return ESP_OK;
+            }
+            ppg_writer_close(s_ppg_writer);
+        }
+        ESP_LOGW(TAG, "live PPG resume failed (%s) — starting fresh", strerror(errno));
+        legacy_live_reset(rec);
+    }
+
+    if (rec->resumable && rec->metrics_rows >= 10 && rec->metrics_path[0]) {
+        ESP_LOGI(TAG, "live PPG: expired paused session %s — running fallback conversion",
+                 rec->recording_id);
+        legacy_live_finalize_fallback(rec);
+    }
+    unlink(LEGACY_LIVE_ACTIVE_MARKER);
+    memset(rec, 0, sizeof(*rec));
+    if (!time_is_usable()) {
+        static TickType_t s_last_clk_warn = 0;
+        TickType_t now_t = xTaskGetTickCount();
+        if (s_last_clk_warn == 0 || (now_t - s_last_clk_warn) > pdMS_TO_TICKS(30000)) {
+            ESP_LOGW(TAG, "live PPG waiting for usable clock sync before opening files");
+            s_last_clk_warn = now_t;
+        }
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+
+    uint64_t free_bytes = 0;
+    if (sd_storage_get_free(&free_bytes, NULL) == ESP_OK && free_bytes < LEGACY_LIVE_MIN_FREE_BYTES) {
+        ESP_LOGE(TAG, "live PPG: low SD free space (%llu bytes) — skipping file creation",
+                 (unsigned long long)free_bytes);
+        return ESP_FAIL;
+    }
+
+    time_t now_s = tv.tv_sec;
+    rec->start_utc_ms = (int64_t)tv.tv_sec * 1000LL + (int64_t)(tv.tv_usec / 1000);
+
+    struct tm tm_now, tm_day;
+    localtime_r(&now_s, &tm_now);
+    time_t noon_s = now_s - 43200;
+    localtime_r(&noon_s, &tm_day);
+
+    char day[9];
+    if (strftime(rec->recording_id, sizeof(rec->recording_id), "%Y%m%d%H%M%S", &tm_now) != 14 ||
+        strftime(day, sizeof(day), "%Y%m%d", &tm_day) != 8) {
+        return ESP_FAIL;
+    }
+
+    mkdir(SD_PPG_DIR, 0775);
+    char day_dir[128];
+    snprintf(day_dir, sizeof(day_dir), "%s/%s", SD_PPG_DIR, day);
+    mkdir(day_dir, 0775);
+
+    snprintf(rec->raw_path, sizeof(rec->raw_path), "%s/raw_ppg_%s.ppg.gz", day_dir, rec->recording_id);
+    snprintf(rec->metrics_path, sizeof(rec->metrics_path), "%s/metrics_%s.csv", day_dir, rec->recording_id);
+
+    if (ppg_writer_open(s_ppg_writer, rec->raw_path, false,
+                        PPG_FLAG_GEN1_OXY, 1500) != 0) {
+        ESP_LOGW(TAG, "live PPG open failed (%s): %s", rec->raw_path, strerror(errno));
+        legacy_live_reset(rec);
+        return ESP_FAIL;
+    }
+    rec->f_metrics = fopen(rec->metrics_path, "w");
+    if (!rec->f_metrics) {
+        ESP_LOGW(TAG, "live metrics open failed (%s): %s", rec->metrics_path, strerror(errno));
+        legacy_live_reset(rec);
+        return ESP_FAIL;
+    }
+
+    fprintf(rec->f_metrics, "unix_ts,pkt_cnt,state,rec_flag,spo2_pct,hr_bpm,motion,motion_2,pi_raw,battery_pct,ppg_cnt\n");
+    fflush(rec->f_metrics);
+
+    rec->active = true;
+    rec->resumable = true;
+    rec->last_sample_tick = xTaskGetTickCount();
+    legacy_live_write_active_marker(rec);
+    ESP_LOGI(TAG, "live PPG recording started: %s", rec->raw_path);
+    return ESP_OK;
+}
+
+static void legacy_negotiate_fast_link(void)
+{
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
+    /* Request 7.5-20 ms BLE connection interval so 0x1C (50-sample, 452 B
+     * over 20 B notifications) drains faster than its 150 Hz fill rate. */
+    struct ble_gap_upd_params params = {
+        .itvl_min = 6,
+        .itvl_max = 16,
+        .latency  = 0,
+        .supervision_timeout = 300,
+        .min_ce_len = 0,
+        .max_ce_len = 0,
+    };
+    int rc = ble_gap_update_params(s_conn_handle, &params);
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        ESP_LOGW(TAG, "live PPG: conn param update rc=%d", rc);
+    }
+    /* Non-fatal MTU probe (BLE_GAP_EVENT_MTU logs if remote accepts >23). */
+    ble_gattc_exchange_mtu(s_conn_handle, NULL, NULL);
+}
+
+/* Poll CMD_RT_PARAM (0x17). Returns: 0=worn, 1=off-finger, -1=BLE error. */
+static int legacy_poll_rt_param(uint8_t *spo2_out, uint16_t *hr_out,
+                                uint8_t *bat_out, uint8_t *motion_out,
+                                uint8_t *pi_out, uint8_t *state_out)
+{
+    if (legacy_request(CMD_RT_PARAM, 0, NULL, 0, true, 2000) != ESP_OK)
+        return -1;
+    if (s_resp_payload_len < 12)
+        return -1;
+
+    uint8_t spo2   = s_resp_payload[0];
+    uint16_t hr    = (uint16_t)s_resp_payload[1] | ((uint16_t)s_resp_payload[2] << 8);
+    uint8_t bat    = s_resp_payload[7];
+    uint8_t motion = s_resp_payload[9];
+    uint8_t pi_raw = s_resp_payload[10];
+    uint8_t st_b   = s_resp_payload[11];
+    bool worn      = (st_b & 0x01u) != 0;
+
+    if (spo2_out)   *spo2_out = spo2;
+    if (hr_out)     *hr_out = hr;
+    if (bat_out)    *bat_out = bat;
+    if (motion_out) *motion_out = motion;
+    if (pi_out)     *pi_out = pi_raw;
+    if (state_out)  *state_out = st_b;
+    return worn ? 0 : 1;
+}
+
+/* Drain CMD_PPG_RT (0x1C, payload=0x00) until packet count < 50 (or cap hit).
+ * Writes any samples to .ppg.gz.  Returns:
+ *   >=0: last packet sample count (0..50; <50 means FIFO drained cleanly),
+ *    -1: BLE/protocol error, -2: SD write error. */
+static int legacy_drain_rt_ppg(legacy_live_rec_t *rec)
+{
+    if (!rec || !rec->active || rec->raw_ppg_unsupported)
+        return 0;
+
+    uint16_t total = 0;
+    int last_cnt = 0;
+    bool hit_cap = false;
+    uint8_t mode_arg = 0x00;
+
+    for (int d = 0; d < LEGACY_PPG_MAX_DRAIN; d++) {
+        s_resp_status = 0xFF;
+        esp_err_t rc = legacy_request(CMD_PPG_RT, 0, &mode_arg, 1, true, 2000);
+        if (rc != ESP_OK) {
+            if (d == 0 && s_conn_handle != BLE_HS_CONN_HANDLE_NONE &&
+                s_resp_status != 0 && s_resp_status != 0xFF) {
+                ESP_LOGW(TAG, "live PPG: 0x1C rejected (status=%u) — continuing metrics only",
+                         (unsigned)s_resp_status);
+                rec->raw_ppg_unsupported = true;
+                return 0;
+            }
+            if (total > 0)
+                break;
+            return -1;
+        }
+        if (s_resp_payload_len < 2) {
+            last_cnt = 0;
+            break;
+        }
+        uint16_t decl = (uint16_t)s_resp_payload[0] | ((uint16_t)s_resp_payload[1] << 8);
+        uint16_t avail = (uint16_t)((s_resp_payload_len - 2) / 9);
+        uint16_t cnt = (decl < avail) ? decl : avail;
+        for (uint16_t k = 0; k < cnt && total < LEGACY_PPG_BATCH_CAP; k++) {
+            const uint8_t *r = s_resp_payload + 2 + (size_t)k * 9u;
+            s_ppg_ch1[total] = (uint32_t)r[0] | ((uint32_t)r[1] << 8) |
+                               ((uint32_t)r[2] << 16) | ((uint32_t)r[3] << 24);
+            s_ppg_ch2[total] = (uint32_t)r[4] | ((uint32_t)r[5] << 8) |
+                               ((uint32_t)r[6] << 16) | ((uint32_t)r[7] << 24);
+            s_ppg_flg[total] = r[8];
+            total++;
+        }
+        last_cnt = (int)cnt;
+        if (cnt < LEGACY_PPG_PKT_CAP)
+            break;
+        if (d == LEGACY_PPG_MAX_DRAIN - 1)
+            hit_cap = true;
+    }
+
+    if (total > 0) {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        int64_t now_us = (int64_t)tv.tv_sec * 1000000LL + (int64_t)tv.tv_usec;
+        int64_t start_us;
+        int64_t dt_us;
+        uint16_t extra_flags = hit_cap ? PPG_FLAG_FIFO_OVERFLOW : 0u;
+        if (rec->prev_raw_us > 0 && now_us > rec->prev_raw_us &&
+            (now_us - rec->prev_raw_us) <= 2500000LL) {
+            start_us = rec->prev_raw_us;
+            dt_us = now_us - start_us;
+        } else {
+            dt_us = ((int64_t)total * 1000000LL) / 150LL;
+            if (dt_us <= 0) dt_us = 1000000LL;
+            start_us = now_us - dt_us;
+            extra_flags |= PPG_FLAG_DISCONTINUITY;
+        }
+        if (ppg_writer_push_batch(s_ppg_writer, start_us, (uint32_t)dt_us,
+                                  s_ppg_ch1, s_ppg_ch2, s_ppg_flg,
+                                  total, extra_flags) != 0) {
+            ESP_LOGE(TAG, "live PPG SD write error — closing files");
+            return -2;
+        }
+        rec->raw_sample_idx += total;
+        rec->prev_raw_us = now_us;
+    }
+    return last_cnt;
+}
+
 /* ── Background watch task ─────────────────────────────────────────── */
 #define OX_END_WINDOW_MS  130000
 
@@ -1481,9 +1920,13 @@ static void pull_task(void *arg)
     }
 
     ox_store_ensure_dirs();
+    if (oximeter_get_driver() == OX_DRIVER_LEGACY)
+        legacy_live_recover_orphan_on_boot();
 
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(15000));
+        uint32_t scan_wait_ms = (s_probe_mode == OX_PROBE_LIVE_PPG && s_live_rec.resumable)
+            ? 5000 : 15000;
+        vTaskDelay(pdMS_TO_TICKS(scan_wait_ms));
 
         if (!s_paired || s_serial[0] == '\0')
             continue;
@@ -1511,6 +1954,13 @@ static void pull_task(void *arg)
             }
             if (s_ring_present)
                 ESP_LOGI(TAG, "ring gone — next appearance is a new sync window");
+            if (s_probe_mode == OX_PROBE_LIVE_PPG && s_live_rec.resumable &&
+                (xTaskGetTickCount() - s_live_rec.last_sample_tick) >= pdMS_TO_TICKS(LEGACY_LIVE_RESUME_WINDOW_MS)) {
+                ESP_LOGI(TAG, "live PPG: ring absent past resume window (%ds) — finalizing %s",
+                         LEGACY_LIVE_RESUME_WINDOW_MS / 1000, s_live_rec.recording_id);
+                legacy_live_finalize_fallback(&s_live_rec);
+                legacy_live_reset(&s_live_rec);
+            }
             s_ring_present = false;
             if (s_presence_served)
                 s_presence_served = false;
@@ -1578,14 +2028,149 @@ static void pull_task(void *arg)
          * inconsistent across reference projects, so we skip the
          * worn-state check entirely. */
 
-        if (s_synced_this_idle) {
-            ESP_LOGI(TAG, "watch: ring off-finger / charging (already synced) — standby");
-            do_disconnect();
-            s_presence_served = true;
-            s_served_at = xTaskGetTickCount();
-            set_state(OX_STATUS_PAIRED);
-            xSemaphoreGive(s_ops_mtx);
-            continue;
+        if (s_probe_mode == OX_PROBE_LIVE_PPG) {
+            /* ── Live PPG mode (Gen1 Oxy 0x17 + 0x1C) ──────────────── */
+            legacy_negotiate_fast_link();
+
+            bool live_off_finger = false;
+            bool need_metrics = true;
+            TickType_t last_metrics_tick = 0;
+            int consec_err = 0;
+            int off_finger_streak = 0;
+
+            while (s_paired && s_probe_mode == OX_PROBE_LIVE_PPG &&
+                   s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+                TickType_t now_t = xTaskGetTickCount();
+                if (!need_metrics &&
+                    (now_t - last_metrics_tick) >= pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS)) {
+                    need_metrics = true;
+                }
+
+                if (need_metrics) {
+                    uint8_t spo2 = 0, bat = 0, motion = 0, pi_raw = 0, st_b = 0;
+                    uint16_t hr = 0;
+                    int pstat = legacy_poll_rt_param(&spo2, &hr, &bat, &motion, &pi_raw, &st_b);
+                    if (pstat < 0) {
+                        if (s_live_rec.resumable) legacy_live_pause(&s_live_rec);
+                        if (++consec_err >= 3 || s_conn_handle == BLE_HS_CONN_HANDLE_NONE)
+                            break;
+                        vTaskDelay(pdMS_TO_TICKS(300));
+                        continue;
+                    }
+                    last_metrics_tick = xTaskGetTickCount();
+                    need_metrics = false;
+                    consec_err = 0;
+
+                    if (pstat == 1) {
+                        if (s_live_rec.metrics_rows > 0 &&
+                            ++off_finger_streak < LEGACY_LIVE_OFF_FINGER_DEBOUNCE) {
+                            if (off_finger_streak == 1) {
+                                ESP_LOGI(TAG, "live PPG: off-finger detected — debouncing %ds before finalizing",
+                                         LEGACY_LIVE_OFF_FINGER_DEBOUNCE);
+                            }
+                            vTaskDelay(pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS));
+                            need_metrics = true;
+                            continue;
+                        }
+                        live_off_finger = true;
+                        break;
+                    }
+
+                    off_finger_streak = 0;
+                    s_synced_this_idle = false;
+                    set_state(OX_STATUS_RECORDING_PPG);
+
+                    if (!s_live_rec.active) {
+                        esp_err_t oe = legacy_live_open_or_resume(&s_live_rec);
+                        if (oe == ESP_ERR_INVALID_STATE) {
+                            vTaskDelay(pdMS_TO_TICKS(1000));
+                            need_metrics = true;
+                            continue;
+                        }
+                        if (oe != ESP_OK) {
+                            break;
+                        }
+                    }
+
+                    struct timeval tv;
+                    gettimeofday(&tv, NULL);
+                    fprintf(s_live_rec.f_metrics,
+                            "%lld.%06ld,%lu,%u,%u,%u,%u,%u,0,%u,%u,%u\n",
+                            (long long)tv.tv_sec, (long)tv.tv_usec,
+                            (unsigned long)s_live_rec.metrics_rows,
+                            (unsigned)(st_b & 0x01u), 1u,
+                            (unsigned)spo2, (unsigned)hr,
+                            (unsigned)motion, (unsigned)pi_raw,
+                            (unsigned)bat, 0u);
+                    s_live_rec.metrics_rows++;
+                    s_live_rec.last_sample_tick = xTaskGetTickCount();
+                    if ((s_live_rec.metrics_rows % 10) == 0) {
+                        fflush(s_live_rec.f_metrics);
+                        if (ferror(s_live_rec.f_metrics)) {
+                            ESP_LOGE(TAG, "live PPG SD metrics error — closing files");
+                            legacy_live_pause(&s_live_rec);
+                            break;
+                        }
+                    }
+                }
+
+                int drc = legacy_drain_rt_ppg(&s_live_rec);
+                if (drc == -2) {
+                    legacy_live_pause(&s_live_rec);
+                    break;
+                }
+                if (drc < 0) {
+                    if (s_live_rec.resumable) legacy_live_pause(&s_live_rec);
+                    if (++consec_err >= 3 || s_conn_handle == BLE_HS_CONN_HANDLE_NONE)
+                        break;
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                    continue;
+                }
+                consec_err = 0;
+
+                if (drc == LEGACY_PPG_PKT_CAP) {
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                } else {
+                    TickType_t elapsed = xTaskGetTickCount() - last_metrics_tick;
+                    TickType_t met_rem = (elapsed < pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS))
+                        ? (pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS) - elapsed)
+                        : 0;
+                    TickType_t sleep_t = pdMS_TO_TICKS(LEGACY_LIVE_DRAIN_SLEEP_MS);
+                    if (met_rem < sleep_t) sleep_t = met_rem;
+                    if (sleep_t > 0) vTaskDelay(sleep_t);
+                }
+            }
+
+            legacy_live_pause(&s_live_rec);
+            if (!live_off_finger) {
+                /* BLE drop or error while worn: keep s_live_rec.resumable so we
+                 * reconnect and resume into the same .ppg.gz file. */
+                do_disconnect();
+                set_state(OX_STATUS_PAIRED);
+                xSemaphoreGive(s_ops_mtx);
+                continue;
+            }
+            if (s_synced_this_idle && s_live_rec.metrics_rows == 0) {
+                ESP_LOGI(TAG, "watch: ring off-finger (already synced) — standby");
+                do_disconnect();
+                legacy_live_reset(&s_live_rec);
+                s_presence_served = true;
+                s_served_at = xTaskGetTickCount();
+                set_state(OX_STATUS_PAIRED);
+                xSemaphoreGive(s_ops_mtx);
+                continue;
+            }
+        } else {
+            /* Standard Gen1 flow: rings only advertise when off-finger/Standby. */
+            if (s_synced_this_idle) {
+                ESP_LOGI(TAG, "watch: ring off-finger / charging (already synced) — standby");
+                do_disconnect();
+                s_presence_served = true;
+                s_served_at = xTaskGetTickCount();
+                set_state(OX_STATUS_PAIRED);
+                xSemaphoreGive(s_ops_mtx);
+                continue;
+            }
         }
 
         /* Give the ring time to flush the recording */
@@ -1610,6 +2195,14 @@ static void pull_task(void *arg)
         }
 
         do_disconnect();
+
+        if (s_probe_mode == OX_PROBE_LIVE_PPG) {
+            if (!pulled_any && legacy_live_finalize_fallback(&s_live_rec)) {
+                pulled_any = true;
+                pull_ok = true;
+            }
+            legacy_live_reset(&s_live_rec);
+        }
 
         if (pull_ok) {
             s_presence_served = true;
@@ -1815,14 +2408,15 @@ static ox_probe_mode_t legacy_get_probe_mode(void)
 
 static esp_err_t legacy_set_probe_mode(ox_probe_mode_t mode)
 {
-    if (mode != OX_PROBE_LEGACY && mode != OX_PROBE_PERSISTENT)
+    if (mode != OX_PROBE_LEGACY && mode != OX_PROBE_PERSISTENT && mode != OX_PROBE_LIVE_PPG)
         return ESP_ERR_INVALID_ARG;
     if (mode == s_probe_mode)
         return ESP_OK;
     s_probe_mode = mode;
     nvs_writer_run(do_save_probe_mode, (void *)(intptr_t)mode);
     ESP_LOGI(TAG, "probe mode set to %s",
-             mode == OX_PROBE_PERSISTENT ? "persistent" : "legacy");
+             mode == OX_PROBE_LIVE_PPG ? "live_ppg"
+             : (mode == OX_PROBE_PERSISTENT ? "persistent" : "legacy"));
     return ESP_OK;
 }
 

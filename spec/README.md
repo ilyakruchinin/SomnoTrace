@@ -40,6 +40,7 @@ code.
 - `0014-web-interface-password.md` — optional password for the web interface and its API: sessions, Basic auth, rate limiting. _(Implemented)_
 - `0015-somnostage-sst-format.md` — SST1 binary sleep-stage sidecar format: header layout, stage/confidence payload, flags, epoch grid. _(Implemented)_
 - `0016-browser-sdcard-export-bridge.md` — read-only `/api/sdcard/*` export endpoints and universal `window.postMessage` (`?connect=<origin>`) browser transfer bridge. _(Implemented)_
+- `0017-live-ppg-recording-and-format.md` — Gen1 (`Oxy` `0x1C`) and Gen2 (`OxyII` `0x05`) 150 Hz live PPG capture and lossless multi-member `.ppg.gz` (`PPG1`) binary format. _(Implemented)_
 
 > Draft stubs are placeholders to guide structure; flesh them out as the design
 > firms up.

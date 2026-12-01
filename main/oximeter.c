@@ -400,5 +400,12 @@ ox_probe_mode_t oximeter_get_probe_mode(void)
 
 esp_err_t oximeter_set_probe_mode(ox_probe_mode_t mode)
 {
-    return s_active->set_probe_mode(mode);
+    /* Propagate to both drivers so a mode chosen during OX_DRIVER_AUTO pairing
+     * stays active even if auto-pair falls back from OxyII to Legacy. */
+    esp_err_t rc_active = s_active->set_probe_mode(mode);
+    if (s_active != &oxyii_driver_ops)
+        oxyii_driver_ops.set_probe_mode(mode);
+    if (s_active != &legacy_driver_ops)
+        legacy_driver_ops.set_probe_mode(mode);
+    return rc_active;
 }
