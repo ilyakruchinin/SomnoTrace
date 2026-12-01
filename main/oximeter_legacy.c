@@ -254,6 +254,7 @@ static int s_connect_fail_count = 0; /* consecutive connect failures in this pre
 static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_connect_event_handle = BLE_HS_CONN_HANDLE_NONE; /* saved in CONNECT event before DISCONNECT can overwrite */
 static volatile bool s_connecting = false;
+static volatile ox_probe_mode_t s_probe_mode = OX_PROBE_PERSISTENT;
 static uint16_t s_write_handle;
 static uint8_t s_write_props;
 static uint16_t s_notify_handle;
@@ -430,12 +431,14 @@ static void handle_notify_rx(const uint8_t *data, int len)
             /* Incomplete frame — wait for more data */
             return;
         }
-        /* rc == -2: invalid frame — drop one byte and try to resync
-         * on the next 0x55 lead byte */
-        ESP_LOGW(TAG, "notify decode error at offset 0, resyncing");
-        int remaining = s_resp_len - 1;
+        /* rc == -2: invalid frame — skip to next 0x55 lead byte */
+        int skip = 1;
+        while (skip < s_resp_len && s_resp_buf[skip] != 0x55)
+            skip++;
+        ESP_LOGD(TAG, "notify decode error, skipping %d byte(s) to resync", skip);
+        int remaining = s_resp_len - skip;
         if (remaining > 0)
-            memmove(s_resp_buf, s_resp_buf + 1, remaining);
+            memmove(s_resp_buf, s_resp_buf + skip, remaining);
         s_resp_len = remaining;
     }
 }
@@ -723,8 +726,23 @@ static esp_err_t do_connect_and_discover(ble_addr_t *target)
     }
     clear_op_sem();
     s_connecting = true;
+    const struct ble_gap_conn_params *cparams = NULL;
+    struct ble_gap_conn_params fast_cp;
+    if (s_probe_mode == OX_PROBE_LIVE_PPG) {
+        fast_cp = (struct ble_gap_conn_params){
+            .scan_itvl = 0x0010,
+            .scan_window = 0x0010,
+            .itvl_min = 12,  /* 15.0 ms */
+            .itvl_max = 24,  /* 30.0 ms */
+            .latency = 0,
+            .supervision_timeout = 400, /* 4000 ms */
+            .min_ce_len = 0,
+            .max_ce_len = 0,
+        };
+        cparams = &fast_cp;
+    }
     rc = ble_gap_connect(own_addr_type, target,
-                         15000, NULL, gap_event, NULL);
+                         15000, cparams, gap_event, NULL);
     if (rc != 0) {
         s_connecting = false;
         set_error("connect start failed: %d", rc);
@@ -1193,8 +1211,6 @@ static esp_err_t do_save_probe_mode(void *arg)
     nvs_close(h);
     return e;
 }
-
-static volatile ox_probe_mode_t s_probe_mode = OX_PROBE_PERSISTENT;
 
 static void load_paired_from_nvs(void)
 {
@@ -1805,19 +1821,22 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
 static void legacy_negotiate_fast_link(void)
 {
     if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
-    /* Request 7.5-20 ms BLE connection interval with 4000 ms supervision timeout
-     * (matching Oxyfit PPCP 7.5-30 ms / 4000 ms) so 0x1C drains > 150 Hz. */
-    struct ble_gap_upd_params params = {
-        .itvl_min = 6,
-        .itvl_max = 16,
-        .latency  = 0,
-        .supervision_timeout = 400,
-        .min_ce_len = 0,
-        .max_ce_len = 0,
-    };
-    int rc = ble_gap_update_params(s_conn_handle, &params);
-    if (rc != 0 && rc != BLE_HS_EALREADY) {
-        ESP_LOGW(TAG, "live PPG: conn param update rc=%d", rc);
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(s_conn_handle, &desc) == 0 && desc.conn_itvl > 24) {
+        /* Request 15-30 ms BLE connection interval (compatible with O2Ring &
+         * Oxyfit alongside CPAP BLE sync) if the link opened slower than 30 ms. */
+        struct ble_gap_upd_params params = {
+            .itvl_min = 12,
+            .itvl_max = 24,
+            .latency  = 0,
+            .supervision_timeout = 400,
+            .min_ce_len = 0,
+            .max_ce_len = 0,
+        };
+        int rc = ble_gap_update_params(s_conn_handle, &params);
+        if (rc != 0 && rc != BLE_HS_EALREADY) {
+            ESP_LOGW(TAG, "live PPG: conn param update rc=%d", rc);
+        }
     }
     /* Non-fatal MTU probe (BLE_GAP_EVENT_MTU logs if remote accepts >23). */
     ble_gattc_exchange_mtu(s_conn_handle, NULL, NULL);
@@ -1850,11 +1869,12 @@ static int legacy_poll_rt_param(uint8_t *spo2_out, uint16_t *hr_out,
     return worn ? 0 : 1;
 }
 
-/* Drain CMD_PPG_RT (0x1C, payload=0x00) until packet count < 50 (or cap hit).
+/* Drain CMD_PPG_RT (0x1C, payload=0x00) until packet count < 50, cap hit,
+ * or metrics_deadline_tick arrives (so 1 Hz metrics never starve on slow links).
  * Writes any samples to .ppg.gz.  Returns:
  *   >=0: last packet sample count (0..50; <50 means FIFO drained cleanly),
  *    -1: BLE/protocol error, -2: SD write error. */
-static int legacy_drain_rt_ppg(legacy_live_rec_t *rec)
+static int legacy_drain_rt_ppg(legacy_live_rec_t *rec, TickType_t metrics_deadline_tick)
 {
     if (!rec || !rec->active || rec->raw_ppg_unsupported)
         return 0;
@@ -1865,6 +1885,8 @@ static int legacy_drain_rt_ppg(legacy_live_rec_t *rec)
     uint8_t mode_arg = 0x00;
 
     for (int d = 0; d < LEGACY_PPG_MAX_DRAIN; d++) {
+        if (d > 0 && (int32_t)(xTaskGetTickCount() - metrics_deadline_tick) >= 0)
+            break;
         s_resp_status = 0xFF;
         esp_err_t rc = legacy_request(CMD_PPG_RT, 0, &mode_arg, 1, true, 2000);
         if (rc != ESP_OK) {
@@ -2163,7 +2185,8 @@ static void pull_task(void *arg)
                     }
                 }
 
-                int drc = legacy_drain_rt_ppg(&s_live_rec);
+                int drc = legacy_drain_rt_ppg(&s_live_rec,
+                                              last_metrics_tick + pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS));
                 if (drc == -2) {
                     legacy_live_pause(&s_live_rec);
                     break;
