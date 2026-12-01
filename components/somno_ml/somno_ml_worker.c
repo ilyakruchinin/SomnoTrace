@@ -607,7 +607,7 @@ static int finish_and_write(score_ctx_t *ctx, const char *sst_path,
         free(stages);
         free(conf);
         if (rc == 0)
-            ESP_LOGW(TAG, "%s: %u valid epochs < %d — wrote insufficient marker",
+            ESP_LOGI(TAG, "%s: %u valid epochs < %d — wrote insufficient marker",
                      job_id, (unsigned)ctx->valid_epochs, MIN_VALID_EPOCHS);
         else
             ESP_LOGE(TAG, "%s: insufficient-marker write failed", job_id);
@@ -946,7 +946,7 @@ static int score_ring_group(const ring_rec_t *grp, int nmem, const char *job_id)
                              1, NULL, NULL, bounds[k], bounds[k + 1],
                              grp[k].id);
         }
-        ESP_LOGW(TAG, "%s: group of %d fragments — %u valid epochs < %d",
+        ESP_LOGI(TAG, "%s: group of %d fragments — %u valid epochs < %d",
                  job_id, nmem, (unsigned)ctx.valid_epochs, MIN_VALID_EPOCHS);
         rc = 0;
         goto done;

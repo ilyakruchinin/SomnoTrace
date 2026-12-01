@@ -550,9 +550,19 @@ static void handle_notify_rx(const uint8_t *data, int len)
                 xSemaphoreGive(s_resp_sem);
             }
         } else if (rc == -2) {
-            ESP_LOGW(TAG, "notify decode error, resetting buffer");
-            s_resp_len = 0;
-            break;
+            int skip = 1;
+            while (skip < s_resp_len && s_resp_buf[skip] != OXYII_LEAD)
+                skip++;
+            ESP_LOGD(TAG, "notify decode error (len=%d head=%02x %02x %02x %02x), skipping %d B",
+                     s_resp_len,
+                     s_resp_len > 0 ? s_resp_buf[0] : 0,
+                     s_resp_len > 1 ? s_resp_buf[1] : 0,
+                     s_resp_len > 2 ? s_resp_buf[2] : 0,
+                     s_resp_len > 3 ? s_resp_buf[3] : 0,
+                     skip);
+            if (skip < s_resp_len)
+                memmove(s_resp_buf, s_resp_buf + skip, (size_t)(s_resp_len - skip));
+            s_resp_len -= skip;
         } else {
             break; /* rc == -1: incomplete, wait for more data */
         }
@@ -865,8 +875,23 @@ static esp_err_t do_connect_and_discover(ble_addr_t *target, bool do_mtu)
     }
     clear_op_sem();
     s_connecting = true;
+    const struct ble_gap_conn_params *cparams = NULL;
+    struct ble_gap_conn_params fast_cp;
+    if (s_probe_mode == OX_PROBE_LIVE_PPG) {
+        fast_cp = (struct ble_gap_conn_params){
+            .scan_itvl = 0x0010,
+            .scan_window = 0x0010,
+            .itvl_min = 12,  /* 15.0 ms */
+            .itvl_max = 24,  /* 30.0 ms */
+            .latency = 0,
+            .supervision_timeout = 400, /* 4000 ms */
+            .min_ce_len = 0,
+            .max_ce_len = 0,
+        };
+        cparams = &fast_cp;
+    }
     rc = ble_gap_connect(own_addr_type, target,
-                         15000, NULL, gap_event, NULL);
+                         15000, cparams, gap_event, NULL);
     if (rc != 0) {
         s_connecting = false;
         set_error("connect start failed: %d", rc);
@@ -2690,6 +2715,21 @@ static void pull_task(void *arg)
                         break;
                     }
                     session_opened = true;
+                    /* Confirm wear state via 0x04 before enabling auto-stream. */
+                    int worn_chk = oxyii_off_finger();
+                    if (worn_chk == 1) {
+                        ESP_LOGI(TAG, "live PPG: 0x04 reports off-finger at connect");
+                        do_disconnect();
+                        if (live_rec_finalize_fallback(&s_live_rec)) {
+                            s_synced_this_idle = true;
+                        }
+                        s_presence_served = true;
+                        s_served_at = xTaskGetTickCount();
+                        s_pull_fail_count = 0;
+                        live_rec_reset(&s_live_rec);
+                        pulled = true;
+                        break;
+                    }
                     auto_q_reset();
                     uint8_t auto_mask = OX_AUTO_MASK_PPG_ACC;
                     if (s_auto_q && s_auto_pop &&
@@ -2743,6 +2783,25 @@ static void pull_task(void *arg)
 
                 if (off == 1) {
                     if (mode_live) {
+                        if (s_auto_stream_active && s_live_rec.metrics_rows == 0) {
+                            /* 0x11 may report state=0 before locking or use a different flag;
+                             * double-check with 0x04 and fall back to polling if still worn. */
+                            uint8_t off_mask = 0x00;
+                            oxyii_request(OP_SETUP, &off_mask, 1, true, 1000);
+                            s_auto_stream_active = false;
+                            auto_q_reset();
+                            if (oxyii_off_finger() == 0) {
+                                ESP_LOGW(TAG, "live PPG: 0x11 reported state=0 while 0x04 is worn — falling back to 0x04/0x05 polling");
+                                off_since_tick = 0;
+                                off = live_rec_step(&s_live_rec);
+                                if (off != 1) {
+                                    consec_err = 0;
+                                    set_state(OX_STATUS_RECORDING_PPG);
+                                    vTaskDelay(pdMS_TO_TICKS(OX_LIVE_PPG_POLL_MS));
+                                    continue;
+                                }
+                            }
+                        }
                         if (s_live_rec.metrics_rows > 0) {
                             if (off_since_tick == 0) {
                                 off_since_tick = xTaskGetTickCount();
@@ -2761,8 +2820,9 @@ static void pull_task(void *arg)
                         }
                         if (s_auto_stream_active) {
                             uint8_t off_mask = 0x00;
-                            s_auto_stream_active = false;
                             oxyii_request(OP_SETUP, &off_mask, 1, true, 1000);
+                            s_auto_stream_active = false;
+                            auto_q_reset();
                         }
                         live_rec_pause(&s_live_rec);
                         do_disconnect();
