@@ -5003,7 +5003,7 @@ function parseOximetrySnt(buf) {
   if (hlen < 64 || bytes !== 2 || nCh < 2 || nCh > 16 || periodNum < 1 ||
       periodDen < 1 || count > 1000000 || hlen + count * nCh * bytes > buf.byteLength ||
       dataBytes !== count * nCh * bytes) return null;
-  var out = {t:[], spo2:[], pulse:[], motion:[], status:[], validCount: 0};
+  var out = {t:[], spo2:[], pulse:[], motion:[], pi:[], status:[], validCount: 0, hasPi: false};
   var off = hlen;
   for (var i = 0; i < count; i++) {
     out.t.push(start + i * (periodNum / periodDen) / 1000);
@@ -5016,6 +5016,11 @@ function parseOximetrySnt(buf) {
     out.pulse.push(hr);
     out.motion.push(nCh > 2 && vals[2] !== SNT_MISSING_V2 ? vals[2] : NaN);
     out.status.push(nCh > 3 ? vals[3] : 0);
+    if (nCh > 5) {
+      var piVal = vals[5] === SNT_MISSING_V2 ? NaN : vals[5] / 100;
+      out.pi.push(piVal);
+      if (!isNaN(piVal)) out.hasPi = true;
+    }
     if (!isNaN(sp) || !isNaN(hr)) out.validCount++;
   }
   return out;
@@ -5290,9 +5295,11 @@ function loadOximetryData(noonDay) {
      * just push new data. Otherwise rebuild from scratch to add or remove panels. */
     var hasOxiPanels = dashActiveSignals.some(function(s) { return s.src === 'oxi'; });
     var hasSleepPanel = dashActiveSignals.some(function(s) { return s.key === 'sleep'; });
+    var hasPiPanel = dashActiveSignals.some(function(s) { return s.key === 'pi'; });
     var needOxi = hasAs11OxiData() || hasO2RingData(dashFullRange());
     var needSleep = hasStageData();
-    if (dashCharts.length && (hasOxiPanels === needOxi) && (hasSleepPanel === needSleep)) {
+    var needPi = hasPiData(dashFullRange());
+    if (dashCharts.length && (hasOxiPanels === needOxi) && (hasSleepPanel === needSleep) && (hasPiPanel === needPi)) {
       updateDashView();
     } else {
       dashXRange = null;
@@ -5338,8 +5345,10 @@ var DASH_SIGNALS = [
     minKey:null, maxKey:null,            color:'#60a5fa',           y:{range:function(u,dMin,dMax){if(dMin==null||!isFinite(dMin))return[90,100];var pad=Math.max(2,(dMax-dMin)*0.15);return[Math.max(50,Math.floor(dMin-pad)),Math.min(100,Math.ceil(dMax+pad))];}}, height:200, decimals:0 },
   { key:'pulse',   label:'Pulse Rate',  unit:'bpm',   src:'oxi', ch:'pulse',
     minKey:null, maxKey:null,            color:'#f87171',           y:null,               height:200, decimals:0 },
-  { key:'motion',  label:'Motion',      unit:'',      src:'oxi', ch:'motion',
-    minKey:null, maxKey:null,            color:'#a78bfa',           y:{min:0,max:null},   height:200, decimals:0 }
+  { key:'motion',  label:'Motion',          unit:'',    src:'oxi', ch:'motion',
+    minKey:null, maxKey:null,            color:'#a78bfa',           y:{min:0,max:null},   height:200, decimals:0 },
+  { key:'pi',      label:'Perfusion Index', unit:'%',   src:'oxi', ch:'pi',
+    minKey:null, maxKey:null,            color:'#2dd4bf',           y:{min:0,max:null},   height:200, decimals:2 }
 ];
 
 /* ── AS11 data-gating window ────────────────────────────────────────────
@@ -5848,6 +5857,14 @@ function hasO2RingData(full) {
   return false;
 }
 
+function hasPiData(full) {
+  if (!oxData || !oxData.length) return false;
+  for (var i = 0; i < oxData.length; i++) {
+    if (oxData[i] && oxData[i].hasPi && hasValidOxiRecord(oxData[i], full)) return true;
+  }
+  return false;
+}
+
 function useAs11ForVitals() {
   var as11 = hasAs11OxiData();
   if (!as11) return false;
@@ -5857,12 +5874,14 @@ function useAs11ForVitals() {
 }
 
 function getOxiSlices(sigKey) {
-  if (sigKey === 'motion') {
+  if (sigKey === 'motion' || sigKey === 'pi') {
     var slices = [];
     if (oxData && oxData.length) {
       for (var oi = 0; oi < oxData.length; oi++) {
         var orec = oxData[oi];
-        if (orec && orec.t && orec.t.length && orec.motion) slices.push(orec);
+        if (!orec || !orec.t || !orec.t.length || !orec[sigKey]) continue;
+        if (sigKey === 'pi' && !orec.hasPi) continue;
+        slices.push(orec);
       }
     }
     return slices;
@@ -7386,6 +7405,7 @@ function renderDashboardCharts() {
   var signals = DASH_SIGNALS.filter(function(sig) {
     if (sig.key === 'sleep') return hasStageData();
     if (sig.key === 'motion') return ringOxi;
+    if (sig.key === 'pi') return hasPiData();
     if (sig.src === 'oxi') return hasOxi;
     return hasCpap;
   });
@@ -7417,7 +7437,7 @@ function renderDashboardCharts() {
       var stgSrc = useAs11ForVitals() ? 'Nonin 3150' : (ringOxi ? 'O2 Ring' : '');
       labelText += ' (estimate' + (stgSrc ? ' \u00B7 ' + stgSrc : '') + ')';
     } else if (sig.src === 'oxi') {
-      if (sig.key === 'motion') {
+      if (sig.key === 'motion' || sig.key === 'pi') {
         labelText += ' (O2 Ring)';
       } else if (useAs11ForVitals()) {
         labelText += ' (Nonin 3150)';
