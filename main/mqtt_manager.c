@@ -89,6 +89,13 @@ typedef enum {
 
 #define MQTT_CMD_QUEUE_LEN 4
 
+/* Lifecycle requests deferred to mqtt_pub (sole owner of s_client) so that
+ * sys_evt and httpd never block on esp-mqtt or invert locks with api_lock. */
+#define MQTT_REQ_STOP      (1u << 0)
+#define MQTT_REQ_START     (1u << 1)
+#define MQTT_REQ_RESTART   (1u << 2)
+#define MQTT_REQ_NET_DOWN  (1u << 3)
+
 /* Internal state */
 static SemaphoreHandle_t        s_mtx = NULL;
 static mqtt_config_t            s_cfg;
@@ -104,12 +111,21 @@ static char                     s_cmd_alert_topic[64] = {0};
 static char                     s_cmd_uploader_topic[64] = {0};
 static char                     s_device_id[32] = {0};
 static bool                     s_net_up = false;
+static uint32_t                 s_lifecycle_req = 0;
 
 static bool is_network_up(void)
 {
     netprov_link_t link;
     netprov_get_link(&link);
-    return link.up || s_net_up;
+    return link.up || __atomic_load_n(&s_net_up, __ATOMIC_ACQUIRE);
+}
+
+static void request_lifecycle(uint32_t bits)
+{
+    __atomic_or_fetch(&s_lifecycle_req, bits, __ATOMIC_RELEASE);
+    if (s_telemetry_task) {
+        xTaskNotifyGive(s_telemetry_task);
+    }
 }
 
 /* Forward declarations */
@@ -241,52 +257,73 @@ const char *mqtt_manager_state_str(mqtt_conn_state_t st)
     }
 }
 
-esp_err_t mqtt_manager_start(void)
+static void do_stop_client(bool publish_offline)
 {
-    if (!s_mtx) return ESP_ERR_INVALID_STATE;
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-
-    if (!s_cfg.enabled || s_cfg.broker_uri[0] == '\0') {
-        esp_mqtt_client_handle_t stale = s_client;
+    if (s_client) {
+        bool was_connected = (mqtt_manager_get_state() == MQTT_STATE_CONNECTED);
+        /* A clean disconnect never triggers the LWT, so the broker would keep
+         * the retained "online" forever. Publish "offline" first when stopping
+         * gracefully over an active link; skip when tearing down on link loss. */
+        if (publish_offline && was_connected && is_network_up()) {
+            esp_mqtt_client_publish(s_client, s_lwt_topic, "offline", 7, 1, 1);
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
+        esp_mqtt_client_stop(s_client);
+        esp_mqtt_client_destroy(s_client);
         s_client = NULL;
+    }
+
+    if (s_mtx) xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_conn_state = s_cfg.enabled ? MQTT_STATE_DISCONNECTED : MQTT_STATE_DISABLED;
+    if (s_mtx) xSemaphoreGive(s_mtx);
+}
+
+static esp_err_t do_start_client(void)
+{
+    if (s_mtx) xSemaphoreTake(s_mtx, portMAX_DELAY);
+    mqtt_config_t cfg = s_cfg;
+    if (!cfg.enabled || cfg.broker_uri[0] == '\0') {
         s_conn_state = MQTT_STATE_DISABLED;
-        xSemaphoreGive(s_mtx);
-        if (stale) {
+        if (s_mtx) xSemaphoreGive(s_mtx);
+        if (s_client) {
             /* Defensive: a running client must not survive a disabled config. */
-            esp_mqtt_client_stop(stale);
-            esp_mqtt_client_destroy(stale);
+            do_stop_client(false);
+        }
+        return ESP_OK;
+    }
+    if (s_mtx) xSemaphoreGive(s_mtx);
+
+    if (!is_network_up()) {
+        ESP_LOGI(TAG, "network not up yet, deferring MQTT connection until Wi-Fi connects");
+        if (s_client) {
+            do_stop_client(false);
+        } else {
+            if (s_mtx) xSemaphoreTake(s_mtx, portMAX_DELAY);
+            s_conn_state = MQTT_STATE_DISCONNECTED;
+            if (s_mtx) xSemaphoreGive(s_mtx);
         }
         return ESP_OK;
     }
 
-    if (!is_network_up()) {
-        ESP_LOGI(TAG, "network not up yet, deferring MQTT connection until Wi-Fi connects");
-        s_conn_state = MQTT_STATE_DISCONNECTED;
-        xSemaphoreGive(s_mtx);
-        return ESP_OK;
-    }
-
-    esp_mqtt_client_handle_t old_client = s_client;
-    s_client = NULL;
-    s_conn_state = MQTT_STATE_CONNECTING;
-    xSemaphoreGive(s_mtx);
-
-    if (old_client) {
+    if (s_client) {
         ESP_LOGI(TAG, "stopping existing MQTT client before restart");
-        esp_mqtt_client_stop(old_client);
-        esp_mqtt_client_destroy(old_client);
+        do_stop_client(true);
     }
+
+    if (s_mtx) xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_conn_state = MQTT_STATE_CONNECTING;
+    if (s_mtx) xSemaphoreGive(s_mtx);
 
     init_device_id();
-    update_topic_strings(s_cfg.topic_prefix);
+    update_topic_strings(cfg.topic_prefix);
 
     esp_mqtt_client_config_t mqtt_cfg = {0};
-    mqtt_cfg.broker.address.uri = s_cfg.broker_uri;
-    if (s_cfg.username[0] != '\0') {
-        mqtt_cfg.credentials.username = s_cfg.username;
+    mqtt_cfg.broker.address.uri = cfg.broker_uri;
+    if (cfg.username[0] != '\0') {
+        mqtt_cfg.credentials.username = cfg.username;
     }
-    if (s_cfg.password[0] != '\0') {
-        mqtt_cfg.credentials.authentication.password = s_cfg.password;
+    if (cfg.password[0] != '\0') {
+        mqtt_cfg.credentials.authentication.password = cfg.password;
     }
     mqtt_cfg.credentials.client_id = s_device_id;
     mqtt_cfg.session.last_will.topic = s_lwt_topic;
@@ -302,62 +339,78 @@ esp_err_t mqtt_manager_start(void)
     mqtt_cfg.buffer.size = 1024;
     mqtt_cfg.buffer.out_size = 1024;
 
-    if (strncmp(s_cfg.broker_uri, "mqtts://", 8) == 0 || strncmp(s_cfg.broker_uri, "ssl://", 6) == 0) {
+    if (strncmp(cfg.broker_uri, "mqtts://", 8) == 0 || strncmp(cfg.broker_uri, "ssl://", 6) == 0) {
         mqtt_cfg.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
     }
 
     esp_mqtt_client_handle_t new_client = esp_mqtt_client_init(&mqtt_cfg);
     if (!new_client) {
         ESP_LOGE(TAG, "failed to initialize MQTT client handle");
-        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        if (s_mtx) xSemaphoreTake(s_mtx, portMAX_DELAY);
         s_conn_state = MQTT_STATE_DISCONNECTED;
-        xSemaphoreGive(s_mtx);
+        if (s_mtx) xSemaphoreGive(s_mtx);
         return ESP_FAIL;
     }
 
     esp_mqtt_client_register_event(new_client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
 
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    /* Assign s_client before esp_mqtt_client_start() so callbacks in mqtt_task
+     * always observe a non-NULL, immutable handle until do_stop_client(). */
     s_client = new_client;
-    xSemaphoreGive(s_mtx);
 
     esp_err_t ret = esp_mqtt_client_start(new_client);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "esp_mqtt_client_start failed: %s", esp_err_to_name(ret));
-        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        esp_mqtt_client_destroy(new_client);
+        s_client = NULL;
+        if (s_mtx) xSemaphoreTake(s_mtx, portMAX_DELAY);
         s_conn_state = MQTT_STATE_DISCONNECTED;
-        xSemaphoreGive(s_mtx);
+        if (s_mtx) xSemaphoreGive(s_mtx);
     } else {
-        ESP_LOGI(TAG, "MQTT client connecting to %s (client_id=%s)", s_cfg.broker_uri, s_device_id);
+        ESP_LOGI(TAG, "MQTT client connecting to %s (client_id=%s)", cfg.broker_uri, s_device_id);
     }
 
     return ret;
 }
 
+static void process_lifecycle_requests(void)
+{
+    uint32_t req = __atomic_exchange_n(&s_lifecycle_req, 0, __ATOMIC_ACQ_REL);
+    if (req == 0) return;
+
+    if (req & MQTT_REQ_NET_DOWN) {
+        do_stop_client(false);
+        if (is_network_up() && mqtt_manager_is_enabled()) {
+            do_start_client();
+        }
+    } else if (req & MQTT_REQ_RESTART) {
+        do_stop_client(is_network_up());
+        if (is_network_up() && mqtt_manager_is_enabled()) {
+            do_start_client();
+        }
+    } else if (req & MQTT_REQ_STOP) {
+        do_stop_client(is_network_up());
+        if ((req & MQTT_REQ_START) && is_network_up() && mqtt_manager_is_enabled()) {
+            do_start_client();
+        }
+    } else if (req & MQTT_REQ_START) {
+        if (!s_client) {
+            do_start_client();
+        }
+    }
+}
+
+esp_err_t mqtt_manager_start(void)
+{
+    if (!s_mtx) return ESP_ERR_INVALID_STATE;
+    request_lifecycle(MQTT_REQ_RESTART);
+    return ESP_OK;
+}
+
 esp_err_t mqtt_manager_stop(void)
 {
     if (!s_mtx) return ESP_ERR_INVALID_STATE;
-    xSemaphoreTake(s_mtx, portMAX_DELAY);
-    esp_mqtt_client_handle_t old_client = s_client;
-    bool was_connected = (s_conn_state == MQTT_STATE_CONNECTED);
-    s_client = NULL;
-    s_conn_state = s_cfg.enabled ? MQTT_STATE_DISCONNECTED : MQTT_STATE_DISABLED;
-    xSemaphoreGive(s_mtx);
-
-    if (old_client) {
-        /* A clean disconnect never triggers the LWT, so the broker would keep
-         * the retained "online" forever. Publish "offline" first; the publish
-         * is only enqueued by esp-mqtt, so give the client task a moment to
-         * actually transmit it before stopping. Harmless when the link is
-         * already down (Wi-Fi-loss path): the message just never sends. */
-        if (was_connected && is_network_up()) {
-            esp_mqtt_client_publish(old_client, s_lwt_topic, "offline", 7, 1, 1);
-            vTaskDelay(pdMS_TO_TICKS(200));
-        }
-        esp_mqtt_client_stop(old_client);
-        esp_mqtt_client_destroy(old_client);
-    }
-
+    request_lifecycle(MQTT_REQ_STOP);
     return ESP_OK;
 }
 
@@ -493,17 +546,13 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     (void)arg;
     (void)data;
     if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
-        s_net_up = true;
-        ESP_LOGI(TAG, "network up, checking MQTT startup");
-        if (mqtt_manager_is_enabled() && s_conn_state != MQTT_STATE_CONNECTED && s_conn_state != MQTT_STATE_CONNECTING) {
-            mqtt_manager_start();
-        }
+        __atomic_store_n(&s_net_up, true, __ATOMIC_RELEASE);
+        ESP_LOGI(TAG, "network up, scheduling MQTT startup");
+        request_lifecycle(MQTT_REQ_START);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        s_net_up = false;
-        ESP_LOGI(TAG, "network down, stopping MQTT client");
-        if (s_conn_state == MQTT_STATE_CONNECTED || s_conn_state == MQTT_STATE_CONNECTING) {
-            mqtt_manager_stop();
-        }
+        __atomic_store_n(&s_net_up, false, __ATOMIC_RELEASE);
+        ESP_LOGI(TAG, "network down, scheduling MQTT stop");
+        request_lifecycle(MQTT_REQ_NET_DOWN);
     }
 }
 
@@ -511,7 +560,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
 
 static void do_publish_state(void)
 {
-    if (!s_client || s_conn_state != MQTT_STATE_CONNECTED) return;
+    if (!s_client || mqtt_manager_get_state() != MQTT_STATE_CONNECTED) return;
 
     cJSON *root = cJSON_CreateObject();
     if (!root) return;
@@ -581,11 +630,9 @@ static void do_publish_state(void)
     if (!json) return;
 
     /* Publish state with retain=1 so HA immediately reads state on startup */
-    if (s_mtx) xSemaphoreTake(s_mtx, portMAX_DELAY);
-    if (s_client && s_conn_state == MQTT_STATE_CONNECTED) {
+    if (s_client && mqtt_manager_get_state() == MQTT_STATE_CONNECTED) {
         esp_mqtt_client_publish(s_client, s_state_topic, json, 0, 1, 1);
     }
-    if (s_mtx) xSemaphoreGive(s_mtx);
     cJSON_free(json);
 }
 
@@ -611,11 +658,9 @@ static void do_publish_live(void)
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!json) return;
-    if (s_mtx) xSemaphoreTake(s_mtx, portMAX_DELAY);
-    if (s_client && s_conn_state == MQTT_STATE_CONNECTED) {
+    if (s_client && mqtt_manager_get_state() == MQTT_STATE_CONNECTED) {
         esp_mqtt_client_publish(s_client, s_live_topic, json, 0, 0, 0);
     }
-    if (s_mtx) xSemaphoreGive(s_mtx);
     cJSON_free(json);
 }
 
@@ -663,6 +708,8 @@ static void mqtt_telemetry_task(void *arg)
         int64_t wait_ticks = pdMS_TO_TICKS(wait);
         uint32_t notified = ulTaskNotifyTake(pdTRUE, wait_ticks > 0 ? wait_ticks : 1);
 
+        process_lifecycle_requests();
+
         /* Execute any deferred command-topic messages first. Blocking BLE
          * RPCs are safe here — this is our own worker, not the MQTT task. */
         if (s_cmd_q) {
@@ -690,7 +737,7 @@ static void mqtt_telemetry_task(void *arg)
 
 void mqtt_manager_publish_state(bool force)
 {
-    if (s_conn_state != MQTT_STATE_CONNECTED) return;
+    if (mqtt_manager_get_state() != MQTT_STATE_CONNECTED) return;
     if (force && s_telemetry_task) {
         xTaskNotifyGive(s_telemetry_task);
     }
@@ -759,11 +806,9 @@ static void publish_entity_discovery(const char *component, const char *object_i
     cJSON_Delete(cfg);
     if (!payload) return;
 
-    if (s_mtx) xSemaphoreTake(s_mtx, portMAX_DELAY);
     if (s_client) {
         esp_mqtt_client_publish(s_client, disc_topic, payload, 0, 1, 1);
     }
-    if (s_mtx) xSemaphoreGive(s_mtx);
     cJSON_free(payload);
 }
 
@@ -1039,20 +1084,20 @@ esp_err_t mqtt_manager_get_config_json(char **out_json)
     if (!out_json) return ESP_ERR_INVALID_ARG;
 
     if (s_mtx) xSemaphoreTake(s_mtx, portMAX_DELAY);
-    cJSON *root = cJSON_CreateObject();
-    if (!root) {
-        if (s_mtx) xSemaphoreGive(s_mtx);
-        return ESP_ERR_NO_MEM;
-    }
-
-    cJSON_AddBoolToObject(root, "enabled", s_cfg.enabled);
-    cJSON_AddStringToObject(root, "broker_uri", s_cfg.broker_uri);
-    cJSON_AddStringToObject(root, "username", s_cfg.username);
-    cJSON_AddBoolToObject(root, "has_password", s_cfg.password[0] != '\0');
-    cJSON_AddStringToObject(root, "topic_prefix", s_cfg.topic_prefix);
-    cJSON_AddBoolToObject(root, "discovery_en", s_cfg.discovery_en);
-    cJSON_AddStringToObject(root, "state", mqtt_manager_state_str(s_conn_state));
+    mqtt_config_t cfg = s_cfg;
+    mqtt_conn_state_t st = s_conn_state;
     if (s_mtx) xSemaphoreGive(s_mtx);
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return ESP_ERR_NO_MEM;
+
+    cJSON_AddBoolToObject(root, "enabled", cfg.enabled);
+    cJSON_AddStringToObject(root, "broker_uri", cfg.broker_uri);
+    cJSON_AddStringToObject(root, "username", cfg.username);
+    cJSON_AddBoolToObject(root, "has_password", cfg.password[0] != '\0');
+    cJSON_AddStringToObject(root, "topic_prefix", cfg.topic_prefix);
+    cJSON_AddBoolToObject(root, "discovery_en", cfg.discovery_en);
+    cJSON_AddStringToObject(root, "state", mqtt_manager_state_str(st));
 
     char *json_str = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -1120,15 +1165,16 @@ esp_err_t mqtt_manager_save_config_json(const char *json_str)
 
     if (s_mtx) xSemaphoreTake(s_mtx, portMAX_DELAY);
     s_cfg = new_cfg;
-    update_topic_strings(s_cfg.topic_prefix);
     if (s_mtx) xSemaphoreGive(s_mtx);
 
-    /* Restart client with new configuration */
-    if (s_cfg.enabled && is_network_up()) {
-        s_net_up = true;
-        mqtt_manager_start();
-    } else {
-        mqtt_manager_stop();
+    /* Restart or stop client off the httpd task (skipped in SoftAP mode where
+     * mqtt_manager_init() never ran). */
+    if (s_telemetry_task) {
+        if (new_cfg.enabled && is_network_up()) {
+            request_lifecycle(MQTT_REQ_RESTART);
+        } else {
+            request_lifecycle(MQTT_REQ_STOP);
+        }
     }
 
     return ESP_OK;
@@ -1150,6 +1196,7 @@ esp_err_t mqtt_manager_init(void)
     } else {
         s_cfg = (mqtt_config_t)MQTT_CONFIG_DEFAULTS;
     }
+    s_conn_state = s_cfg.enabled ? MQTT_STATE_DISCONNECTED : MQTT_STATE_DISABLED;
     update_topic_strings(s_cfg.topic_prefix);
 
     /* Command queue: command-topic messages are deferred here and executed
@@ -1173,12 +1220,9 @@ esp_err_t mqtt_manager_init(void)
     esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi_event, NULL);
     esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, on_wifi_event, NULL);
 
-    /* If Wi-Fi is already up, record network state and start if enabled */
-    if (is_network_up()) {
-        s_net_up = true;
-        if (s_cfg.enabled) {
-            mqtt_manager_start();
-        }
+    /* If Wi-Fi is already up, schedule initial connection once enabled */
+    if (is_network_up() && s_cfg.enabled) {
+        request_lifecycle(MQTT_REQ_START);
     }
 
     ESP_LOGI(TAG, "MQTT manager initialized (enabled=%d, broker=%s, prefix=%s)",

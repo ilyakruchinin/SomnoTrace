@@ -90,7 +90,7 @@ static int esp_mqtt_client_publish(int client, const char *topic, const char *da
                                    int length, int qos, int retain) {
     (void)client; (void)length;
     assert(s_state_locks == 0);
-    assert(s_mqtt_locks == 1);
+    assert(s_mqtt_locks == 0);
     assert(strcmp(topic, s_live_topic) == 0);
     assert(qos == 0 && retain == 0);
     cJSON_Delete(last_live);
@@ -112,6 +112,7 @@ static int xQueueReceive(int queue, mqtt_cmd_t *cmd, int wait) {
     (void)queue; (void)cmd; (void)wait; return 0;
 }
 static void execute_command(mqtt_cmd_t cmd) { (void)cmd; }
+static void process_lifecycle_requests(void) {}
 static int mqtt_manager_get_state(void) { return s_conn_state; }
 static jmp_buf stop_worker;
 static int wake_index;
