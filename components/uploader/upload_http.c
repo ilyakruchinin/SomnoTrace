@@ -164,19 +164,21 @@ int uph_read_response(esp_tls_t *tls, size_t buf_cap, size_t body_cap,
 
     /* Parse headers by temporarily null-terminating each line */
     size_t content_length = 0;
+    bool has_content_length = false;
     bool chunked = false;
 
     char *line = buf;
     char *body_start = header_end;
     while (line < body_start - 4) {
         char *eol = strstr(line, "\r\n");
-        if (!eol || eol >= body_start - 4) break;
+        if (!eol || eol > body_start - 4) break;
         *eol = '\0';
 
         if (strncasecmp(line, "Content-Length:", 15) == 0) {
             char *v = line + 15;
-            while (*v == ' ') v++;
+            while (*v == ' ' || *v == '\t') v++;
             content_length = (size_t)atoi(v);
+            has_content_length = true;
         }
         if (strncasecmp(line, "Transfer-Encoding:", 18) == 0) {
             if (strstr(line, "chunked")) chunked = true;
@@ -230,8 +232,10 @@ int uph_read_response(esp_tls_t *tls, size_t buf_cap, size_t body_cap,
             buf[buf_len] = '\0';
             if (strstr(body_start, "\r\n0\r\n\r\n")) break;
         }
-    } else if (content_length == 0 && !chunked) {
+    } else if (!has_content_length && !chunked && status != 204 && status != 304 &&
+               !(status >= 100 && status < 200)) {
         /* No Content-Length, no chunked — read until connection closes */
+        dead = true;
         while (1) {
             if (buf_len >= buf_cap - 1) {
                 ESP_LOGW(TAG, "connection-closed response reached buffer capacity (%u bytes)", (unsigned)buf_cap);
@@ -815,8 +819,8 @@ bool uph_file_md5_hex(const char *local_path, char hex_out[33])
     FILE *f = fopen(local_path, "rb");
     if (!f) return false;
 
-    uint8_t *buf = heap_caps_malloc(UPH_READ_CHUNK, MALLOC_CAP_SPIRAM);
-    if (!buf) buf = malloc(UPH_READ_CHUNK);
+    uint8_t *buf = heap_caps_malloc(UPH_STREAM_CHUNK, MALLOC_CAP_SPIRAM);
+    if (!buf) buf = malloc(UPH_STREAM_CHUNK);
     if (!buf) {
         fclose(f);
         return false;
@@ -827,7 +831,7 @@ bool uph_file_md5_hex(const char *local_path, char hex_out[33])
     mbedtls_md5_starts(&ctx);
 
     size_t nr;
-    while ((nr = fread(buf, 1, UPH_READ_CHUNK, f)) > 0) {
+    while ((nr = fread(buf, 1, UPH_STREAM_CHUNK, f)) > 0) {
         mbedtls_md5_update(&ctx, buf, nr);
     }
     bool io_err = ferror(f) != 0;
@@ -846,22 +850,35 @@ bool uph_file_md5_hex(const char *local_path, char hex_out[33])
     return true;
 }
 
-int uph_put_raw_url(const char *full_url, const char *local_path,
-                    const char *content_type, const char *content_md5_b64,
-                    int timeout_ms)
+bool uph_parse_https_url(const char *full_url, char *host_out, size_t host_cap,
+                         const char **path_out)
 {
-    if (!full_url || !local_path || strncmp(full_url, "https://", 8) != 0) {
-        return -1;
-    }
+    if (!full_url || !host_out || host_cap == 0 || !path_out) return false;
+    if (strncmp(full_url, "https://", 8) != 0) return false;
+
     const char *host_start = full_url + 8;
     const char *slash = strchr(host_start, '/');
-    if (!slash || slash == host_start) return -1;
+    if (!slash || slash == host_start) return false;
 
     size_t host_len = (size_t)(slash - host_start);
-    if (host_len >= 128) return -1;
-    char host[128];
-    memcpy(host, host_start, host_len);
-    host[host_len] = '\0';
+    if (host_len >= host_cap) return false;
+
+    memcpy(host_out, host_start, host_len);
+    host_out[host_len] = '\0';
+    *path_out = slash;
+    return true;
+}
+
+int uph_put_raw_on_conn(esp_tls_t *tls, const char *host,
+                        const char *path_and_query, const char *local_path,
+                        const char *content_type, const char *content_md5_b64,
+                        bool keep_alive, bool *peer_close)
+{
+    if (peer_close) *peer_close = false;
+    if (!tls || !host || !host[0] || !path_and_query || path_and_query[0] != '/' ||
+        !local_path) {
+        return -1;
+    }
 
     struct stat st;
     if (stat(local_path, &st) != 0 || st.st_size < 0) return -1;
@@ -870,26 +887,18 @@ int uph_put_raw_url(const char *full_url, const char *local_path,
     FILE *f = fopen(local_path, "rb");
     if (!f) return -1;
 
-    uint8_t *chunk = heap_caps_malloc(UPH_READ_CHUNK, MALLOC_CAP_SPIRAM);
-    if (!chunk) chunk = malloc(UPH_READ_CHUNK);
+    uint8_t *chunk = heap_caps_malloc(UPH_STREAM_CHUNK, MALLOC_CAP_SPIRAM);
+    if (!chunk) chunk = malloc(UPH_STREAM_CHUNK);
     if (!chunk) {
         fclose(f);
         return -1;
     }
 
-    esp_tls_t *tls = uph_connect(host, timeout_ms);
-    if (!tls) {
-        free(chunk);
-        fclose(f);
-        return -1;
-    }
-
     /* Presigned S3 URLs can be ~900 bytes; allocate header buffer in PSRAM. */
-    size_t hdr_cap = strlen(slash) + 512;
+    size_t hdr_cap = strlen(path_and_query) + 512;
     char *hdr = heap_caps_malloc(hdr_cap, MALLOC_CAP_SPIRAM);
     if (!hdr) hdr = malloc(hdr_cap);
     if (!hdr) {
-        uph_disconnect(tls);
         free(chunk);
         fclose(f);
         return -1;
@@ -901,12 +910,13 @@ int uph_put_raw_url(const char *full_url, const char *local_path,
         "Content-Length: %u\r\n"
         "Content-Type: %s\r\n"
         "%s%s%s"
-        "Connection: close\r\n\r\n",
-        slash, host, (unsigned)file_size,
+        "Connection: %s\r\n\r\n",
+        path_and_query, host, (unsigned)file_size,
         content_type ? content_type : "application/octet-stream",
         (content_md5_b64 && content_md5_b64[0]) ? "Content-MD5: " : "",
         (content_md5_b64 && content_md5_b64[0]) ? content_md5_b64 : "",
-        (content_md5_b64 && content_md5_b64[0]) ? "\r\n" : "");
+        (content_md5_b64 && content_md5_b64[0]) ? "\r\n" : "",
+        keep_alive ? "keep-alive" : "close");
 
     bool ok = (hlen > 0 && (size_t)hlen < hdr_cap &&
                uph_write_all(tls, hdr, (size_t)hlen) >= 0);
@@ -914,7 +924,7 @@ int uph_put_raw_url(const char *full_url, const char *local_path,
 
     size_t sent = 0;
     while (ok && sent < file_size) {
-        size_t to_read = UPH_READ_CHUNK;
+        size_t to_read = UPH_STREAM_CHUNK;
         if (to_read > file_size - sent) to_read = file_size - sent;
         size_t nr = fread(chunk, 1, to_read, f);
         if (nr == 0 || uph_write_all(tls, chunk, nr) < 0) {
@@ -922,20 +932,41 @@ int uph_put_raw_url(const char *full_url, const char *local_path,
             break;
         }
         sent += nr;
-        if (sent % (UPH_READ_CHUNK * 4) == 0) taskYIELD();
+        if (sent % (UPH_STREAM_CHUNK * 4) == 0) taskYIELD();
     }
     fclose(f);
     free(chunk);
 
-    int status = -1;
-    if (ok) {
-        char *err_body = NULL;
-        status = uph_read_response(tls, 4096, 1024, &err_body, NULL, NULL);
-        if (status >= 0 && (status < 200 || status >= 300) && err_body && err_body[0]) {
-            ESP_LOGW(TAG, "PUT HTTP %d: %s", status, err_body);
-        }
-        free(err_body);
+    if (!ok) {
+        if (peer_close) *peer_close = true;
+        return -1;
     }
+
+    char *err_body = NULL;
+    int status = uph_read_response(tls, 4096, 1024, &err_body, NULL, peer_close);
+    if (status >= 0 && (status < 200 || status >= 300) && err_body && err_body[0]) {
+        ESP_LOGW(TAG, "PUT HTTP %d: %s", status, err_body);
+    }
+    free(err_body);
+    return status;
+}
+
+int uph_put_raw_url(const char *full_url, const char *local_path,
+                    const char *content_type, const char *content_md5_b64,
+                    int timeout_ms)
+{
+    char host[128];
+    const char *path_q = NULL;
+    if (!uph_parse_https_url(full_url, host, sizeof(host), &path_q)) {
+        return -1;
+    }
+
+    esp_tls_t *tls = uph_connect(host, timeout_ms);
+    if (!tls) return -1;
+
+    int status = uph_put_raw_on_conn(tls, host, path_q, local_path,
+                                     content_type, content_md5_b64,
+                                     false, NULL);
     uph_disconnect(tls);
     return status;
 }

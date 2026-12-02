@@ -47,6 +47,7 @@
 /* Response sizing: headers can be several KB behind a CDN (CSP, Report-To),
  * bodies are usually small JSON. Callers pass their own caps. */
 #define UPH_READ_CHUNK   1024
+#define UPH_STREAM_CHUNK 4096
 
 /* Content-hash mode for the trailing content_hash multipart field.
  * Aerivue accepts all three; SleepHQ requires FILE_NAME for CPAP files and
@@ -143,6 +144,16 @@ int uph_put_files_named(esp_tls_t *tls, const char *host, const char *req_path,
 /* Stream `local_path` in UPH_READ_CHUNK pieces to compute lowercase MD5 hex.
  * Returns true on success. */
 bool uph_file_md5_hex(const char *local_path, char hex_out[33]);
+
+/* Parse an `https://<host><path_and_query>` URL into host and path pointer. */
+bool uph_parse_https_url(const char *full_url, char *host_out, size_t host_cap,
+                         const char **path_out);
+
+/* Stream `local_path` via HTTP PUT over an already-open TLS connection. */
+int uph_put_raw_on_conn(esp_tls_t *tls, const char *host,
+                        const char *path_and_query, const char *local_path,
+                        const char *content_type, const char *content_md5_b64,
+                        bool keep_alive, bool *peer_close);
 
 /* Stream `local_path` via HTTP PUT to a full `https://<host><path_and_query>`
  * presigned URL using its own dedicated TLS connection. `content_md5_b64` may

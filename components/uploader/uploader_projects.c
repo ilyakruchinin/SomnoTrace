@@ -51,6 +51,119 @@ static const char *TAG = "upload_ps";
 static char s_host[128];
 static char s_token[96];
 
+static esp_tls_t *s_api_tls;
+static bool       s_api_peer_close;
+static esp_tls_t *s_s3_tls;
+static char       s_s3_host[128];
+static bool       s_s3_peer_close;
+
+static void ps_close_api(void)
+{
+    if (s_api_tls) {
+        uph_disconnect(s_api_tls);
+        s_api_tls = NULL;
+    }
+    s_api_peer_close = false;
+}
+
+static void ps_close_s3(void)
+{
+    if (s_s3_tls) {
+        uph_disconnect(s_s3_tls);
+        s_s3_tls = NULL;
+    }
+    s_s3_host[0] = '\0';
+    s_s3_peer_close = false;
+}
+
+static bool ps_ensure_api(void)
+{
+    if (s_api_tls && !s_api_peer_close) return true;
+    ps_close_api();
+    s_api_tls = uph_connect(s_host, PS_API_TIMEOUT_MS);
+    if (!s_api_tls && s_s3_tls) {
+        /* Free the S3 socket if internal TLS heap is tight, then retry once. */
+        ps_close_s3();
+        s_api_tls = uph_connect(s_host, PS_API_TIMEOUT_MS);
+    }
+    return s_api_tls != NULL;
+}
+
+static bool ps_ensure_s3(const char *host)
+{
+    if (s_s3_tls && !s_s3_peer_close && strcmp(s_s3_host, host) == 0) {
+        return true;
+    }
+    ps_close_s3();
+    s_s3_tls = uph_connect(host, PS_PUT_TIMEOUT_MS);
+    if (!s_s3_tls && s_api_tls) {
+        /* Free the API socket if internal TLS heap is tight, then retry once. */
+        ps_close_api();
+        s_s3_tls = uph_connect(host, PS_PUT_TIMEOUT_MS);
+    }
+    if (!s_s3_tls) return false;
+    strlcpy(s_s3_host, host, sizeof(s_s3_host));
+    return true;
+}
+
+static int ps_api_post(const char *path, const char *body,
+                       size_t buf_cap, size_t body_cap, char **resp_out)
+{
+    if (resp_out) *resp_out = NULL;
+    bool reused = (s_api_tls != NULL && !s_api_peer_close);
+    if (!ps_ensure_api()) return -1;
+
+    bool pc = false;
+    int status = uph_request(s_api_tls, s_host, "POST", path, NULL,
+                             s_token, "application/json", body,
+                             "application/json", buf_cap, body_cap,
+                             resp_out, NULL, &pc);
+    if (pc) s_api_peer_close = true;
+    if (status < 0 && reused) {
+        if (resp_out) {
+            free(*resp_out);
+            *resp_out = NULL;
+        }
+        s_api_peer_close = true;
+        if (!ps_ensure_api()) return -1;
+        pc = false;
+        status = uph_request(s_api_tls, s_host, "POST", path, NULL,
+                             s_token, "application/json", body,
+                             "application/json", buf_cap, body_cap,
+                             resp_out, NULL, &pc);
+        if (pc) s_api_peer_close = true;
+    }
+    return status;
+}
+
+static int ps_s3_put(const char *full_url, const char *local_path, const char *md5_b64)
+{
+    char host[128];
+    const char *path_q = NULL;
+    if (!uph_parse_https_url(full_url, host, sizeof(host), &path_q)) {
+        return -1;
+    }
+
+    bool reused = (s_s3_tls != NULL && !s_s3_peer_close && strcmp(s_s3_host, host) == 0);
+    if (!ps_ensure_s3(host)) return -1;
+
+    bool pc = false;
+    int status = uph_put_raw_on_conn(s_s3_tls, host, path_q, local_path,
+                                     "application/octet-stream", md5_b64,
+                                     true, &pc);
+    if (pc) s_s3_peer_close = true;
+    if (status < 0 && reused) {
+        s_s3_peer_close = true;
+        if (!ps_ensure_s3(host)) return -1;
+        pc = false;
+        status = uph_put_raw_on_conn(s_s3_tls, host, path_q, local_path,
+                                         "application/octet-stream", md5_b64,
+                                         true, &pc);
+        if (pc) s_s3_peer_close = true;
+    }
+    return status;
+}
+
 static void format_iso_date(const char *yyyymmdd, char out[12])
 {
     if (!yyyymmdd || strlen(yyyymmdd) != 8) {
@@ -226,20 +339,11 @@ static upload_result_t ps_upload_unit(const char *unit_type,
     cJSON_Delete(req_obj);
     if (!init_body) return UPLOAD_ERR_TRANSIENT;
 
-    /* Connect -> /uploads/init -> disconnect BEFORE opening presigned S3 PUTs
-     * so we never hold two simultaneous TLS sockets in internal RAM. */
-    esp_tls_t *tls = uph_connect(s_host, PS_API_TIMEOUT_MS);
-    if (!tls) {
-        cJSON_free(init_body);
-        return UPLOAD_ERR_TRANSIENT;
-    }
-
+    /* Reuse persistent keep-alive connections across the pass (auto-reconnecting
+     * on server idle close, and shedding the idle peer if RAM is tight). */
     char *resp_body = NULL;
-    int status = uph_request(tls, s_host, "POST", "/api/v1/uploads/init", NULL,
-                             s_token, "application/json", init_body,
-                             "application/json", PS_INIT_BUF_CAP, PS_RESP_CAP,
-                             &resp_body, NULL, NULL);
-    uph_disconnect(tls);
+    int status = ps_api_post("/api/v1/uploads/init", init_body,
+                             PS_INIT_BUF_CAP, PS_RESP_CAP, &resp_body);
     cJSON_free(init_body);
 
     upload_result_t res = map_http_status(status);
@@ -288,9 +392,8 @@ static upload_result_t ps_upload_unit(const char *unit_type,
             cJSON *cmd5 = cJSON_GetObjectItem(uhdrs, "Content-MD5");
             if (cJSON_IsString(cmd5)) md5_b64 = cmd5->valuestring;
         }
-        int put_st = uph_put_raw_url(uput->valuestring, local_match,
-                                     "application/octet-stream", md5_b64,
-                                     PS_PUT_TIMEOUT_MS);
+        ESP_LOGI(TAG, "uploading %s", uname->valuestring);
+        int put_st = ps_s3_put(uput->valuestring, local_match, md5_b64);
         if (put_st < 200 || put_st >= 300) {
             ESP_LOGW(TAG, "PUT %s failed HTTP %d", uname->valuestring, put_st);
             cJSON_Delete(init_json);
@@ -302,13 +405,7 @@ static upload_result_t ps_upload_unit(const char *unit_type,
     char comp_path[96];
     snprintf(comp_path, sizeof(comp_path), "/api/v1/uploads/%s/complete", batch_id);
 
-    tls = uph_connect(s_host, PS_API_TIMEOUT_MS);
-    if (!tls) return UPLOAD_ERR_TRANSIENT;
-    int comp_st = uph_request(tls, s_host, "POST", comp_path, NULL,
-                              s_token, "application/json", "{}",
-                              "application/json", PS_HDR_CAP, 4096,
-                              NULL, NULL, NULL);
-    uph_disconnect(tls);
+    int comp_st = ps_api_post(comp_path, "{}", PS_HDR_CAP, 4096, NULL);
 
     res = map_http_status(comp_st);
     if (res == UPLOAD_OK) {
@@ -330,6 +427,8 @@ static bool ps_is_configured(void)
 
 static upload_result_t ps_session_begin(void)
 {
+    ps_close_api();
+    ps_close_s3();
     uploader_config_t cfg;
     if (uploader_load_config(&cfg) != ESP_OK || !cfg.ps_enabled || !cfg.ps_key[0]) {
         return UPLOAD_NOT_CONFIGURED;
@@ -485,6 +584,8 @@ static upload_result_t ps_put_oximetry(const upload_ox_ref_t *ref)
 
 static void ps_session_end(void)
 {
+    ps_close_api();
+    ps_close_s3();
     memset(s_host, 0, sizeof(s_host));
     memset(s_token, 0, sizeof(s_token));
 }
