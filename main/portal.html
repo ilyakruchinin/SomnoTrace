@@ -175,6 +175,9 @@ select.form-control{cursor:pointer;appearance:none;background-image:url("data:im
 .pw-toggle{position:absolute;right:10px;top:50%;transform:translateY(-50%);background:none;border:none;cursor:pointer;color:var(--text-muted);padding:4px;display:flex;align-items:center;justify-content:center;border-radius:4px;transition:color .2s}
 .pw-toggle:hover{color:var(--text)}
 .pw-toggle svg{width:18px;height:18px;fill:currentColor}
+.pw-label{display:flex;justify-content:space-between;align-items:center}
+.pw-clear-btn{background:none;border:none;padding:0;color:var(--text-muted);font-size:.75rem;font-weight:500;cursor:pointer;text-decoration:underline}
+.pw-clear-btn:hover{color:var(--danger)}
 
 /* ── WiFi Block ────────────────────────────────────────────────── */
 .wifi-block{border:1px solid var(--card-border);background:var(--input-bg);padding:14px;border-radius:10px;margin-bottom:12px;transition:border-color .2s}
@@ -805,9 +808,9 @@ Network Folder (SMB Share)
 <input type="text" class="form-control" id="smb-user" placeholder="guest" data-dirty="false" oninput="markDirty(this);updateSmbPreview()">
 </div>
 <div class="form-group">
-<label>Password</label>
+<label class="pw-label"><span>Password</span><button type="button" id="smb-pass-clear" class="pw-clear-btn" style="display:none" onclick="clearStoredPw('smb-pass')">Clear</button></label>
 <div class="pw-wrap">
-<input type="password" class="form-control" id="smb-pass" placeholder="(blank for guest)" data-dirty="false" data-has-stored="false" oninput="markDirty(this);updateSmbPreview()">
+<input type="password" class="form-control" id="smb-pass" placeholder="(blank for guest)" data-dirty="false" data-has-stored="false" onkeydown="handleStoredPwKeydown(event,this)" oninput="markDirty(this);updateSmbPreview()">
 <button type="button" class="pw-toggle" onclick="togglePw('smb-pass')" aria-label="Toggle password visibility">
 <svg viewBox="0 0 24 24" class="eye-open"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></svg>
 <svg viewBox="0 0 24 24" class="eye-closed" style="display:none"><path d="M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46A11.8 11.8 0 0 0 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27zM7.53 9.8l1.55 1.55c-.05.21-.08.43-.08.65 0 1.66 1.34 3 3 3 .22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53-2.76 0-5-2.24-5-5 0-.79.2-1.53.53-2.2zm4.31-.78l3.15 3.15.02-.16c0-1.66-1.34-3-3-3l-.17.01z"/></svg>
@@ -844,9 +847,9 @@ SleepHQ Upload
 <input type="text" class="form-control" id="shq-cid" placeholder="Client ID" data-dirty="false" oninput="markDirty(this)">
 </div>
 <div class="form-group">
-<label>Client Secret</label>
+<label class="pw-label"><span>Client Secret</span><button type="button" id="shq-secret-clear" class="pw-clear-btn" style="display:none" onclick="clearStoredPw('shq-secret')">Clear</button></label>
 <div class="pw-wrap">
-<input type="password" class="form-control" id="shq-secret" placeholder="Client Secret" data-dirty="false" data-has-stored="false" oninput="markDirty(this)">
+<input type="password" class="form-control" id="shq-secret" placeholder="Client Secret" data-dirty="false" data-has-stored="false" onkeydown="handleStoredPwKeydown(event,this)" oninput="markDirty(this)">
 <button type="button" class="pw-toggle" onclick="togglePw('shq-secret')" aria-label="Toggle password visibility">
 <svg viewBox="0 0 24 24" class="eye-open"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></svg>
 <svg viewBox="0 0 24 24" class="eye-closed" style="display:none"><path d="M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46A11.8 11.8 0 0 0 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27zM7.53 9.8l1.55 1.55c-.05.21-.08.43-.08.65 0 1.66 1.34 3 3 3 .22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53-2.76 0-5-2.24-5-5 0-.79.2-1.53.53-2.2zm4.31-.78l3.15 3.15.02-.16c0-1.66-1.34-3-3-3l-.17.01z"/></svg>
@@ -874,9 +877,9 @@ Aerivue Upload
 </div>
 <p class="card-desc">Automatically upload CPAP sessions and oximetry recordings to your Aerivue account.</p>
 <div class="form-group">
-<label>Upload Key</label>
+<label class="pw-label"><span>Upload Key</span><button type="button" id="aer-key-clear" class="pw-clear-btn" style="display:none" onclick="clearStoredPw('aer-key')">Clear</button></label>
 <div class="pw-wrap">
-<input type="password" class="form-control" id="aer-key" placeholder="avu_…" data-dirty="false" data-has-stored="false" oninput="markDirty(this)">
+<input type="password" class="form-control" id="aer-key" placeholder="avu_…" data-dirty="false" data-has-stored="false" onkeydown="handleStoredPwKeydown(event,this)" oninput="markDirty(this)">
 <button type="button" class="pw-toggle" onclick="togglePw('aer-key')" aria-label="Toggle key visibility">
 <svg viewBox="0 0 24 24" class="eye-open"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></svg>
 <svg viewBox="0 0 24 24" class="eye-closed" style="display:none"><path d="M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46A11.8 11.8 0 0 0 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27zM7.53 9.8l1.55 1.55c-.05.21-.08.43-.08.65 0 1.66 1.34 3 3 3 .22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53-2.76 0-5-2.24-5-5 0-.79.2-1.53.53-2.2zm4.31-.78l3.15 3.15.02-.16c0-1.66-1.34-3-3-3l-.17.01z"/></svg>
@@ -903,9 +906,9 @@ BreathingRoom Upload
 </div>
 <p class="card-desc">Automatically upload CPAP sessions and oximetry recordings to your BreathingRoom account.</p>
 <div class="form-group">
-<label>Access Token</label>
+<label class="pw-label"><span>Access Token</span><button type="button" id="br-key-clear" class="pw-clear-btn" style="display:none" onclick="clearStoredPw('br-key')">Clear</button></label>
 <div class="pw-wrap">
-<input type="password" class="form-control" id="br-key" placeholder="slp_…" data-dirty="false" data-has-stored="false" oninput="markDirty(this)">
+<input type="password" class="form-control" id="br-key" placeholder="slp_…" data-dirty="false" data-has-stored="false" onkeydown="handleStoredPwKeydown(event,this)" oninput="markDirty(this)">
 <button type="button" class="pw-toggle" onclick="togglePw('br-key')" aria-label="Toggle token visibility">
 <svg viewBox="0 0 24 24" class="eye-open"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></svg>
 <svg viewBox="0 0 24 24" class="eye-closed" style="display:none"><path d="M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46A11.8 11.8 0 0 0 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27zM7.53 9.8l1.55 1.55c-.05.21-.08.43-.08.65 0 1.66 1.34 3 3 3 .22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53-2.76 0-5-2.24-5-5 0-.79.2-1.53.53-2.2zm4.31-.78l3.15 3.15.02-.16c0-1.66-1.34-3-3-3l-.17.01z"/></svg>
@@ -933,9 +936,9 @@ Project S Upload <span class="badge badge-orange" style="margin-top:0;margin-lef
 </div>
 <p class="card-desc">Automatically upload CPAP (SNTv2) sessions and Live PPG recordings (invite-only closed beta).</p>
 <div class="form-group">
-<label>Project S Key</label>
+<label class="pw-label"><span>Project S Key</span><button type="button" id="ps-key-clear" class="pw-clear-btn" style="display:none" onclick="clearStoredPw('ps-key')">Clear</button></label>
 <div class="pw-wrap">
-<input type="password" class="form-control" id="ps-key" placeholder="ps1_…" data-dirty="false" data-has-stored="false" oninput="markDirty(this)">
+<input type="password" class="form-control" id="ps-key" placeholder="ps1_…" data-dirty="false" data-has-stored="false" onkeydown="handleStoredPwKeydown(event,this)" oninput="markDirty(this)">
 <button type="button" class="pw-toggle" onclick="togglePw('ps-key')" aria-label="Toggle key visibility">
 <svg viewBox="0 0 24 24" class="eye-open"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></svg>
 <svg viewBox="0 0 24 24" class="eye-closed" style="display:none"><path d="M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46A11.8 11.8 0 0 0 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27zM7.53 9.8l1.55 1.55c-.05.21-.08.43-.08.65 0 1.66 1.34 3 3 3 .22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53-2.76 0-5-2.24-5-5 0-.79.2-1.53.53-2.2zm4.31-.78l3.15 3.15.02-.16c0-1.66-1.34-3-3-3l-.17.01z"/></svg>
@@ -993,9 +996,9 @@ SD Card File Access (FTP)
 <input type="text" class="form-control" id="ftp-user" placeholder="ftpuser" data-dirty="false" oninput="markDirty(this)">
 </div>
 <div class="form-group">
-<label>FTP Password</label>
+<label class="pw-label"><span>FTP Password</span><button type="button" id="ftp-pass-clear" class="pw-clear-btn" style="display:none" onclick="clearStoredPw('ftp-pass')">Clear</button></label>
 <div class="pw-wrap">
-<input type="password" class="form-control" id="ftp-pass" placeholder="Password" data-dirty="false" data-has-stored="false" oninput="markDirty(this)">
+<input type="password" class="form-control" id="ftp-pass" placeholder="Password" data-dirty="false" data-has-stored="false" onkeydown="handleStoredPwKeydown(event,this)" oninput="markDirty(this)">
 <button type="button" class="pw-toggle" onclick="togglePw('ftp-pass')" aria-label="Toggle password visibility">
 <svg viewBox="0 0 24 24" class="eye-open"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></svg>
 <svg viewBox="0 0 24 24" class="eye-closed" style="display:none"><path d="M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46A11.8 11.8 0 0 0 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27zM7.53 9.8l1.55 1.55c-.05.21-.08.43-.08.65 0 1.66 1.34 3 3 3 .22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53-2.76 0-5-2.24-5-5 0-.79.2-1.53.53-2.2zm4.31-.78l3.15 3.15.02-.16c0-1.66-1.34-3-3-3l-.17.01z"/></svg>
@@ -1937,11 +1940,40 @@ function togglePw(id) {
   }
 }
 
+function resetStoredPwUi(el) {
+  if (!el) return;
+  el.setAttribute('data-has-stored', 'false');
+  var emptyPh = el.getAttribute('data-empty-placeholder');
+  if (emptyPh !== null) el.placeholder = emptyPh;
+  var clr = document.getElementById(el.id + '-clear');
+  if (clr) clr.style.display = 'none';
+}
+
+function clearStoredPw(id) {
+  var el = document.getElementById(id);
+  if (!el) return;
+  el.value = '';
+  resetStoredPwUi(el);
+  markDirty(el);
+  if (id === 'smb-pass') updateSmbPreview();
+}
+
+function handleStoredPwKeydown(e, el) {
+  if ((e.key === 'Backspace' || e.key === 'Delete') && el && el.value === '' &&
+      el.getAttribute('data-has-stored') === 'true') {
+    e.preventDefault();
+    clearStoredPw(el.id);
+  }
+}
+
 /* ── Dirty State Tracking ──────────────────────────────────────── */
 var isDirty = { wifi: false, upload: false, tz: false };
 
 function markDirty(el) {
-  if (el) el.setAttribute('data-dirty', 'true');
+  if (el) {
+    el.setAttribute('data-dirty', 'true');
+    if (el.getAttribute('data-has-stored') === 'true') resetStoredPwUi(el);
+  }
   // Determine which section
   if (el && (el.id === 'tz-select' || el.id === 'ntp-server' || el.id === 'mdns-name')) {
     isDirty.tz = true;
@@ -2656,41 +2688,40 @@ function saveAll() {
 
   // Upload config (SMB + SleepHQ + FTP)
   if (isDirty.upload) {
-    var smbPass = valOf('smb-pass');
-    var shqSecret = valOf('shq-secret');
-    var aerKey = valOf('aer-key');
-    var brKey = valOf('br-key');
-    var psKey = valOf('ps-key');
-    var ftpPass = valOf('ftp-pass');
+    var saveSecret = function(id) {
+      var el = document.getElementById(id);
+      if (!el) return PW_SENTINEL_UPLOAD;
+      return (el.getAttribute('data-dirty') === 'true') ? el.value : PW_SENTINEL_UPLOAD;
+    };
     var ftpAuthSel = document.getElementById('ftp-auth-mode');
     var uploadBody = {
       smb: {
         enabled: document.getElementById('smb-enabled').checked,
         host: valOf('smb-host'), share: valOf('smb-share'), user: valOf('smb-user'),
-        pass: smbPass || PW_SENTINEL_UPLOAD, path: valOf('smb-path')
+        pass: saveSecret('smb-pass'), path: valOf('smb-path')
       },
       sleephq: {
         enabled: document.getElementById('shq-enabled').checked,
         client_id: valOf('shq-cid'),
-        client_secret: shqSecret || PW_SENTINEL_UPLOAD
+        client_secret: saveSecret('shq-secret')
       },
       aerivue: {
         enabled: document.getElementById('aer-enabled').checked,
-        key: aerKey || PW_SENTINEL_UPLOAD
+        key: saveSecret('aer-key')
       },
       breathingroom: {
         enabled: document.getElementById('br-enabled').checked,
-        key: brKey || PW_SENTINEL_UPLOAD
+        key: saveSecret('br-key')
       },
       projects: {
         enabled: document.getElementById('ps-enabled').checked,
-        key: psKey || PW_SENTINEL_UPLOAD
+        key: saveSecret('ps-key')
       },
       ftp: {
         enabled: document.getElementById('ftp-enabled').checked,
         anonymous: ftpAuthSel ? (ftpAuthSel.value === 'anonymous') : true,
         user: valOf('ftp-user'),
-        pass: ftpPass || PW_SENTINEL_UPLOAD
+        pass: saveSecret('ftp-pass')
       },
       max_days: parseInt(valOf('upload-max-days'), 10) || 30
     };
@@ -4026,7 +4057,22 @@ function loadUploadConfig() {
     function setChecked(id, v) { var el = document.getElementById(id); if (el) el.checked = !!v; }
     function setStoredPw(id) {
       var el = document.getElementById(id);
-      if (el) { el.value = ''; el.placeholder = '••••••••'; el.setAttribute('data-has-stored', 'true'); }
+      if (!el) return;
+      if (!el.hasAttribute('data-empty-placeholder'))
+        el.setAttribute('data-empty-placeholder', el.placeholder || '');
+      el.value = '';
+      el.placeholder = '••••••••';
+      el.setAttribute('data-has-stored', 'true');
+      el.setAttribute('data-dirty', 'false');
+      var clr = document.getElementById(id + '-clear');
+      if (clr) clr.style.display = '';
+    }
+    function setClearPw(id, v) {
+      var el = document.getElementById(id);
+      if (!el) return;
+      el.value = v || '';
+      el.setAttribute('data-dirty', 'false');
+      resetStoredPwUi(el);
     }
     if (d.smb) {
       setChecked('smb-enabled', d.smb.enabled !== false);
@@ -4035,32 +4081,32 @@ function loadUploadConfig() {
       setVal('smb-user', d.smb.user);
       setVal('smb-path', d.smb.path);
       if (d.smb.pass === PW_SENTINEL_UPLOAD) setStoredPw('smb-pass');
-      else setVal('smb-pass', d.smb.pass);
+      else setClearPw('smb-pass', d.smb.pass);
       toggleCardDisabled('smb-card', 'smb-enabled');
     }
     if (d.sleephq) {
       setChecked('shq-enabled', d.sleephq.enabled !== false);
       setVal('shq-cid', d.sleephq.client_id);
       if (d.sleephq.client_secret === PW_SENTINEL_UPLOAD) setStoredPw('shq-secret');
-      else setVal('shq-secret', d.sleephq.client_secret);
+      else setClearPw('shq-secret', d.sleephq.client_secret);
       toggleCardDisabled('shq-card', 'shq-enabled');
     }
     if (d.aerivue) {
       setChecked('aer-enabled', d.aerivue.enabled !== false);
       if (d.aerivue.key === PW_SENTINEL_UPLOAD) setStoredPw('aer-key');
-      else setVal('aer-key', d.aerivue.key);
+      else setClearPw('aer-key', d.aerivue.key);
       toggleCardDisabled('aer-card', 'aer-enabled');
     }
     if (d.breathingroom) {
       setChecked('br-enabled', d.breathingroom.enabled !== false);
       if (d.breathingroom.key === PW_SENTINEL_UPLOAD) setStoredPw('br-key');
-      else setVal('br-key', d.breathingroom.key);
+      else setClearPw('br-key', d.breathingroom.key);
       toggleCardDisabled('br-card', 'br-enabled');
     }
     if (d.projects) {
       setChecked('ps-enabled', d.projects.enabled !== false);
       if (d.projects.key === PW_SENTINEL_UPLOAD) setStoredPw('ps-key');
-      else setVal('ps-key', d.projects.key);
+      else setClearPw('ps-key', d.projects.key);
       toggleCardDisabled('ps-card', 'ps-enabled');
     }
     if (d.ftp) {
@@ -4068,7 +4114,7 @@ function loadUploadConfig() {
       setVal('ftp-auth-mode', d.ftp.anonymous ? 'anonymous' : 'credentials');
       setVal('ftp-user', d.ftp.user);
       if (d.ftp.pass === PW_SENTINEL_UPLOAD) setStoredPw('ftp-pass');
-      else setVal('ftp-pass', d.ftp.pass);
+      else setClearPw('ftp-pass', d.ftp.pass);
       updateFtpAuthMode();
       toggleCardDisabled('ftp-card', 'ftp-enabled');
     }
@@ -4217,7 +4263,9 @@ function updateSmbPreview() {
   var share = valOf('smb-share') || 'share';
   var user = valOf('smb-user');
   var path = valOf('smb-path');
-  var displayPass = user ? '********' : '';
+  var pwEl = document.getElementById('smb-pass');
+  var hasPw = !!(pwEl && (pwEl.value.length > 0 || pwEl.getAttribute('data-has-stored') === 'true'));
+  var displayPass = (user && hasPw) ? '********' : '';
   var cred = user ? user + ':' + displayPass + '@' : '';
   var pathClean = path ? (path.startsWith('/') ? path : '/' + path) : '';
   var el = document.getElementById('smb-uri-preview');
