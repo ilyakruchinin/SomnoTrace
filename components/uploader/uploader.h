@@ -99,6 +99,10 @@ typedef struct {
      * oximetry on SMB/SleepHQ/Aerivue. */
     bool supports_ox;
 
+    /* When true, only oximetry recordings that have an accompanying Live PPG
+     * `.ppg.gz` file are queued and counted toward this backend's progress. */
+    bool ox_ppg_only;
+
     /* Does this backend accept SomnoStage sleep stage units?  The unit
      * carries both the Zeo-compatible CSV (what SMB copies for OSCAR's
      * "Import ZEO Data") and the source .sst path, so a backend can
@@ -182,6 +186,10 @@ struct uploader_config_s {
     /* BreathingRoom */
     bool br_enabled;         /* toggle: include BreathingRoom in the cycle  */
     char br_key[80];         /* personal access token ("slp_" + 64 chars)   */
+
+    /* Project S */
+    bool ps_enabled;         /* toggle: include Project S in the cycle      */
+    char ps_key[256];        /* opaque setup key ("ps1_...")                */
 
     /* Built-in FTP server */
     bool ftp_enabled;        /* toggle: start FTP server at boot            */
@@ -290,10 +298,12 @@ bool uploader_is_smb_configured(void);
 bool uploader_is_sleephq_configured(void);
 bool uploader_is_aerivue_configured(void);
 bool uploader_is_breathingroom_configured(void);
+bool uploader_is_projects_configured(void);
 bool uploader_is_smb_enabled(void);
 bool uploader_is_sleephq_enabled(void);
 bool uploader_is_aerivue_enabled(void);
 bool uploader_is_breathingroom_enabled(void);
+bool uploader_is_projects_enabled(void);
 
 /* Check if FTP server is enabled in config. */
 bool uploader_is_ftp_enabled(void);

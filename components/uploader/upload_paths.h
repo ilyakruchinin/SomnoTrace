@@ -47,3 +47,9 @@
 /* SomnoStage CSV export tree the uploader scans — must mirror SD_STAGES_DIR
  * in main/sd_storage.h. */
 #define SD_STAGES_DIR        SD_MOUNT_POINT "/.somnotrace/stages"
+
+/* Native SNTv2 streams, device metadata, and Live PPG tree — must mirror
+ * SD_STREAMS_DIR, SD_DEVICE_METADATA_PATH, and SD_PPG_DIR in main/sd_storage.h. */
+#define SD_STREAMS_DIR          SD_MOUNT_POINT "/.somnotrace/sessions/streams"
+#define SD_DEVICE_METADATA_PATH SD_MOUNT_POINT "/.somnotrace/sessions/device_metadata.json"
+#define SD_PPG_DIR              SD_MOUNT_POINT "/PPG"

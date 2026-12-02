@@ -2407,6 +2407,7 @@ static bool upload_test_read_overrides(httpd_req_t *req, uploader_config_t *out)
     cfg_str_from(root, "shq_client_secret", out->shq_client_secret, sizeof(out->shq_client_secret));
     cfg_str_from(root, "aer_key",           out->aer_key,           sizeof(out->aer_key));
     cfg_str_from(root, "br_key",            out->br_key,            sizeof(out->br_key));
+    cfg_str_from(root, "ps_key",            out->ps_key,            sizeof(out->ps_key));
     cJSON_Delete(root);
     return true;
 }
@@ -2487,6 +2488,16 @@ static esp_err_t upload_test_breathingroom_impl(httpd_req_t *req)
 static esp_err_t upload_test_breathingroom_handler(httpd_req_t *req)
 {
     return httpd_defer_dispatch(req, upload_test_breathingroom_impl);
+}
+
+static esp_err_t upload_test_projects_impl(httpd_req_t *req)
+{
+    return upload_test_send(req, "projects");
+}
+
+static esp_err_t upload_test_projects_handler(httpd_req_t *req)
+{
+    return httpd_defer_dispatch(req, upload_test_projects_impl);
 }
 
 /* ── Device settings endpoints ─────────────────────────────────────── */
@@ -3879,10 +3890,12 @@ static esp_err_t start_webserver(void)
     httpd_uri_t up_test_shq = { .uri = "/api/uploads/test-sleephq", .method = HTTP_POST, .handler = upload_test_sleephq_handler };
     httpd_uri_t up_test_aer = { .uri = "/api/uploads/test-aerivue", .method = HTTP_POST, .handler = upload_test_aerivue_handler };
     httpd_uri_t up_test_br  = { .uri = "/api/uploads/test-breathingroom", .method = HTTP_POST, .handler = upload_test_breathingroom_handler };
+    httpd_uri_t up_test_ps  = { .uri = "/api/uploads/test-projects", .method = HTTP_POST, .handler = upload_test_projects_handler };
     reg_uri(s_httpd, &up_test_smb);
     reg_uri(s_httpd, &up_test_shq);
     reg_uri(s_httpd, &up_test_aer);
     reg_uri(s_httpd, &up_test_br);
+    reg_uri(s_httpd, &up_test_ps);
 
     /* Device settings endpoints (brightness, LCD therapy mode) */
     httpd_uri_t settings_all = { .uri = "/api/settings/all", .method = HTTP_GET, .handler = settings_all_get_handler };

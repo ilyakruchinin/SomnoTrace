@@ -921,6 +921,36 @@ BreathingRoom Upload
 <div><span style="font-weight:600">How to get your Access Token:</span> sign in at <a href="https://breathingroom.io" target="_blank" rel="noopener" style="color:var(--primary,#38bdf8);text-decoration:underline">breathingroom.io</a> &rarr; <strong>Settings</strong> &rarr; <strong>Security</strong> &rarr; <strong>Access tokens</strong> &rarr; create a <em>read-write</em> token and paste it above (it starts with <code>slp_</code>).</div>
 </div>
 </div>
+
+<div class="card card-ps" id="ps-card">
+<div class="card-title">
+<span class="card-logo"><svg viewBox="0 0 24 24"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg></span>
+Project S Upload <span class="badge badge-orange" style="margin-top:0;margin-left:auto">Closed Beta</span>
+</div>
+<div class="toggle-row">
+<label for="ps-enabled">Enable Project S Upload</label>
+<label class="toggle"><input type="checkbox" id="ps-enabled" checked onchange="markDirty(this);toggleCardDisabled('ps-card','ps-enabled')"><span class="toggle-slider"></span></label>
+</div>
+<p class="card-desc">Automatically upload CPAP (SNTv2) sessions and Live PPG recordings (invite-only closed beta).</p>
+<div class="form-group">
+<label>Project S Key</label>
+<div class="pw-wrap">
+<input type="password" class="form-control" id="ps-key" placeholder="ps1_…" data-dirty="false" data-has-stored="false" oninput="markDirty(this)">
+<button type="button" class="pw-toggle" onclick="togglePw('ps-key')" aria-label="Toggle key visibility">
+<svg viewBox="0 0 24 24" class="eye-open"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></svg>
+<svg viewBox="0 0 24 24" class="eye-closed" style="display:none"><path d="M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46A11.8 11.8 0 0 0 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27zM7.53 9.8l1.55 1.55c-.05.21-.08.43-.08.65 0 1.66 1.34 3 3 3 .22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53-2.76 0-5-2.24-5-5 0-.79.2-1.53.53-2.2zm4.31-.78l3.15 3.15.02-.16c0-1.66-1.34-3-3-3l-.17.01z"/></svg>
+</button>
+</div>
+</div>
+<div style="margin-top:12px">
+<button type="button" class="btn btn-sm" id="ps-test-btn" onclick="testUploadConnection('ps')">Test connection</button>
+<span id="ps-test-status" class="status-msg" style="margin-left:8px;text-align:left"></span>
+</div>
+<div style="margin-top:14px;padding:10px 14px;border-radius:8px;background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.35);font-size:.8rem;line-height:1.5;color:var(--text-muted)">
+<div style="margin-bottom:6px"><span style="font-weight:600;color:var(--warning,#fbbf24)">Closed Beta — invite only.</span> Project S is currently limited to invited beta testers; public sign-ups are not open yet.</div>
+<div>If you have a beta invite, paste your <code>ps1_…</code> setup key above. Live PPG recordings and SNTv2 CPAP streams are tracked independently from regular oximetry uploads.</div>
+</div>
+</div>
 </div>
 
 <!-- Section 4: Remote File Access (FTP) -->
@@ -1917,7 +1947,7 @@ function markDirty(el) {
     isDirty.tz = true;
   } else {
     var card = el ? el.closest('.card') : null;
-    if (card && (card.id === 'smb-card' || card.id === 'shq-card' || card.id === 'aer-card' || card.id === 'br-card' || card.id === 'ftp-card' || card.id === 'upload-window-card' || card.classList.contains('card-smb') || card.classList.contains('card-shq') || card.classList.contains('card-aer') || card.classList.contains('card-br') || card.classList.contains('card-upload') || (el && el.id === 'upload-max-days'))) {
+    if (card && (card.id === 'smb-card' || card.id === 'shq-card' || card.id === 'aer-card' || card.id === 'br-card' || card.id === 'ps-card' || card.id === 'ftp-card' || card.id === 'upload-window-card' || card.classList.contains('card-smb') || card.classList.contains('card-shq') || card.classList.contains('card-aer') || card.classList.contains('card-br') || card.classList.contains('card-ps') || card.classList.contains('card-upload') || (el && el.id === 'upload-max-days'))) {
       isDirty.upload = true;
     } else {
       isDirty.wifi = true;
@@ -2630,6 +2660,7 @@ function saveAll() {
     var shqSecret = valOf('shq-secret');
     var aerKey = valOf('aer-key');
     var brKey = valOf('br-key');
+    var psKey = valOf('ps-key');
     var ftpPass = valOf('ftp-pass');
     var ftpAuthSel = document.getElementById('ftp-auth-mode');
     var uploadBody = {
@@ -2650,6 +2681,10 @@ function saveAll() {
       breathingroom: {
         enabled: document.getElementById('br-enabled').checked,
         key: brKey || PW_SENTINEL_UPLOAD
+      },
+      projects: {
+        enabled: document.getElementById('ps-enabled').checked,
+        key: psKey || PW_SENTINEL_UPLOAD
       },
       ftp: {
         enabled: document.getElementById('ftp-enabled').checked,
@@ -3958,13 +3993,15 @@ function testUploadConnection(id) {
     putSecret('aer_key', 'aer-key');
   } else if (id === 'br') {
     putSecret('br_key', 'br-key');
+  } else if (id === 'ps') {
+    putSecret('ps_key', 'ps-key');
   } else {
     put('shq_client_id', 'shq-cid');
     putSecret('shq_client_secret', 'shq-secret');
   }
   if (st) { st.textContent = 'Testing…'; st.style.color = 'var(--text-muted)'; }
   if (btn) btn.disabled = true;
-  fetch('/api/uploads/test-' + (id === 'shq' ? 'sleephq' : id === 'aer' ? 'aerivue' : id === 'br' ? 'breathingroom' : id), {
+  fetch('/api/uploads/test-' + (id === 'shq' ? 'sleephq' : id === 'aer' ? 'aerivue' : id === 'br' ? 'breathingroom' : id === 'ps' ? 'projects' : id), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
@@ -4019,6 +4056,12 @@ function loadUploadConfig() {
       if (d.breathingroom.key === PW_SENTINEL_UPLOAD) setStoredPw('br-key');
       else setVal('br-key', d.breathingroom.key);
       toggleCardDisabled('br-card', 'br-enabled');
+    }
+    if (d.projects) {
+      setChecked('ps-enabled', d.projects.enabled !== false);
+      if (d.projects.key === PW_SENTINEL_UPLOAD) setStoredPw('ps-key');
+      else setVal('ps-key', d.projects.key);
+      toggleCardDisabled('ps-card', 'ps-enabled');
     }
     if (d.ftp) {
       setChecked('ftp-enabled', d.ftp.enabled !== false);
@@ -4112,7 +4155,8 @@ function renderBackendRow(b) {
     parts.push('<span>CPAP: <b>' + cDone + '/' + cTotal + 'd</b>' + cOk + '</span>');
     if (b.supports_ox) {
       var oOk = (oxTotal > 0 && oxDone >= oxTotal) ? ' <span style="color:var(--success)">&#10003;</span>' : '';
-      parts.push('<span>Oximetry: <b>' + oxDone + '/' + oxTotal + 'd</b>' + oOk + '</span>');
+      var oxLbl = b.ox_ppg_only ? 'PPG: ' : 'Oximetry: ';
+      parts.push('<span>' + oxLbl + '<b>' + oxDone + '/' + oxTotal + 'd</b>' + oOk + '</span>');
     }
     if (b.supports_stage) {
       var sOk = (stTotal > 0 && stDone >= stTotal) ? ' <span style="color:var(--success)">&#10003;</span>' : '';

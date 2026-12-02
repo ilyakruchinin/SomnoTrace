@@ -808,3 +808,134 @@ int uph_put_files(esp_tls_t *tls, const char *host, const char *req_path,
                                local_paths, n_paths, NULL, extra_field, extra_value,
                                resp_body_out, resp_cap, peer_close);
 }
+
+bool uph_file_md5_hex(const char *local_path, char hex_out[33])
+{
+    if (!local_path || !hex_out) return false;
+    FILE *f = fopen(local_path, "rb");
+    if (!f) return false;
+
+    uint8_t *buf = heap_caps_malloc(UPH_READ_CHUNK, MALLOC_CAP_SPIRAM);
+    if (!buf) buf = malloc(UPH_READ_CHUNK);
+    if (!buf) {
+        fclose(f);
+        return false;
+    }
+
+    mbedtls_md5_context ctx;
+    mbedtls_md5_init(&ctx);
+    mbedtls_md5_starts(&ctx);
+
+    size_t nr;
+    while ((nr = fread(buf, 1, UPH_READ_CHUNK, f)) > 0) {
+        mbedtls_md5_update(&ctx, buf, nr);
+    }
+    bool io_err = ferror(f) != 0;
+    fclose(f);
+    free(buf);
+
+    uint8_t digest[16];
+    mbedtls_md5_finish(&ctx, digest);
+    mbedtls_md5_free(&ctx);
+    if (io_err) return false;
+
+    for (int i = 0; i < 16; i++) {
+        snprintf(hex_out + i * 2, 3, "%02x", digest[i]);
+    }
+    hex_out[32] = '\0';
+    return true;
+}
+
+int uph_put_raw_url(const char *full_url, const char *local_path,
+                    const char *content_type, const char *content_md5_b64,
+                    int timeout_ms)
+{
+    if (!full_url || !local_path || strncmp(full_url, "https://", 8) != 0) {
+        return -1;
+    }
+    const char *host_start = full_url + 8;
+    const char *slash = strchr(host_start, '/');
+    if (!slash || slash == host_start) return -1;
+
+    size_t host_len = (size_t)(slash - host_start);
+    if (host_len >= 128) return -1;
+    char host[128];
+    memcpy(host, host_start, host_len);
+    host[host_len] = '\0';
+
+    struct stat st;
+    if (stat(local_path, &st) != 0 || st.st_size < 0) return -1;
+    size_t file_size = (size_t)st.st_size;
+
+    FILE *f = fopen(local_path, "rb");
+    if (!f) return -1;
+
+    uint8_t *chunk = heap_caps_malloc(UPH_READ_CHUNK, MALLOC_CAP_SPIRAM);
+    if (!chunk) chunk = malloc(UPH_READ_CHUNK);
+    if (!chunk) {
+        fclose(f);
+        return -1;
+    }
+
+    esp_tls_t *tls = uph_connect(host, timeout_ms);
+    if (!tls) {
+        free(chunk);
+        fclose(f);
+        return -1;
+    }
+
+    /* Presigned S3 URLs can be ~900 bytes; allocate header buffer in PSRAM. */
+    size_t hdr_cap = strlen(slash) + 512;
+    char *hdr = heap_caps_malloc(hdr_cap, MALLOC_CAP_SPIRAM);
+    if (!hdr) hdr = malloc(hdr_cap);
+    if (!hdr) {
+        uph_disconnect(tls);
+        free(chunk);
+        fclose(f);
+        return -1;
+    }
+
+    int hlen = snprintf(hdr, hdr_cap,
+        "PUT %s HTTP/1.1\r\n"
+        "Host: %s\r\n"
+        "Content-Length: %u\r\n"
+        "Content-Type: %s\r\n"
+        "%s%s%s"
+        "Connection: close\r\n\r\n",
+        slash, host, (unsigned)file_size,
+        content_type ? content_type : "application/octet-stream",
+        (content_md5_b64 && content_md5_b64[0]) ? "Content-MD5: " : "",
+        (content_md5_b64 && content_md5_b64[0]) ? content_md5_b64 : "",
+        (content_md5_b64 && content_md5_b64[0]) ? "\r\n" : "");
+
+    bool ok = (hlen > 0 && (size_t)hlen < hdr_cap &&
+               uph_write_all(tls, hdr, (size_t)hlen) >= 0);
+    free(hdr);
+
+    size_t sent = 0;
+    while (ok && sent < file_size) {
+        size_t to_read = UPH_READ_CHUNK;
+        if (to_read > file_size - sent) to_read = file_size - sent;
+        size_t nr = fread(chunk, 1, to_read, f);
+        if (nr == 0 || uph_write_all(tls, chunk, nr) < 0) {
+            ok = false;
+            break;
+        }
+        sent += nr;
+        if (sent % (UPH_READ_CHUNK * 4) == 0) taskYIELD();
+    }
+    fclose(f);
+    free(chunk);
+
+    int status = -1;
+    if (ok) {
+        char *err_body = NULL;
+        status = uph_read_response(tls, 4096, 1024, &err_body, NULL, NULL);
+        if (status >= 0 && (status < 200 || status >= 300) && err_body && err_body[0]) {
+            ESP_LOGW(TAG, "PUT HTTP %d: %s", status, err_body);
+        }
+        free(err_body);
+    }
+    uph_disconnect(tls);
+    return status;
+}

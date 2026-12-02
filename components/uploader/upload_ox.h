@@ -47,10 +47,13 @@ typedef struct {
     int n_files;
     char local_paths[UPLOAD_OX_MAX_FILES][UPLOAD_OX_PATH_LEN];
     char relative_paths[UPLOAD_OX_MAX_FILES][UPLOAD_OX_REL_LEN];
+    bool has_ppg;
+    char ppg_path[UPLOAD_OX_PATH_LEN];
     uint64_t fingerprint;
 } upload_ox_ref_t;
 
 esp_err_t upload_ox_init(void);
+void upload_ox_set_backend_ppg_only(int backend_slot, bool ppg_only);
 int upload_ox_scan(upload_ox_ref_t *out, int max_out);
 int upload_ox_reconcile(upload_ox_ref_t *out, int max_out, int max_days);
 int upload_ox_status(const upload_ox_ref_t *ref, int backend_slot);

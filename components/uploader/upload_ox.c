@@ -71,6 +71,7 @@ typedef struct ox_state_s {
     uint8_t  dirty;         /* needs its file rewritten                   */
     uint8_t  in_window;     /* inside the newest max_days on the last
                              * reconcile — pending/progress ignore the rest */
+    uint8_t  has_ppg;       /* recording has a matching raw_ppg_*.ppg.gz  */
     char     id[UPLOAD_OX_ID_LEN];
     char     day[12];       /* noon-day folder — for existence checks     */
     uint32_t generation;
@@ -83,6 +84,7 @@ static ox_state_t *s_states;        /* head of the list, PSRAM nodes     */
 static SemaphoreHandle_t s_lock;
 static portMUX_TYPE s_init_mux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_loaded;
+static bool s_backend_ppg_only[OX_MAX_BACKENDS_LOCAL];
 
 static bool ox_lock_init(void)
 {
@@ -272,6 +274,7 @@ static esp_err_t save_unit(ox_state_t *u)
     cJSON_AddStringToObject(root, "id", u->id);
     if (u->day[0]) cJSON_AddStringToObject(root, "day", u->day);
     cJSON_AddNumberToObject(root, "gen", (double)u->generation);
+    if (u->has_ppg) cJSON_AddBoolToObject(root, "has_ppg", true);
     char fp[17];
     snprintf(fp, sizeof(fp), "%016llx", (unsigned long long)u->fingerprint);
     cJSON_AddStringToObject(root, "fp", fp);
@@ -321,6 +324,8 @@ static void load_unit_file(const char *path)
                             (uint32_t)gen->valuedouble, 0, true);
     if (!u) { cJSON_Delete(root); return; }
     u->fingerprint = strtoull(fp->valuestring, NULL, 16);
+    cJSON *hppg = cJSON_GetObjectItem(root, "has_ppg");
+    u->has_ppg = cJSON_IsTrue(hppg) ? 1 : 0;
 
     cJSON *be = cJSON_GetObjectItem(root, "be");
     for (cJSON *bo = be ? be->child : NULL; bo; bo = bo->next) {
@@ -597,6 +602,15 @@ static int scan_day(const char *day, upload_ox_ref_t *out, int max_out,
             r->fingerprint = file_fp(r->fingerprint, all[i], local);
         }
         cJSON_Delete(p);
+        char ppg_path[UPLOAD_OX_PATH_LEN];
+        if (snprintf(ppg_path, sizeof(ppg_path), "%s/%s/raw_ppg_%s.ppg.gz",
+                     SD_PPG_DIR, day, r->recording_id) < (int)sizeof(ppg_path)) {
+            struct stat pst;
+            if (stat(ppg_path, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size > 0) {
+                r->has_ppg = true;
+                strlcpy(r->ppg_path, ppg_path, sizeof(r->ppg_path));
+            }
+        }
         if (r->n_files >= 2) n++;
     }
     closedir(d); return n;
@@ -714,6 +728,11 @@ int upload_ox_reconcile(upload_ox_ref_t *out, int max_out, int max_days)
                                   true);
         if (u) {
             u->in_window = true;
+            uint8_t hppg = out[kept].has_ppg ? 1 : 0;
+            if (u->has_ppg != hppg) {
+                u->has_ppg = hppg;
+                u->dirty = true;
+            }
             if (u->fingerprint != out[kept].fingerprint) {
                 /* Content changed since last seen — re-upload for all backends. */
                 u->fingerprint = out[kept].fingerprint;
@@ -848,12 +867,22 @@ bool upload_ox_parked(const upload_ox_ref_t *ref, int backend_slot)
     return parked;
 }
 
+void upload_ox_set_backend_ppg_only(int backend_slot, bool ppg_only)
+{
+    if (backend_slot < 0 || backend_slot >= OX_MAX_BACKENDS_LOCAL) return;
+    s_backend_ppg_only[backend_slot] = ppg_only;
+}
+
 int upload_ox_pending(const upload_ox_ref_t *refs, int n_refs, int backend_slot)
 {
+    bool ppg_only = (backend_slot >= 0 && backend_slot < OX_MAX_BACKENDS_LOCAL)
+                    ? s_backend_ppg_only[backend_slot] : false;
     int n = 0;
-    for (int i = 0; i < n_refs; i++)
+    for (int i = 0; i < n_refs; i++) {
+        if (ppg_only && !refs[i].has_ppg) continue;
         if (upload_ox_status(&refs[i], backend_slot) != UG_OK &&
             !upload_ox_parked(&refs[i], backend_slot)) n++;
+    }
     return n;
 }
 
@@ -866,10 +895,12 @@ int upload_ox_cached_pending(int backend_slot)
      * last reconcile fixed membership; recordings beyond the upload window
      * are tracked but are not outstanding work. */
     if (!s_loaded || backend_slot < 0 || backend_slot >= OX_MAX_BACKENDS_LOCAL) return 0;
+    bool ppg_only = s_backend_ppg_only[backend_slot];
     ox_lock();
     int n = 0;
     uint32_t now = (uint32_t)time(NULL);
     for (ox_state_t *u = s_states; u; u = u->next) {
+        if (ppg_only && !u->has_ppg) continue;
         const upload_unit_t *un = &u->backend[backend_slot];
         if (u->in_window && un->status != UG_OK &&
             !upload_park_active(un->status == UG_FAILED, un->attempts,
@@ -884,6 +915,7 @@ void upload_ox_backend_progress(int backend_slot, int max_days,
 {
     int done = 0, total = 0;
     if (s_loaded && backend_slot >= 0 && backend_slot < OX_MAX_BACKENDS_LOCAL) {
+        bool ppg_only = s_backend_ppg_only[backend_slot];
         ox_lock();
         if (max_days > 0 && max_days != s_window_days)
             apply_window_locked(max_days);
@@ -894,6 +926,7 @@ void upload_ox_backend_progress(int backend_slot, int max_days,
         bool day_ok = true;
         for (ox_state_t *u = s_states; u; u = u->next) {
             if (!u->in_window || !u->day[0]) continue;
+            if (ppg_only && !u->has_ppg) continue;
             if (!cur_day || strcmp(u->day, cur_day) != 0) {
                 if (cur_day && day_ok) done++;
                 cur_day = u->day;

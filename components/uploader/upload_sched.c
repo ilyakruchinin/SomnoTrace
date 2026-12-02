@@ -178,7 +178,10 @@ static backend_rt_t *rt_for(const upload_backend_t *be)
     memset(r, 0, sizeof(*r));
     r->be = be;
     r->slot = upload_index_backend_slot(be->id);
-    if (r->slot >= 0) upload_stage_set_backend_fmt(r->slot, be->stage_fmt);
+    if (r->slot >= 0) {
+        upload_stage_set_backend_fmt(r->slot, be->stage_fmt);
+        upload_ox_set_backend_ppg_only(r->slot, be->ox_ppg_only);
+    }
     r->state = SB_IDLE;
     return r;
 }
@@ -507,6 +510,7 @@ static bool run_backend(backend_rt_t *r, int max_days,
         char ox_day[12] = {0};
         bool ox_day_any = false;
         for (int oi = 0; oi < n_ox && fails < FAILS_BEFORE_SWITCH; oi++) {
+            if (be->ox_ppg_only && !ox_refs[oi].has_ppg) continue;
             if (upload_ox_status(&ox_refs[oi], r->slot) == UG_OK) continue;
             if (upload_ox_parked(&ox_refs[oi], r->slot)) continue;   /* see UPLOAD_MAX_GROUP_ATTEMPTS */
             if (strcmp(ox_day, ox_refs[oi].day) != 0) {
@@ -531,7 +535,8 @@ static bool run_backend(backend_rt_t *r, int max_days,
             }
             xSemaphoreTake(s_lock, portMAX_DELAY);
             strlcpy(r->cur_day, ox_refs[oi].day, sizeof(r->cur_day));
-            strlcpy(r->cur_kind, "oximetry", sizeof(r->cur_kind));
+            strlcpy(r->cur_kind, be->ox_ppg_only ? "ppg" : "oximetry",
+                    sizeof(r->cur_kind));
             xSemaphoreGive(s_lock);
 
             bool ox_leased = uploader_lease_take(LEASE_WAIT_MS);
@@ -1157,6 +1162,7 @@ esp_err_t upload_sched_progress_json(char **out_json)
         cJSON_AddNumberToObject(o, "days_done", cpap_done);
         cJSON_AddNumberToObject(o, "days_total", cpap_total);
         cJSON_AddBoolToObject(o, "supports_ox", sup_ox);
+        cJSON_AddBoolToObject(o, "ox_ppg_only", r->be->ox_ppg_only);
         cJSON_AddNumberToObject(o, "ox_done", ox_done);
         cJSON_AddNumberToObject(o, "ox_total", ox_total);
         cJSON_AddBoolToObject(o, "supports_stage", sup_st);

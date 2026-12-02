@@ -139,3 +139,14 @@ int uph_put_files_named(esp_tls_t *tls, const char *host, const char *req_path,
                         const char *const *filenames,
                         const char *extra_field, const char *extra_value,
                         char **resp_body_out, size_t resp_cap, bool *peer_close);
+
+/* Stream `local_path` in UPH_READ_CHUNK pieces to compute lowercase MD5 hex.
+ * Returns true on success. */
+bool uph_file_md5_hex(const char *local_path, char hex_out[33]);
+
+/* Stream `local_path` via HTTP PUT to a full `https://<host><path_and_query>`
+ * presigned URL using its own dedicated TLS connection. `content_md5_b64` may
+ * be NULL. Returns HTTP status (>=100) or -1 on transport/local error. */
+int uph_put_raw_url(const char *full_url, const char *local_path,
+                    const char *content_type, const char *content_md5_b64,
+                    int timeout_ms);
