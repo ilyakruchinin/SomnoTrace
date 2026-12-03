@@ -462,6 +462,29 @@ static upload_result_t ps_put_bundle(const char *day,
     return UPLOAD_OK;
 }
 
+static bool ends_with(const char *s, const char *suffix)
+{
+    if (!s || !suffix) return false;
+    size_t sl = strlen(s);
+    size_t sufl = strlen(suffix);
+    return sl >= sufl && strcmp(s + sl - sufl, suffix) == 0;
+}
+
+static bool is_snt4_file(const char *path)
+{
+    if (!path || !path[0]) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    uint8_t hdr[4] = {0};
+    size_t nr = fread(hdr, 1, sizeof(hdr), f);
+    fclose(f);
+    if (nr >= 2 && hdr[0] == 0x1f && hdr[1] == 0x8b) return true;
+    if (nr == 4 && hdr[0] == 'S' && hdr[1] == 'N' && hdr[2] == 'T' && hdr[3] == '4') {
+        return true;
+    }
+    return false;
+}
+
 static upload_result_t ps_day_end(const char *day, bool any_uploaded)
 {
     if (!any_uploaded) return UPLOAD_OK;
@@ -498,14 +521,6 @@ static upload_result_t ps_day_end(const char *day, bool any_uploaded)
         "_flow.snt",
         "_session.json",
     };
-    static const char *const k_suffixes_v2[] = {
-        "_flow.snt",
-        "_flow_mm.snt",
-        "_pld.snt",
-        "_sa2.snt",
-        "_events.snt",
-        "_session.json",
-    };
 
     upload_result_t overall = UPLOAD_OK;
     for (int si = 0; si < n_sids; si++) {
@@ -521,25 +536,30 @@ static upload_result_t ps_day_end(const char *day, bool any_uploaded)
         cJSON_Delete(sj);
         if (is_active) continue;
 
+        char ov_path[384];
+        snprintf(ov_path, sizeof(ov_path), "%s/%s_overview.snt", day_dir, sids[si]);
+        struct stat ov_st;
+        if (stat(ov_path, &ov_st) != 0 || !S_ISREG(ov_st.st_mode) ||
+            ov_st.st_size <= 0 || !is_snt4_file(ov_path)) {
+            ESP_LOGI(TAG, "skipping legacy non-SNTv4 session %s", sids[si]);
+            continue;
+        }
+
         char paths[PS_MAX_FILES][384];
         char names[PS_MAX_FILES][72];
         const char *path_ptrs[PS_MAX_FILES];
         const char *name_ptrs[PS_MAX_FILES];
         int nf = 0;
 
-        char ov_path[384];
-        snprintf(ov_path, sizeof(ov_path), "%s/%s_overview.snt", day_dir, sids[si]);
-        struct stat ov_st;
-        bool is_v4 = (stat(ov_path, &ov_st) == 0 && S_ISREG(ov_st.st_mode) && ov_st.st_size > 0);
-        const char *const *sfx_list = is_v4 ? k_suffixes_v4 : k_suffixes_v2;
-        size_t n_sfx = is_v4 ? (sizeof(k_suffixes_v4) / sizeof(k_suffixes_v4[0]))
-                             : (sizeof(k_suffixes_v2) / sizeof(k_suffixes_v2[0]));
-
-        for (size_t fi = 0; fi < n_sfx && nf < PS_MAX_FILES; fi++) {
-            snprintf(names[nf], sizeof(names[nf]), "%s%s", sids[si], sfx_list[fi]);
+        for (size_t fi = 0; fi < (sizeof(k_suffixes_v4) / sizeof(k_suffixes_v4[0])) && nf < PS_MAX_FILES; fi++) {
+            snprintf(names[nf], sizeof(names[nf]), "%s%s", sids[si], k_suffixes_v4[fi]);
             snprintf(paths[nf], sizeof(paths[nf]), "%s/%s", day_dir, names[nf]);
             struct stat fst;
             if (stat(paths[nf], &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size > 0) {
+                if (ends_with(names[nf], ".snt") && !is_snt4_file(paths[nf])) {
+                    ESP_LOGW(TAG, "skipping non-SNTv4 file %s", names[nf]);
+                    continue;
+                }
                 path_ptrs[nf] = paths[nf];
                 name_ptrs[nf] = names[nf];
                 nf++;
@@ -578,9 +598,10 @@ static upload_result_t ps_put_oximetry(const upload_ox_ref_t *ref)
     snprintf(vitals_path, sizeof(vitals_path), "%s/generations/%u/data/vitals.snt",
              ref->root_path, (unsigned)ref->generation);
     struct stat vst;
-    if (stat(vitals_path, &vst) != 0 || vst.st_size <= 0) {
-        ESP_LOGW(TAG, "vitals.snt missing for %s", ref->recording_id);
-        return UPLOAD_ERR_UNIT_REJECTED;
+    if (stat(vitals_path, &vst) != 0 || !S_ISREG(vst.st_mode) ||
+        vst.st_size <= 0 || !is_snt4_file(vitals_path)) {
+        ESP_LOGI(TAG, "skipping legacy non-SNTv4 oximetry %s", ref->recording_id);
+        return UPLOAD_OK;
     }
 
     const char *paths[2] = { vitals_path, NULL };
@@ -591,10 +612,15 @@ static upload_result_t ps_put_oximetry(const upload_ox_ref_t *ref)
         struct stat pst;
         if (stat(ref->ppg_path, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size > 0) {
             const char *bn = strrchr(ref->ppg_path, '/');
-            strlcpy(ppg_name, bn ? (bn + 1) : ref->ppg_path, sizeof(ppg_name));
-            paths[nf] = ref->ppg_path;
-            names[nf] = ppg_name;
-            nf++;
+            const char *base = bn ? (bn + 1) : ref->ppg_path;
+            if (ends_with(base, ".snt") && is_snt4_file(ref->ppg_path)) {
+                strlcpy(ppg_name, base, sizeof(ppg_name));
+                paths[nf] = ref->ppg_path;
+                names[nf] = ppg_name;
+                nf++;
+            } else {
+                ESP_LOGI(TAG, "skipping non-SNTv4 PPG file %s", base);
+            }
         }
     }
 
