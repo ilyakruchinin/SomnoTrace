@@ -35,6 +35,9 @@
 #include "somno_ml_features.h"
 #include "somno_stage_csv.h"
 #include "esp_heap_caps.h"
+#include "snt4_writer.h"
+#include "snt4_reader.h"
+#include "snt4_gzip.h"
 int64_t host_now_us = 1000000;
 int host_heap_caps_malloc_fail;
 static int worker_alloc_calls, worker_fail_alloc_at;
@@ -125,11 +128,29 @@ static void rm_tree(const char *path)
         assert(unlink(path) == 0);
     }
 }
+static snt4_reader_t *host_snt4_reader_open(const char *p)
+{
+    char b[600];
+    return snt4_reader_open(host_path(p, b, sizeof(b)));
+}
+static snt4_writer_t *host_snt4_writer_open(const char *p, bool app)
+{
+    char b[600];
+    return snt4_writer_open(host_path(p, b, sizeof(b)), app);
+}
+static bool host_snt4_file_is_gzip(const char *p)
+{
+    char b[600];
+    return snt4_file_is_gzip(host_path(p, b, sizeof(b)));
+}
 #define fopen(p, m)   host_fopen(p, m)
 #define opendir(p)    host_opendir(p)
 #define stat(p, s)    host_stat(p, s)
 #define rename(a, b)  host_rename(a, b)
 #define unlink(p)     host_unlink(p)
+#define snt4_reader_open(p)      host_snt4_reader_open(p)
+#define snt4_writer_open(p, a)   host_snt4_writer_open(p, a)
+#define snt4_file_is_gzip(p)     host_snt4_file_is_gzip(p)
 #define somno_stage_write_zeo_csv_file(c, h, s) host_zeo(c, h, s)
 #define somno_stage_export_csv_from_sst(s, c)   host_backfill(s, c)
 #undef heap_caps_malloc
@@ -243,8 +264,8 @@ static void fixture(const char *dir, int index, ring_rec_t *rec)
 static void cleanup(const ring_rec_t *rec)
 {
     char path[400];
-    const char *files[] = {"vitals.snt", "stages.sst"};
-    for (unsigned i=0;i<2;i++) {
+    const char *files[] = {"vitals.snt", "stages.sst", "stages.snt"};
+    for (unsigned i=0;i<3;i++) {
         snprintf(path,sizeof(path),"%s/generations/1/data/%s",rec->dir,files[i]);
         assert(unlink(path)==0);
     }
@@ -381,9 +402,10 @@ static void test_as11_guards(void)
  * then idempotent. */
 static void test_sa2_grown(const char *dir)
 {
-    char sa2[400], sst[400], sv[33];
+    char sa2[400], sst[400], snt[400], sv[33];
     snprintf(sa2, sizeof(sa2), "%s/20300102_220000_sa2.snt", dir);
     snprintf(sst, sizeof(sst), "%s/20300102_220000_stages.sst", dir);
+    snprintf(snt, sizeof(snt), "%s/20300102_220000_stages.snt", dir);
     sa2_file(sa2, 30, 1800);
     somno_ml_job_t job = { .type = SOMNO_ML_SRC_AS11_SA2 };
     strlcpy(job.dir, dir, sizeof(job.dir));
@@ -423,7 +445,7 @@ static void test_sa2_grown(const char *dir)
     assert(utime(sst, &old) == 0);
     assert(somno_ml_score_file(&job) == 0);
     assert(somno_ml_sst_validate(sst, NULL, 0) == SOMNO_SST_FLAG_INSUFFICIENT);
-    assert(unlink(sa2) == 0 && unlink(sst) == 0);
+    assert(unlink(sa2) == 0 && unlink(sst) == 0 && unlink(snt) == 0);
     /* destination cannot be replaced (a directory): failure, no tmp left */
     char tmp[420];
     f = fopen(sa2, "wb"); assert(f); fclose(f);
@@ -582,6 +604,72 @@ static void test_deadlines(void)
     assert(queue_sends == sent + 2 * PENDING_CAP);
     for (int i = 0; i < PENDING_CAP; i++) assert(s_pending[i].used);
 }
+static void test_snt4_scoring(void)
+{
+    char root[64] = "/tmp/somno-snt4-XXXXXX";
+    assert(mkdtemp(root));
+    snprintf(host_root, sizeof(host_root), "%s", root);
+    char day[400], ov[440], snt[440], sst[440];
+    snprintf(day, sizeof(day), "/somnotrace/sessions/streams/20260708");
+    char hd[600];
+    mkdirs(host_path(day, hd, sizeof(hd)));
+    snprintf(ov, sizeof(ov), "%s/20260708_220000_overview.snt", day);
+    snt4_writer_t *w = host_snt4_writer_open(ov, false);
+    assert(w);
+    assert(snt4_writer_write_schema(w, 1u, 0u,
+        "{\"stream_type\":\"cpap.sa2\",\"source\":\"resmed_as11\",\"kind\":\"periodic\","
+        "\"period_us\":[1000000,1],\"default_encoding\":1,\"channels\":["
+        "{\"name\":\"pulse\",\"unit\":\"bpm\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"spo2\",\"unit\":\"%\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768}]}") == 0);
+    static const snt4_channel_desc_t k_sa2[2] = {
+        { .name = "pulse", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+        { .name = "spo2",  .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    };
+    int16_t *pu = malloc(360 * sizeof(int16_t));
+    int16_t *sp = malloc(360 * sizeof(int16_t));
+    assert(pu && sp);
+    for (int i = 0; i < 360; i++) {
+        pu[i] = 6500;
+        sp[i] = 9700;
+    }
+    const void *ptrs[2] = { pu, sp };
+    assert(snt4_writer_write_block(w, 1u, 1783548000000000LL, 360000000ULL, 360u,
+                                   0u, SNT4_ENC_PLANAR_DELTA_VARINT, k_sa2, ptrs, 2) == 0);
+    assert(snt4_writer_close(w) == 0);
+    free(pu);
+    free(sp);
+
+    somno_ml_job_t j = { .type = SOMNO_ML_SRC_AS11_SA2 };
+    strlcpy(j.dir, day, sizeof(j.dir));
+    strlcpy(j.id, "20260708_220000", sizeof(j.id));
+    assert(somno_ml_score_file(&j) == 0);
+
+    snprintf(sst, sizeof(sst), "%s/20260708_220000_stages.sst", day);
+    snprintf(snt, sizeof(snt), "%s/20260708_220000_stages.snt", day);
+    assert(somno_ml_sst_validate(sst, NULL, 0) >= 0);
+    assert(host_snt4_file_is_gzip(snt));
+    snt4_reader_t *r = host_snt4_reader_open(snt);
+    assert(r);
+    bool got_schema = false, got_block = false, got_meta = false;
+    snt4_record_t rec;
+    while (snt4_reader_next(r, &rec) > 0) {
+        if (rec.type == SNT4_REC_SCHEMA && rec.stream) {
+            assert(strcmp(rec.stream->stream_type, "ml.sleep_stage") == 0);
+            assert(rec.flags & SNT4_SCHEMA_FLAG_REPLACE);
+            got_schema = true;
+        } else if (rec.type == SNT4_REC_DATA_BLOCK && rec.block.n_samples > 0) {
+            got_block = true;
+        } else if (rec.type == SNT4_REC_META && rec.payload) {
+            assert(strstr((const char *)rec.payload, "\"model_semver\"") != NULL);
+            got_meta = true;
+        }
+    }
+    assert(!snt4_reader_had_error(r) && got_schema && got_block && got_meta);
+    snt4_reader_close(r);
+
+    host_root[0] = '\0';
+    rm_tree(root);
+}
 int main(void)
 {
     char dir[] = "/tmp/somno-worker-XXXXXX";
@@ -600,9 +688,10 @@ int main(void)
     /* 0-byte / truncated _sa2.snt from an interrupted session must be marked
      * INSUFFICIENT so reconcile stops re-enqueueing it on every boot. */
     {
-        char sa2[400], sst[400];
+        char sa2[400], sst[400], snt[400];
         snprintf(sa2, sizeof(sa2), "%s/20260708_165632_sa2.snt", dir);
         snprintf(sst, sizeof(sst), "%s/20260708_165632_stages.sst", dir);
+        snprintf(snt, sizeof(snt), "%s/20260708_165632_stages.snt", dir);
         FILE *f = fopen(sa2, "wb"); assert(f); fclose(f);
         somno_ml_job_t empty_job = { .type = SOMNO_ML_SRC_AS11_SA2 };
         strlcpy(empty_job.dir, dir, sizeof(empty_job.dir));
@@ -610,7 +699,7 @@ int main(void)
         assert(somno_ml_score_file(&empty_job) == 0);
         assert(somno_ml_sst_validate(sst, NULL, 0) & SOMNO_SST_FLAG_INSUFFICIENT);
         assert(somno_ml_sst_validate(sst, NULL, 0) == SOMNO_SST_FLAG_INSUFFICIENT);
-        assert(unlink(sa2) == 0 && unlink(sst) == 0);
+        assert(unlink(sa2) == 0 && unlink(sst) == 0 && unlink(snt) == 0);
     }
     test_ring_state(dir);
     test_sa2_grown(dir);
@@ -637,6 +726,7 @@ int main(void)
     somno_ml_worker_start();
     assert(s_queue && s_pending_mux);
     test_deadlines();
+    test_snt4_scoring();
     puts("somno_worker_test: allocations, active-source deferral and stack budget passed");
     return 0;
 }

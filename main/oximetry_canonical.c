@@ -26,6 +26,7 @@
 #include "oximetry_vld3.h"
 #include "oximetry_time.h"
 #include "sd_storage.h"
+#include "snt4_writer.h"
 #include "somno_ml.h"
 #include "time_sync.h"
 
@@ -404,7 +405,128 @@ static bool read_format_a_trailer(const char *path, oxyii_trailer_t *out)
     return read_ok && oxyii_trailer_parse(raw, sizeof(raw), out);
 }
 
-static bool write_snt3_format_a(const char *src, const char *dst,
+/* ── Shared SNTv4 ox.vitals streaming writer ──────────────────────── */
+#define OX_SNT4_BATCH_CAP 2048u
+
+typedef struct {
+    snt4_writer_t *w;
+    bool           has_pi;
+    uint32_t       period_us;
+    int64_t        start_ms;
+    int64_t        block_start_us;
+    uint32_t       total_count;
+    uint32_t       crc;
+    uint32_t       n;
+    int16_t        spo2[OX_SNT4_BATCH_CAP];
+    int16_t        pulse[OX_SNT4_BATCH_CAP];
+    int16_t        motion[OX_SNT4_BATCH_CAP];
+    int16_t        status[OX_SNT4_BATCH_CAP];
+    int16_t        source_status[OX_SNT4_BATCH_CAP];
+    int16_t        pi_pct[OX_SNT4_BATCH_CAP];
+} ox_snt4_stream_t;
+
+static ox_snt4_stream_t *ox_snt4_begin(const char *dst, const char *source_tag,
+                                       int64_t start_ms, uint32_t period_us, bool has_pi)
+{
+    ox_snt4_stream_t *st = heap_caps_calloc(1, sizeof(*st), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!st) st = calloc(1, sizeof(*st));
+    if (!st) return NULL;
+
+    st->w = snt4_writer_open(dst, false);
+    if (!st->w) { free(st); return NULL; }
+    st->has_pi = has_pi;
+    st->period_us = period_us ? period_us : 1000000u;
+    st->start_ms = start_ms;
+    st->block_start_us = start_ms * 1000LL;
+
+    char *schema = heap_caps_malloc(1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!schema) schema = malloc(1024);
+    if (!schema) { snt4_writer_close(st->w); free(st); return NULL; }
+
+    int n = snprintf(schema, 1024,
+                     "{\"stream_type\":\"ox.vitals\",\"source\":\"%s\",\"kind\":\"periodic\","
+                     "\"period_us\":[%u,1],\"default_encoding\":%u,\"channels\":["
+                     "{\"name\":\"spo2\",\"unit\":\"%%\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+                     "{\"name\":\"pulse\",\"unit\":\"bpm\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+                     "{\"name\":\"motion\",\"unit\":\"raw\",\"dtype\":\"i16\",\"scale\":1,\"missing\":-32768},"
+                     "{\"name\":\"status\",\"unit\":\"mask\",\"dtype\":\"i16\",\"scale\":1,\"encoding\":0},"
+                     "{\"name\":\"source_status\",\"unit\":\"raw\",\"dtype\":\"i16\",\"scale\":1,\"encoding\":0}%s"
+                     "]}",
+                     source_tag ? source_tag : "wellue",
+                     (unsigned)st->period_us, (unsigned)SNT4_ENC_PLANAR_DELTA_VARINT,
+                     has_pi ? ",{\"name\":\"pi_pct\",\"unit\":\"%\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768}" : "");
+    bool ok = (n > 0 && n < 1024) && snt4_writer_write_schema(st->w, 1u, 0u, schema) == 0;
+    free(schema);
+    if (!ok) { snt4_writer_close(st->w); free(st); return NULL; }
+    return st;
+}
+
+static bool ox_snt4_flush_block(ox_snt4_stream_t *st)
+{
+    if (st->n == 0) return true;
+    static const snt4_channel_desc_t k_chs[6] = {
+        { .name = "spo2",          .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+        { .name = "pulse",         .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+        { .name = "motion",        .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+        { .name = "status",        .dtype = SNT4_DTYPE_I16, .encoding_override = SNT4_ENC_RAW },
+        { .name = "source_status", .dtype = SNT4_DTYPE_I16, .encoding_override = SNT4_ENC_RAW },
+        { .name = "pi_pct",        .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    };
+    const void *ptrs[6] = {
+        st->spo2, st->pulse, st->motion, st->status, st->source_status, st->pi_pct
+    };
+    int n_ch = st->has_pi ? 6 : 5;
+    uint64_t dur_us = (uint64_t)st->n * (uint64_t)st->period_us;
+    if (snt4_writer_write_block(st->w, 1u, st->block_start_us, dur_us, st->n,
+                                0u, SNT4_ENC_PLANAR_DELTA_VARINT, k_chs, ptrs, n_ch) != 0)
+        return false;
+    st->block_start_us += (int64_t)dur_us;
+    st->n = 0;
+    return true;
+}
+
+static bool ox_snt4_push(ox_snt4_stream_t *st, int16_t spo2, int16_t pulse,
+                         int16_t motion, int16_t status, int16_t source_status,
+                         int16_t pi_val)
+{
+    uint32_t i = st->n;
+    st->spo2[i] = spo2;
+    st->pulse[i] = pulse;
+    st->motion[i] = motion;
+    st->status[i] = status;
+    st->source_status[i] = source_status;
+    st->pi_pct[i] = pi_val;
+    int16_t rec[6] = { spo2, pulse, motion, status, source_status, pi_val };
+    size_t rbytes = (size_t)(st->has_pi ? 6 : 5) * sizeof(int16_t);
+    st->crc = esp_rom_crc32_le(st->crc, (const uint8_t *)rec, rbytes);
+    st->n++;
+    st->total_count++;
+    if (st->n == OX_SNT4_BATCH_CAP)
+        return ox_snt4_flush_block(st);
+    return true;
+}
+
+static bool ox_snt4_finish(ox_snt4_stream_t *st, bool commit,
+                           uint32_t *out_count, uint32_t *out_crc)
+{
+    bool ok = commit && ox_snt4_flush_block(st);
+    if (ok) {
+        char meta[192];
+        snprintf(meta, sizeof(meta),
+                 "{\"sample_count\":%u,\"period_us\":%u,\"start_epoch_ms\":%lld,\"clean_close\":true}",
+                 (unsigned)st->total_count, (unsigned)st->period_us, (long long)st->start_ms);
+        if (snt4_writer_write_meta(st->w, meta) != 0) ok = false;
+    }
+    if (snt4_writer_close(st->w) != 0) ok = false;
+    if (ok) {
+        if (out_count) *out_count = st->total_count;
+        if (out_crc) *out_crc = st->crc;
+    }
+    free(st);
+    return ok;
+}
+
+static bool write_snt4_format_a(const char *src, const char *dst,
                                 int64_t start_ms, uint32_t period_us,
                                 const char *pi_s16_path,
                                 uint32_t *out_count, uint32_t *out_crc)
@@ -416,87 +538,54 @@ static bool write_snt3_format_a(const char *src, const char *dst,
     if (body == 0 || body % 3 != 0 || body / 3 > UINT32_MAX) return false;
 
     FILE *in = fopen(src, "rb");
-    FILE *out = fopen(dst, "wb");
     FILE *pi_in = pi_s16_path ? fopen(pi_s16_path, "rb") : NULL;
-    if (!in || !out || (pi_s16_path && !pi_in)) {
+    if (!in || (pi_s16_path && !pi_in)) {
         if (in) fclose(in);
-        if (out) fclose(out);
         if (pi_in) fclose(pi_in);
         return false;
     }
 
-    uint8_t n_ch = pi_in ? OXIMETRY_CANONICAL_VITALS_CHANNELS_PI
-                         : OXIMETRY_CANONICAL_VITALS_CHANNELS;
-    ox_snt3_header_t hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    hdr.magic = OXIMETRY_CANONICAL_SNT_MAGIC;
-    hdr.version = OXIMETRY_CANONICAL_SNT_VERSION;
-    hdr.tier = 0;
-    hdr.timing = 0;
-    hdr.n_channels = n_ch;
-    hdr.sample_bytes = sizeof(int16_t);
-    hdr.header_bytes = OX_SNT_HEADER_BYTES;
-    hdr.period_num_us = period_us;
-    hdr.period_den = 1;
-    hdr.start_epoch_ms = start_ms;
-    hdr.sample_count = (uint32_t)(body / 3);
-    hdr.data_bytes = hdr.sample_count * hdr.n_channels * hdr.sample_bytes;
-    if (fwrite(&hdr, 1, sizeof(hdr), out) != sizeof(hdr)) goto fail;
-
-    if (fseek(in, OX_SOURCE_HEADER, SEEK_SET) != 0) goto fail;
-    uint32_t crc = 0;
-    size_t rec_bytes = (size_t)n_ch * sizeof(int16_t);
-    for (uint32_t i = 0; i < hdr.sample_count; i++) {
-        uint8_t raw[3];
-        int16_t rec[OXIMETRY_CANONICAL_VITALS_CHANNELS_PI];
-        if (fread(raw, 1, sizeof(raw), in) != sizeof(raw)) goto fail;
-        bool spo2_missing = raw[0] == 0 || raw[0] == 0xff;
-        bool pulse_missing = raw[1] == 0 || raw[1] == 0xff;
-        rec[OXIMETRY_CANONICAL_VITALS_SPO2] = spo2_missing
-            ? OXIMETRY_CANONICAL_SNT_MISSING : (int16_t)raw[0] * 100;
-        rec[OXIMETRY_CANONICAL_VITALS_PULSE] = pulse_missing
-            ? OXIMETRY_CANONICAL_SNT_MISSING : (int16_t)raw[1] * 100;
-        rec[OXIMETRY_CANONICAL_VITALS_MOTION_FLAGS] = raw[2];
-        uint16_t status = (spo2_missing ? OX_STATUS_SPO2_MISSING : 0) |
-                          (pulse_missing ? OX_STATUS_PULSE_MISSING : 0);
-        rec[OXIMETRY_CANONICAL_VITALS_STATUS] = (int16_t)status;
-        rec[OXIMETRY_CANONICAL_VITALS_SOURCE_STATUS] = (int16_t)raw[2];
-        if (pi_in) {
-            int16_t pi_val = OXIMETRY_CANONICAL_SNT_MISSING;
-            if (fread(&pi_val, sizeof(pi_val), 1, pi_in) != 1)
-                pi_val = OXIMETRY_CANONICAL_SNT_MISSING;
-            rec[OXIMETRY_CANONICAL_VITALS_PI] = pi_val;
-        }
-        if (fwrite(rec, 1, rec_bytes, out) != rec_bytes) goto fail;
-        crc = esp_rom_crc32_le(crc, (const uint8_t *)rec, rec_bytes);
+    uint32_t sample_count = (uint32_t)(body / 3);
+    ox_snt4_stream_t *s4 = ox_snt4_begin(dst, "wellue_oxyii", start_ms, period_us, pi_in != NULL);
+    if (!s4) {
+        fclose(in);
+        if (pi_in) fclose(pi_in);
+        return false;
     }
 
-    if (fseek(in, st.st_size - OX_SOURCE_TRAILER + OX_TRAILER_MAGIC_OFFSET,
-              SEEK_SET) != 0) goto fail;
-    uint8_t magic[4];
-    if (fread(magic, 1, sizeof(magic), in) != sizeof(magic) ||
-        magic[0] != 0x48 || magic[1] != 0x12 || magic[2] != 0x5a ||
-        magic[3] != 0xda)
-        goto fail;
+    bool ok = (fseek(in, OX_SOURCE_HEADER, SEEK_SET) == 0);
+    for (uint32_t i = 0; ok && i < sample_count; i++) {
+        uint8_t raw[3];
+        if (fread(raw, 1, sizeof(raw), in) != sizeof(raw)) { ok = false; break; }
+        bool spo2_missing = raw[0] == 0 || raw[0] == 0xff;
+        bool pulse_missing = raw[1] == 0 || raw[1] == 0xff;
+        int16_t spo2 = spo2_missing ? OXIMETRY_CANONICAL_SNT_MISSING : (int16_t)raw[0] * 100;
+        int16_t pulse = pulse_missing ? OXIMETRY_CANONICAL_SNT_MISSING : (int16_t)raw[1] * 100;
+        int16_t motion = raw[2];
+        int16_t status = (int16_t)((spo2_missing ? OX_STATUS_SPO2_MISSING : 0) |
+                                   (pulse_missing ? OX_STATUS_PULSE_MISSING : 0));
+        int16_t pi_val = OXIMETRY_CANONICAL_SNT_MISSING;
+        if (pi_in && fread(&pi_val, sizeof(pi_val), 1, pi_in) != 1)
+            pi_val = OXIMETRY_CANONICAL_SNT_MISSING;
+        if (!ox_snt4_push(s4, spo2, pulse, motion, status, (int16_t)raw[2], pi_val))
+            ok = false;
+    }
 
-    hdr.data_crc32 = crc;
-    if (fseek(out, 0, SEEK_SET) != 0 ||
-        fwrite(&hdr, 1, sizeof(hdr), out) != sizeof(hdr) ||
-        fflush(out) != 0 || fsync(fileno(out)) != 0)
-        goto fail;
+    if (ok) {
+        uint8_t magic[4];
+        if (fseek(in, st.st_size - OX_SOURCE_TRAILER + OX_TRAILER_MAGIC_OFFSET, SEEK_SET) != 0 ||
+            fread(magic, 1, sizeof(magic), in) != sizeof(magic) ||
+            magic[0] != 0x48 || magic[1] != 0x12 || magic[2] != 0x5a || magic[3] != 0xda)
+            ok = false;
+    }
+
     fclose(in);
     if (pi_in) fclose(pi_in);
-    if (fclose(out) != 0) return false;
-    if (out_count) *out_count = hdr.sample_count;
-    if (out_crc) *out_crc = crc;
+    if (!ox_snt4_finish(s4, ok, out_count, out_crc)) {
+        unlink(dst);
+        return false;
+    }
     return true;
-
-fail:
-    fclose(in);
-    if (pi_in) fclose(pi_in);
-    fclose(out);
-    unlink(dst);
-    return false;
 }
 
 static bool source_complete_format_a(const char *path)
@@ -626,13 +715,8 @@ static bool select_vld3_time(const ox_vld3_header_t *header,
     return out->selected_ms != 0;
 }
 
-/* Convert VLD3 to SNT v3.  VLD3 records are 5 bytes:
- *   byte 0: SpO2 (0xFF = no finger / invalid)
- *   bytes 1-2: Pulse rate (LE16, 0xFFFF = no finger / invalid)
- *   byte 3: Maximum acceleration over the sample interval
- *   byte 4: Reserved source status
- * Returns true on success. */
-static bool write_snt3_vld3(const char *src, const char *dst,
+/* Convert VLD3 to SNTv4 ox.vitals. */
+static bool write_snt4_vld3(const char *src, const char *dst,
                              int64_t start_ms, uint32_t period_us,
                              uint32_t *out_count, uint32_t *out_crc)
 {
@@ -641,72 +725,40 @@ static bool write_snt3_vld3(const char *src, const char *dst,
         return false;
     long body_len = st.st_size - VLD3_HEADER_LEN;
     if (body_len % VLD3_RECORD_LEN != 0) return false;
-    uint32_t sample_count = body_len / VLD3_RECORD_LEN;
-    if (sample_count == 0 || sample_count > UINT32_MAX) return false;
+    uint32_t sample_count = (uint32_t)(body_len / VLD3_RECORD_LEN);
+    if (sample_count == 0) return false;
 
     FILE *in = fopen(src, "rb");
-    FILE *out = fopen(dst, "wb");
-    if (!in || !out) {
-        if (in) fclose(in);
-        if (out) fclose(out);
-        return false;
-    }
+    if (!in) return false;
 
-    ox_snt3_header_t hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    hdr.magic = OXIMETRY_CANONICAL_SNT_MAGIC;
-    hdr.version = OXIMETRY_CANONICAL_SNT_VERSION;
-    hdr.tier = 0;
-    hdr.timing = 0;
-    hdr.n_channels = OXIMETRY_CANONICAL_VITALS_CHANNELS;
-    hdr.sample_bytes = sizeof(int16_t);
-    hdr.header_bytes = OX_SNT_HEADER_BYTES;
-    hdr.period_num_us = period_us;
-    hdr.period_den = 1;
-    hdr.start_epoch_ms = start_ms;
-    hdr.sample_count = sample_count;
-    hdr.data_bytes = sample_count * hdr.n_channels * hdr.sample_bytes;
-    if (fwrite(&hdr, 1, sizeof(hdr), out) != sizeof(hdr)) goto fail;
+    ox_snt4_stream_t *s4 = ox_snt4_begin(dst, "wellue_legacy", start_ms, period_us, false);
+    if (!s4) { fclose(in); return false; }
 
-    if (fseek(in, VLD3_HEADER_LEN, SEEK_SET) != 0) goto fail;
-    uint32_t crc = 0;
-    for (uint32_t i = 0; i < sample_count; i++) {
+    bool ok = (fseek(in, VLD3_HEADER_LEN, SEEK_SET) == 0);
+    for (uint32_t i = 0; ok && i < sample_count; i++) {
         uint8_t raw[VLD3_RECORD_LEN];
         ox_vld3_record_t sample;
-        int16_t rec[OXIMETRY_CANONICAL_VITALS_CHANNELS];
         if (fread(raw, 1, sizeof(raw), in) != sizeof(raw) ||
-            !ox_vld3_parse_record(raw, &sample)) goto fail;
+            !ox_vld3_parse_record(raw, &sample)) {
+            ok = false;
+            break;
+        }
         bool spo2_missing = sample.spo2 == 0 || sample.spo2 > 100;
         bool pulse_missing = sample.pulse == 0 || sample.pulse > 300;
-        rec[OXIMETRY_CANONICAL_VITALS_SPO2] = spo2_missing
-            ? OXIMETRY_CANONICAL_SNT_MISSING : (int16_t)sample.spo2 * 100;
-        rec[OXIMETRY_CANONICAL_VITALS_PULSE] = pulse_missing
-            ? OXIMETRY_CANONICAL_SNT_MISSING : (int16_t)sample.pulse * 100;
-        rec[OXIMETRY_CANONICAL_VITALS_MOTION_FLAGS] = sample.acceleration;
-        uint16_t status = (spo2_missing ? OX_STATUS_SPO2_MISSING : 0) |
-                          (pulse_missing ? OX_STATUS_PULSE_MISSING : 0);
-        rec[OXIMETRY_CANONICAL_VITALS_STATUS] = (int16_t)status;
-        rec[OXIMETRY_CANONICAL_VITALS_SOURCE_STATUS] = sample.reserved;
-        if (fwrite(rec, sizeof(rec), 1, out) != 1) goto fail;
-        crc = esp_rom_crc32_le(crc, (const uint8_t *)rec, sizeof(rec));
+        int16_t spo2 = spo2_missing ? OXIMETRY_CANONICAL_SNT_MISSING : (int16_t)sample.spo2 * 100;
+        int16_t pulse = pulse_missing ? OXIMETRY_CANONICAL_SNT_MISSING : (int16_t)sample.pulse * 100;
+        int16_t motion = sample.acceleration;
+        int16_t status = (int16_t)((spo2_missing ? OX_STATUS_SPO2_MISSING : 0) |
+                                   (pulse_missing ? OX_STATUS_PULSE_MISSING : 0));
+        if (!ox_snt4_push(s4, spo2, pulse, motion, status, (int16_t)sample.reserved, 0))
+            ok = false;
     }
-
-    hdr.data_crc32 = crc;
-    if (fseek(out, 0, SEEK_SET) != 0 ||
-        fwrite(&hdr, 1, sizeof(hdr), out) != sizeof(hdr) ||
-        fflush(out) != 0 || fsync(fileno(out)) != 0)
-        goto fail;
     fclose(in);
-    if (fclose(out) != 0) return false;
-    if (out_count) *out_count = sample_count;
-    if (out_crc) *out_crc = crc;
+    if (!ox_snt4_finish(s4, ok, out_count, out_crc)) {
+        unlink(dst);
+        return false;
+    }
     return true;
-
-fail:
-    fclose(in);
-    fclose(out);
-    unlink(dst);
-    return false;
 }
 
 static void add_vitals_channels(cJSON *track, uint8_t n_channels)
@@ -797,6 +849,7 @@ static esp_err_t build_generation_manifest_vld3(const char *path,
     cJSON *tracks = cJSON_AddArrayToObject(root, "tracks");
     cJSON *track = cJSON_CreateObject();
     cJSON_AddStringToObject(track, "id", "vitals");
+    cJSON_AddStringToObject(track, "format", "snt4");
     cJSON_AddStringToObject(track, "path", "data/vitals.snt");
     cJSON_AddStringToObject(track, "timing", "uniform");
     cJSON_AddNumberToObject(track, "period_num_us", period_us);
@@ -934,7 +987,7 @@ esp_err_t oximetry_canonical_convert_vld3(const char *device_id,
     else
         source_ok = copy_file_crc(source_path, p->stage_source, &source_crc, &source_size);
     if (!source_ok || source_size != (uint64_t)st.st_size ||
-        !write_snt3_vld3(source_path, p->stage_track_tmp, start_ms, period_us, &count, &track_crc) ||
+        !write_snt4_vld3(source_path, p->stage_track_tmp, start_ms, period_us, &count, &track_crc) ||
         (unlink(p->stage_track), rename(p->stage_track_tmp, p->stage_track) != 0) ||
         build_generation_manifest_vld3(p->stage_gen_manifest, device_id, recording_id,
                                        basename_safe(source_path), start_ms, end_ms,
@@ -1054,6 +1107,7 @@ static esp_err_t build_generation_manifest(const char *path, const char *device_
     cJSON *tracks = cJSON_AddArrayToObject(root, "tracks");
     cJSON *track = cJSON_CreateObject();
     cJSON_AddStringToObject(track, "id", "vitals");
+    cJSON_AddStringToObject(track, "format", "snt4");
     cJSON_AddStringToObject(track, "path", "data/vitals.snt");
     cJSON_AddStringToObject(track, "timing", "uniform");
     cJSON_AddNumberToObject(track, "period_num_us", period_us);
@@ -1118,7 +1172,7 @@ static esp_err_t publish_format_a_package(convert_ctx_t *p,
     uint8_t n_channels = pi_s16_path ? OXIMETRY_CANONICAL_VITALS_CHANNELS_PI
                                      : OXIMETRY_CANONICAL_VITALS_CHANNELS;
     if (!source_ok || source_size != expected_source_size ||
-        !write_snt3_format_a(p->stage_source, p->stage_track_tmp, start_utc_ms, period_us,
+        !write_snt4_format_a(p->stage_source, p->stage_track_tmp, start_utc_ms, period_us,
                              pi_s16_path, &count, &track_crc) ||
         (unlink(p->stage_track), rename(p->stage_track_tmp, p->stage_track) != 0) ||
         build_generation_manifest(p->stage_gen_manifest, device_id, recording_id,
@@ -1890,8 +1944,18 @@ esp_err_t oximetry_canonical_resolve_track(const char *recording_id,
     int generation = cJSON_IsNumber(gen) ? gen->valueint : 0;
     cJSON_Delete(p);
     if (generation <= 0 || generation > 100000) return ESP_ERR_NOT_FOUND;
-    const char *ext = strcmp(track_id, "events") == 0 ? "jsonl"
-                    : strcmp(track_id, "stages") == 0 ? "sst" : "snt";
+    if (strcmp(track_id, "stages") == 0) {
+        struct stat st;
+        if (snprintf(out_path, out_path_size, "%s/%s/%d/data/stages.snt",
+                     dir, OX_GEN, generation) >= (int)out_path_size)
+            return ESP_ERR_INVALID_SIZE;
+        if (stat(out_path, &st) == 0) return ESP_OK;
+        if (snprintf(out_path, out_path_size, "%s/%s/%d/data/stages.sst",
+                     dir, OX_GEN, generation) >= (int)out_path_size)
+            return ESP_ERR_INVALID_SIZE;
+        return stat(out_path, &st) == 0 ? ESP_OK : ESP_ERR_NOT_FOUND;
+    }
+    const char *ext = strcmp(track_id, "events") == 0 ? "jsonl" : "snt";
     if (snprintf(out_path, out_path_size, "%s/%s/%d/data/%s.%s", dir, OX_GEN,
                  generation, track_id, ext) >= (int)out_path_size)
         return ESP_ERR_INVALID_SIZE;

@@ -88,6 +88,120 @@ static size_t sort_and_dedup_events(snt_event_t *ev, size_t count)
     return kept;
 }
 
+static void ann_try_append_ev(const cJSON *ev, const char *fallback_label,
+                              int64_t fallback_t_us, double fallback_dur_s,
+                              int64_t session_start_ms, int64_t clock_drift_ms,
+                              bool csl_mode, snt_event_t **ev_list, size_t *count,
+                              size_t *capacity, bool *alloc_failed)
+{
+    cJSON *label_j = cJSON_GetObjectItem(ev, "event");
+    const char *raw_lbl = cJSON_IsString(label_j) ? label_j->valuestring : fallback_label;
+    if (!raw_lbl) return;
+
+    const char *label = event_label_map_str(raw_lbl, csl_mode);
+    if (!label) return;
+
+    int64_t as11_ts_ms = -1;
+    cJSON *rt_j = cJSON_GetObjectItem(ev, "reportTime");
+    if (rt_j && cJSON_IsString(rt_j)) {
+        as11_ts_ms = as11_time_parse_iso8601_ms(rt_j->valuestring);
+    }
+
+    int64_t dur_sec = 0;
+    int64_t backdate_sec = 0;
+    if (csl_mode) {
+        cJSON *bd_j = cJSON_GetObjectItem(ev, "backdateSeconds");
+        if (bd_j && cJSON_IsNumber(bd_j)) {
+            backdate_sec = (int64_t)bd_j->valuedouble;
+            if (backdate_sec < 0) backdate_sec = 0;
+        }
+        /* CSL.edf uses zero-duration boundary markers */
+        dur_sec = 0;
+    } else {
+        cJSON *dur_j = cJSON_GetObjectItem(ev, "durationSeconds");
+        if (dur_j && cJSON_IsNumber(dur_j)) {
+            dur_sec = dur_j->valueint;
+        } else if (fallback_dur_s > 0.0) {
+            dur_sec = (int64_t)fallback_dur_s;
+        }
+        if (dur_sec < 0) dur_sec = 0;
+    }
+
+    int64_t event_ntp_ms = -1;
+    if (as11_ts_ms >= 0) {
+        event_ntp_ms = as11_ts_ms + clock_drift_ms - (backdate_sec * 1000);
+    } else if (fallback_t_us > 0) {
+        event_ntp_ms = (fallback_t_us / 1000LL) - (backdate_sec * 1000);
+    } else {
+        return;
+    }
+
+    int64_t onset_sec = (event_ntp_ms - session_start_ms) / 1000;
+    if (onset_sec < 0) onset_sec = 0;
+
+    if (*count >= *capacity) {
+        size_t new_cap = *capacity <= SIZE_MAX / 2 ? *capacity * 2 : 0;
+        snt_event_t *tmp = new_cap && new_cap <= SIZE_MAX / sizeof(snt_event_t)
+            ? heap_caps_realloc(*ev_list, new_cap * sizeof(snt_event_t),
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+            : NULL;
+        if (tmp) {
+            *ev_list = tmp;
+            *capacity = new_cap;
+        } else {
+            *alloc_failed = true;
+            return;
+        }
+    }
+    (*ev_list)[*count].onset_sec = onset_sec;
+    (*ev_list)[*count].dur_sec = dur_sec;
+    (*ev_list)[*count].label = label;
+    (*count)++;
+}
+
+static void ann_parse_msg(const cJSON *msg, int64_t session_start_ms,
+                          int64_t clock_drift_ms, bool csl_mode,
+                          snt_event_t **ev_list, size_t *count,
+                          size_t *capacity, bool *alloc_failed)
+{
+    cJSON *data = cJSON_GetObjectItem(msg, "data");
+    if (data && cJSON_IsObject(data)) {
+        cJSON *did = cJSON_GetObjectItem(data, "dataId");
+        cJSON *type_j = cJSON_GetObjectItem(msg, "type");
+        cJSON *t_us_j = cJSON_GetObjectItem(msg, "t_us");
+        cJSON *dur_us_j = cJSON_GetObjectItem(msg, "dur_us");
+        const char *fb_lbl = cJSON_IsString(type_j) ? type_j->valuestring : NULL;
+        int64_t fb_t_us = cJSON_IsNumber(t_us_j) ? (int64_t)t_us_j->valuedouble : 0;
+        double fb_dur_s = cJSON_IsNumber(dur_us_j) ? (dur_us_j->valuedouble / 1000000.0) : 0.0;
+        if (did && cJSON_IsString(did)) {
+            if (strcmp(did->valuestring, "TherapyEvents-RespiratoryEvents") != 0)
+                return;
+        }
+        ann_try_append_ev(data, fb_lbl, fb_t_us, fb_dur_s,
+                          session_start_ms, clock_drift_ms, csl_mode,
+                          ev_list, count, capacity, alloc_failed);
+        return;
+    }
+
+    cJSON *params = cJSON_GetObjectItem(msg, "params");
+    if (!params) return;
+    cJSON *data_id = cJSON_GetObjectItem(params, "dataId");
+    if (!data_id || !cJSON_IsString(data_id)) return;
+    if (strcmp(data_id->valuestring, "TherapyEvents-RespiratoryEvents") != 0) return;
+    cJSON *events = cJSON_GetObjectItem(params, "events");
+    if (events && cJSON_IsArray(events)) {
+        int n = cJSON_GetArraySize(events);
+        for (int i = 0; i < n && !*alloc_failed; i++) {
+            cJSON *ev = cJSON_GetArrayItem(events, i);
+            if (ev) {
+                ann_try_append_ev(ev, NULL, 0, 0.0,
+                                  session_start_ms, clock_drift_ms, csl_mode,
+                                  ev_list, count, capacity, alloc_failed);
+            }
+        }
+    }
+}
+
 static esp_err_t generate_annotation_edf(const char *edf_path,
                                          const char *snt_path,
                                          int64_t session_start_ms, int64_t clock_drift_ms,
@@ -109,86 +223,72 @@ static esp_err_t generate_annotation_edf(const char *edf_path,
         return ESP_ERR_NO_MEM;
     }
 
+    char open_path[360];
+    snprintf(open_path, sizeof(open_path), "%s", snt_path);
+    size_t spl = strlen(open_path);
+    if (spl > 11 && strcmp(open_path + spl - 11, "_events.snt") == 0) {
+        struct stat st;
+        if (stat(open_path, &st) != 0) {
+            snprintf(open_path + spl - 11, sizeof(open_path) - (spl - 11), "_overview.snt");
+        }
+    }
+
     bool alloc_failed = false;
-    FILE *ef = fopen(snt_path, "r");
-    if (ef) {
-        char line[512];
-        while (fgets(line, sizeof(line), ef)) {
-            cJSON *msg = cJSON_Parse(line);
-            if (!msg) continue;
-            cJSON *params = cJSON_GetObjectItem(msg, "params");
-            if (params) {
-                cJSON *data_id = cJSON_GetObjectItem(params, "dataId");
-                if (data_id && cJSON_IsString(data_id)) {
-                    if (strcmp(data_id->valuestring, "TherapyEvents-RespiratoryEvents") == 0) {
-                        cJSON *events = cJSON_GetObjectItem(params, "events");
-                        if (events && cJSON_IsArray(events)) {
-                            int n = cJSON_GetArraySize(events);
-                            for (int i = 0; i < n; i++) {
-                                cJSON *ev = cJSON_GetArrayItem(events, i);
-                                if (!ev) continue;
-                                cJSON *label_j = cJSON_GetObjectItem(ev, "event");
-                                if (!label_j || !cJSON_IsString(label_j)) continue;
-
-                                const char *label = event_label_map_str(label_j->valuestring, csl_mode);
-                                if (!label) continue;
-                                cJSON *rt_j = cJSON_GetObjectItem(ev, "reportTime");
-                                if (!rt_j || !cJSON_IsString(rt_j)) continue;
-
-                                int64_t as11_ts_ms = as11_time_parse_iso8601_ms(rt_j->valuestring);
-                                if (as11_ts_ms < 0) continue;
-
-                                int64_t dur_sec = 0;
-                                int64_t backdate_sec = 0;
-                                if (csl_mode) {
-                                    cJSON *bd_j = cJSON_GetObjectItem(ev, "backdateSeconds");
-                                    if (bd_j && cJSON_IsNumber(bd_j)) {
-                                        backdate_sec = (int64_t)bd_j->valuedouble;
-                                        if (backdate_sec < 0) backdate_sec = 0;
-                                    }
-                                    /* CSL.edf uses zero-duration boundary markers */
-                                    dur_sec = 0;
-                                } else {
-                                    cJSON *dur_j = cJSON_GetObjectItem(ev, "durationSeconds");
-                                    if (dur_j && cJSON_IsNumber(dur_j)) {
-                                        dur_sec = dur_j->valueint;
-                                        if (dur_sec < 0) dur_sec = 0;
-                                    }
-                                }
-
-                                int64_t event_ntp_ms = as11_ts_ms + clock_drift_ms - (backdate_sec * 1000);
-                                int64_t onset_sec = (event_ntp_ms - session_start_ms) / 1000;
-                                if (onset_sec < 0) onset_sec = 0;
-
-                                if (count >= capacity) {
-                                    size_t new_cap = capacity <= SIZE_MAX / 2 ? capacity * 2 : 0;
-                                    snt_event_t *tmp = new_cap && new_cap <= SIZE_MAX / sizeof(snt_event_t)
-                                        ? heap_caps_realloc(ev_list, new_cap * sizeof(snt_event_t),
-                                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
-                                        : NULL;
-                                    if (tmp) {
-                                        ev_list = tmp;
-                                        capacity = new_cap;
-                                    } else {
-                                        alloc_failed = true;
-                                        break;
-                                    }
-                                }
-                                ev_list[count].onset_sec = onset_sec;
-                                ev_list[count].dur_sec = dur_sec;
-                                ev_list[count].label = label;
-                                count++;
-                            }
+    if (snt4_file_is_gzip(open_path)) {
+        snt4_reader_t *r4 = snt4_reader_open(open_path);
+        if (r4) {
+            char *line = heap_caps_malloc(1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            size_t lcap = 1024;
+            snt4_record_t rec;
+            while (line && snt4_reader_next(r4, &rec) > 0 && !alloc_failed) {
+                if (rec.type != SNT4_REC_EVENT_BLOCK || !rec.payload || rec.payload_len == 0)
+                    continue;
+                const char *p = (const char *)rec.payload;
+                const char *end = p + rec.payload_len;
+                while (p < end && !alloc_failed) {
+                    const char *nl = memchr(p, '\n', (size_t)(end - p));
+                    size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+                    if (llen > 0) {
+                        if (llen + 1u > lcap) {
+                            char *nb = heap_caps_realloc(line, llen + 1u,
+                                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                            if (!nb) { alloc_failed = true; break; }
+                            line = nb;
+                            lcap = llen + 1u;
+                        }
+                        memcpy(line, p, llen);
+                        line[llen] = '\0';
+                        cJSON *msg = cJSON_Parse(line);
+                        if (msg) {
+                            ann_parse_msg(msg, session_start_ms, clock_drift_ms, csl_mode,
+                                          &ev_list, &count, &capacity, &alloc_failed);
+                            cJSON_Delete(msg);
                         }
                     }
+                    p = nl ? (nl + 1) : end;
                 }
             }
-            cJSON_Delete(msg);
-            if (alloc_failed) break;
+            free(line);
+            snt4_reader_close(r4);
         }
-        fclose(ef);
     } else {
-        ESP_LOGW(TAG, "generate_annotation_edf: cannot open %s: %s", snt_path, strerror(errno));
+        FILE *ef = fopen(open_path, "r");
+        if (ef) {
+            char *line = heap_caps_malloc(640, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!line) alloc_failed = true;
+            while (line && fgets(line, 640, ef) && !alloc_failed) {
+                cJSON *msg = cJSON_Parse(line);
+                if (msg) {
+                    ann_parse_msg(msg, session_start_ms, clock_drift_ms, csl_mode,
+                                  &ev_list, &count, &capacity, &alloc_failed);
+                    cJSON_Delete(msg);
+                }
+            }
+            free(line);
+            fclose(ef);
+        } else {
+            ESP_LOGW(TAG, "generate_annotation_edf: cannot open %s: %s", open_path, strerror(errno));
+        }
     }
     if (alloc_failed) {
         free(ev_list);

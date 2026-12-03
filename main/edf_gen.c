@@ -55,6 +55,75 @@ pld_detect_optional_channels(const char *snt_path, int skip_samples,
     *has_ie = false;
     *has_ti = false;
 
+    if (snt4_file_is_gzip(snt_path)) {
+        static const char *const k_opt_names[3] = { "tgt_vent", "ie_ratio", "insp_time" };
+        snt4_reader_t *r4 = snt4_reader_open(snt_path);
+        if (!r4) return;
+        uint32_t total = 0;
+        uint32_t spr = 30;
+        snt4_record_t rec;
+        while (snt4_reader_next(r4, &rec) > 0) {
+            if (rec.type == SNT4_REC_SCHEMA && rec.stream &&
+                strcmp(rec.stream->stream_type, "cpap.pld") == 0 &&
+                rec.stream->period_num_us > 0 && rec.stream->period_den > 0) {
+                uint32_t hz_x10 = (uint32_t)((10000000LL * rec.stream->period_den) /
+                                             rec.stream->period_num_us);
+                if (hz_x10 > 0) spr = (hz_x10 * 60u) / 10u;
+            } else if (rec.type == SNT4_REC_DATA_BLOCK && rec.stream &&
+                       strcmp(rec.stream->stream_type, "cpap.pld") == 0) {
+                total += rec.block.n_samples;
+            }
+        }
+        snt4_reader_close(r4);
+
+        uint32_t skip = (skip_samples > 0) ? (uint32_t)skip_samples : 0;
+        if (skip > total) skip = total;
+        uint32_t rem = total - skip;
+        if (max_samples > 0 && (uint32_t)max_samples < rem) rem = (uint32_t)max_samples;
+        uint32_t scan = (spr > 0) ? (rem / spr) * spr : 0;
+        if (scan == 0) return;
+
+        r4 = snt4_reader_open(snt_path);
+        if (!r4) return;
+        uint32_t cap = 256;
+        int16_t *buf = heap_caps_malloc(3u * cap * sizeof(int16_t),
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        while (buf && scan > 0 && !(*has_tgt && *has_ie && *has_ti) &&
+               snt4_reader_next(r4, &rec) > 0) {
+            if (rec.type != SNT4_REC_DATA_BLOCK || !rec.stream ||
+                strcmp(rec.stream->stream_type, "cpap.pld") != 0 ||
+                rec.block.n_samples == 0)
+                continue;
+            uint32_t ns = rec.block.n_samples;
+            if (skip >= ns) { skip -= ns; continue; }
+            if (ns > cap) {
+                int16_t *nb = heap_caps_realloc(buf, 3u * ns * sizeof(int16_t),
+                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (!nb) break;
+                buf = nb;
+                cap = ns;
+            }
+            int16_t *tg = buf;
+            int16_t *ie = buf + cap;
+            int16_t *ti = buf + cap * 2u;
+            void *ptrs[3] = { tg, ie, ti };
+            if (snt4_reader_decode_channels(&rec, k_opt_names, ptrs, 3) != 0) break;
+            for (uint32_t i = skip; i < ns && scan > 0; i++, scan--) {
+                if (!*has_tgt && pld_sample_is_nonzero(tg[i], SNT_MISSING, &g_pld_all_signals[7]))
+                    *has_tgt = true;
+                if (!*has_ie && pld_sample_is_nonzero(ie[i], SNT_MISSING, &g_pld_all_signals[8]))
+                    *has_ie = true;
+                if (!*has_ti && pld_sample_is_nonzero(ti[i], SNT_MISSING, &g_pld_all_signals[11]))
+                    *has_ti = true;
+                if (*has_tgt && *has_ie && *has_ti) break;
+            }
+            skip = 0;
+        }
+        free(buf);
+        snt4_reader_close(r4);
+        return;
+    }
+
     FILE *f = fopen(snt_path, "rb");
     if (!f) return;
 
@@ -117,7 +186,10 @@ generate_pld_edf(const char *session_dir, const char *session_id,
                  int skip_records, int max_records)
 {
     char snt_path[300], edf_path[350];
-    snprintf(snt_path, sizeof(snt_path), "%s/%s_pld.snt", session_dir, session_id);
+    snprintf(snt_path, sizeof(snt_path), "%s/%s_overview.snt", session_dir, session_id);
+    if (!snt4_file_is_gzip(snt_path)) {
+        snprintf(snt_path, sizeof(snt_path), "%s/%s_pld.snt", session_dir, session_id);
+    }
     snprintf(edf_path, sizeof(edf_path), "%s/%s_PLD.edf", day_dir, maskon_ts_prefix);
 
     bool has_tgt = false, has_ie = false, has_ti = false;
@@ -610,6 +682,40 @@ snt_has_therapy_pressure(const char *session_dir, const char *session_id)
     int offset = 0;
 
     snprintf(path, sizeof(path), "%s/%s_press.snt", session_dir, session_id);
+    if (snt4_file_is_gzip(path)) {
+        static const char *const k_p[1] = { "press" };
+        snt4_reader_t *r4 = snt4_reader_open(path);
+        if (!r4) return true;
+        uint32_t high = 0, cap = 512;
+        int16_t *buf = heap_caps_malloc(cap * sizeof(int16_t),
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        snt4_record_t rec;
+        bool ok = false;
+        while (buf && !ok && snt4_reader_next(r4, &rec) > 0) {
+            if (rec.type != SNT4_REC_DATA_BLOCK || !rec.stream ||
+                strcmp(rec.stream->stream_type, "cpap.press") != 0 ||
+                rec.block.n_samples == 0)
+                continue;
+            if (rec.block.n_samples > cap) {
+                int16_t *nb = heap_caps_realloc(buf, rec.block.n_samples * sizeof(int16_t),
+                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (!nb) break;
+                buf = nb;
+                cap = rec.block.n_samples;
+            }
+            void *ptrs[1] = { buf };
+            if (snt4_reader_decode_channels(&rec, k_p, ptrs, 1) != 0) break;
+            for (uint32_t i = 0; i < rec.block.n_samples; i++) {
+                if (buf[i] >= EDF_NO_THERAPY_PRESS_MIN) {
+                    if (++high >= EDF_NO_THERAPY_PRESS_SAMPLES) { ok = true; break; }
+                }
+            }
+        }
+        free(buf);
+        snt4_reader_close(r4);
+        return ok;
+    }
+
     FILE *pf = fopen(path, "rb");
     if (!pf) {
         snprintf(path, sizeof(path), "%s/%s_brp.snt", session_dir, session_id);
@@ -905,8 +1011,11 @@ esp_err_t edf_gen_generate_ex(const char *out_root,
         return ESP_FAIL;
     }
 
-    /* Path to events.snt for EVE.edf / CSL.edf generation */
-    snprintf(events_snt_path, sizeof(events_snt_path), "%s/%s_events.snt", session_dir, session_id);
+    /* Path to events source (_overview.snt for SNTv4, fallback _events.snt) */
+    snprintf(events_snt_path, sizeof(events_snt_path), "%s/%s_overview.snt", session_dir, session_id);
+    if (!snt4_file_is_gzip(events_snt_path)) {
+        snprintf(events_snt_path, sizeof(events_snt_path), "%s/%s_events.snt", session_dir, session_id);
+    }
 
     /* ── Build EDF header timestamps ──
      *
@@ -1146,17 +1255,30 @@ esp_err_t edf_gen_generate_ex(const char *out_root,
     if (!therapy_gated) {
         char brp_snt[300];
         snprintf(brp_snt, sizeof(brp_snt), "%s/%s_flow.snt", session_dir, session_id);
-        FILE *bf = fopen(brp_snt, "rb");
-        if (!bf) {
-            snprintf(brp_snt, sizeof(brp_snt), "%s/%s_brp.snt", session_dir, session_id);
-            bf = fopen(brp_snt, "rb");
-        }
         uint32_t brp_samples = 0;
-        if (bf) {
-            snt_header_t bhdr;
-            if (snt_read_header(bf, &bhdr) == ESP_OK)
-                brp_samples = bhdr.sample_count;
-            fclose(bf);
+        if (snt4_file_is_gzip(brp_snt)) {
+            snt4_reader_t *r4 = snt4_reader_open(brp_snt);
+            if (r4) {
+                snt4_record_t rec;
+                while (snt4_reader_next(r4, &rec) > 0) {
+                    if (rec.type == SNT4_REC_DATA_BLOCK && rec.stream &&
+                        strcmp(rec.stream->stream_type, "cpap.flow") == 0)
+                        brp_samples += rec.block.n_samples;
+                }
+                snt4_reader_close(r4);
+            }
+        } else {
+            FILE *bf = fopen(brp_snt, "rb");
+            if (!bf) {
+                snprintf(brp_snt, sizeof(brp_snt), "%s/%s_brp.snt", session_dir, session_id);
+                bf = fopen(brp_snt, "rb");
+            }
+            if (bf) {
+                snt_header_t bhdr;
+                if (snt_read_header(bf, &bhdr) == ESP_OK)
+                    brp_samples = bhdr.sample_count;
+                fclose(bf);
+            }
         }
         if (brp_samples < 1500 || !snt_has_therapy_pressure(session_dir, session_id)) {
             no_therapy = true;
@@ -1241,7 +1363,10 @@ esp_err_t edf_gen_generate_ex(const char *out_root,
         /* ── Generate SA2.edf (1 Hz SpO2/pulse) ── */
         if (emit_sa2) {
             char snt_path[300], edf_path[350];
-            snprintf(snt_path, sizeof(snt_path), "%s/%s_sa2.snt", session_dir, session_id);
+            snprintf(snt_path, sizeof(snt_path), "%s/%s_overview.snt", session_dir, session_id);
+            if (!snt4_file_is_gzip(snt_path)) {
+                snprintf(snt_path, sizeof(snt_path), "%s/%s_sa2.snt", session_dir, session_id);
+            }
             snprintf(edf_path, sizeof(edf_path), "%s/%s_SA2.edf", day_dir, maskon_ts_prefix);
 
             static const edf_signal_def_t sa2_sigs[] = {

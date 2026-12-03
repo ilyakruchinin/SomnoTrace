@@ -74,6 +74,8 @@
 #include "edf_import.h"
 #include "source_store.h"
 #include "snt_format.h"
+#include "snt4_reader.h"
+#include "snt4_gzip.h"
 #include "sd_storage.h"
 #include "import_spool_marker.h"
 
@@ -275,6 +277,90 @@ static bool snt_read(const char *path, snt_header_t *h, int16_t **data)
 {
     memset(h, 0, sizeof(*h));
     *data = NULL;
+
+    char alt_path[700];
+    const char *open_path = path;
+    const char *want_type = NULL;
+    uint16_t hz_x10 = 10;
+    int expected_ch = 1;
+
+    size_t pl = strlen(path);
+    if (pl > 9 && strcmp(path + pl - 9, "_flow.snt") == 0) {
+        want_type = "cpap.flow"; hz_x10 = 250; expected_ch = 1;
+    } else if (pl > 10 && strcmp(path + pl - 10, "_press.snt") == 0) {
+        want_type = "cpap.press"; hz_x10 = 250; expected_ch = 1;
+    } else if (pl > 12 && strcmp(path + pl - 12, "_flow_mm.snt") == 0) {
+        want_type = "cpap.flow_mm"; hz_x10 = 10; expected_ch = 2;
+        if (access(path, F_OK) != 0) {
+            snprintf(alt_path, sizeof(alt_path), "%.*s_overview.snt", (int)(pl - 12), path);
+            open_path = alt_path;
+        }
+    } else if (pl > 8 && strcmp(path + pl - 8, "_sa2.snt") == 0) {
+        want_type = "cpap.sa2"; hz_x10 = 10; expected_ch = 2;
+        if (access(path, F_OK) != 0) {
+            snprintf(alt_path, sizeof(alt_path), "%.*s_overview.snt", (int)(pl - 8), path);
+            open_path = alt_path;
+        }
+    } else if (pl > 8 && strcmp(path + pl - 8, "_pld.snt") == 0) {
+        want_type = "cpap.pld"; hz_x10 = 5; expected_ch = 12;
+        if (access(path, F_OK) != 0) {
+            snprintf(alt_path, sizeof(alt_path), "%.*s_overview.snt", (int)(pl - 8), path);
+            open_path = alt_path;
+        }
+    }
+
+    if (want_type && snt4_file_is_gzip(open_path)) {
+        snt4_reader_t *r = snt4_reader_open(open_path);
+        if (!r) return false;
+        const snt4_stream_info_t *si = snt4_reader_find_stream_by_type(r, want_type);
+        uint32_t total = 0;
+        int16_t *out = NULL;
+        int64_t start_ms = 0;
+        bool err = false;
+        snt4_record_t rec;
+        while (snt4_reader_next(r, &rec) > 0) {
+            if (rec.type == SNT4_REC_SCHEMA && rec.stream &&
+                strcmp(rec.stream->stream_type, want_type) == 0) {
+                si = rec.stream;
+            }
+            if (rec.type != SNT4_REC_DATA_BLOCK || !rec.stream ||
+                strcmp(rec.stream->stream_type, want_type) != 0)
+                continue;
+            if (start_ms == 0 && rec.block.start_epoch_us > 0)
+                start_ms = rec.block.start_epoch_us / 1000LL;
+            uint32_t ns = rec.block.n_samples;
+            if (ns == 0) continue;
+            int nch = rec.stream->n_channels;
+            int16_t *tmp = malloc((size_t)nch * ns * sizeof(int16_t));
+            int16_t *grown = realloc(out, ((size_t)total + ns) * nch * sizeof(int16_t) + 2);
+            if (!tmp || !grown) { free(tmp); free(grown); err = true; break; }
+            out = grown;
+            void *ptrs[SNT4_MAX_CHANNELS];
+            for (int c = 0; c < nch; c++) ptrs[c] = tmp + (size_t)c * ns;
+            if (snt4_reader_decode_all(&rec, ptrs, nch) != 0) {
+                free(tmp); err = true; break;
+            }
+            for (uint32_t i = 0; i < ns; i++)
+                for (int c = 0; c < nch; c++)
+                    out[((size_t)total + i) * nch + c] = ((const int16_t *)ptrs[c])[i];
+            total += ns;
+            free(tmp);
+        }
+        if (snt4_reader_had_error(r)) err = true;
+        int final_ch = si ? si->n_channels : expected_ch;
+        snt4_reader_close(r);
+        if (err) { free(out); return false; }
+        h->magic = SNT_MAGIC;
+        h->version = SNT_VERSION;
+        h->n_channels = (uint8_t)final_ch;
+        h->sample_bytes = 2;
+        h->sample_hz_x10 = hz_x10;
+        h->start_epoch_ms = start_ms;
+        h->sample_count = total;
+        *data = out;
+        return true;
+    }
+
     FILE *f = fopen(path, "rb");
     if (!f) return false;
     if (fread(h, 1, sizeof(*h), f) != sizeof(*h)) { fclose(f); return false; }
@@ -290,6 +376,39 @@ static bool snt_read(const char *path, snt_header_t *h, int16_t **data)
     }
     fclose(f);
     return true;
+}
+
+static char *read_events_text(const char *events_path)
+{
+    char *t = read_text(events_path);
+    if (t) return t;
+    size_t pl = strlen(events_path);
+    if (pl <= 11 || strcmp(events_path + pl - 11, "_events.snt") != 0) return NULL;
+    char ov[700];
+    snprintf(ov, sizeof(ov), "%.*s_overview.snt", (int)(pl - 11), events_path);
+    if (!snt4_file_is_gzip(ov)) return NULL;
+    snt4_reader_t *r = snt4_reader_open(ov);
+    if (!r) return NULL;
+    size_t len = 0, cap = 4096;
+    char *buf = malloc(cap);
+    if (!buf) { snt4_reader_close(r); return NULL; }
+    buf[0] = '\0';
+    snt4_record_t rec;
+    while (snt4_reader_next(r, &rec) > 0) {
+        if (rec.type != SNT4_REC_EVENT_BLOCK || !rec.payload || rec.payload_len == 0)
+            continue;
+        while (len + rec.payload_len + 2 > cap) {
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) { free(buf); snt4_reader_close(r); return NULL; }
+            buf = nb;
+        }
+        memcpy(buf + len, rec.payload, rec.payload_len);
+        len += rec.payload_len;
+        buf[len] = '\0';
+    }
+    snt4_reader_close(r);
+    return buf;
 }
 
 /* cJSON_Parse(NULL input) would crash — read+parse+free in one helper. */
@@ -620,7 +739,7 @@ static void phase_a(void)
 
     /* events.snt — synthetic therapy + mask window + 2 respiratory + 2 CSR */
     snprintf(p, sizeof(p), "%s/%s/%s_events.snt", SD_STREAMS_DIR, DAY, id);
-    char *ev = read_text(p);
+    char *ev = read_events_text(p);
     CHECK(ev != NULL, "events.snt readable");
     if (ev) {
         CHECK(strstr(ev, "\"TherapyStart\""), "TherapyStart present");
@@ -793,7 +912,7 @@ static void phase_d(void)
 
     snprintf(p, sizeof(p), "%s/%s/20240115_221000_events.snt",
              SD_STREAMS_DIR, DAY);
-    char *ev = read_text(p);
+    char *ev = read_events_text(p);
     CHECK(ev != NULL, "events readable");
     if (ev) {
         CHECK(strstr(ev, "\"ObstructiveApneaEnd\""), "OSA");
@@ -803,9 +922,9 @@ static void phase_d(void)
         CHECK(strstr(ev, "\"ApneaEnd\""), "unclassified→Apnea");
         CHECK(!strstr(ev, "Recording starts"), "Recording starts skipped");
         CHECK(!strstr(ev, "RubbishLabel"), "unknown label skipped");
-        /* RERA+Arousal both map to ReraEnd — count occurrences */
+        /* RERA+Arousal both map to ReraEnd — count event occurrences */
         int n = 0;
-        for (char *q = ev; (q = strstr(q, "\"ReraEnd\"")); q++) n++;
+        for (char *q = ev; (q = strstr(q, "\"event\":\"ReraEnd\"")); q++) n++;
         CHECK(n == 2, "two ReraEnd events");
         free(ev);
     }
@@ -1896,7 +2015,7 @@ static void phase_l(void)
     CHECK(t.files_consumed == 2, "EVE + CSL consumed");
 
     snprintf(p, sizeof(p), "%s/%s/20240115_221000_events.snt", SD_STREAMS_DIR, DAY);
-    char *ev = read_text(p);
+    char *ev = read_events_text(p);
     CHECK(ev != NULL, "events readable");
     if (ev) {
         CHECK(strstr(ev, "\"HypopneaEnd\""), "0.00-duration EVE: hypopnea kept");
@@ -3078,7 +3197,7 @@ static void phase_incremental_sources(void)
     edf_import_ctx_destroy(c);
     snprintf(path, sizeof(path), "%s/%s/20240115_221000_events.snt",
              SD_STREAMS_DIR, DAY);
-    char *late_csl_events = read_text(path);
+    char *late_csl_events = read_events_text(path);
     CHECK(t.sessions_imported == 1 && late_csl_events &&
           strstr(late_csl_events, "ObstructiveApneaEnd") &&
           strstr(late_csl_events, "CsrStart"),
@@ -3345,7 +3464,7 @@ static void phase_incremental_sources(void)
     edf_import_ctx_destroy(c);
     snprintf(path, sizeof(path), "%s/%s/20240115_221000_events.snt",
              SD_STREAMS_DIR, DAY);
-    char *events = read_text(path);
+    char *events = read_events_text(path);
     CHECK(t.sessions_imported == 1 && events &&
           strstr(events, "CentralApneaEnd") && strstr(events, "CsrStart"),
           "updated EVE adds events without losing existing CSL");
@@ -3362,7 +3481,7 @@ static void phase_incremental_sources(void)
           "annotation rewrite removing an existing event is retained");
     snprintf(path, sizeof(path), "%s/%s/20240115_221000_events.snt",
              SD_STREAMS_DIR, DAY);
-    events = read_text(path);
+    events = read_events_text(path);
     CHECK(events && strstr(events, "ObstructiveApneaEnd") &&
           strstr(events, "CentralApneaEnd") && strstr(events, "CsrStart"),
           "conflicting annotation rewrite leaves previous events intact");
@@ -3822,7 +3941,7 @@ static void phase_grouping_arrival_safety(void)
     char events_path[700];
     snprintf(events_path, sizeof(events_path), "%s/%s/%s_events.snt",
              SD_STREAMS_DIR, DAY, a0);
-    char *events = read_text(events_path);
+    char *events = read_events_text(events_path);
     m = parse_json_file(manifest);
     const cJSON *hashes = cJSON_GetObjectItemCaseSensitive(m, "import_sha256");
     CHECK(t.sessions_imported == 1 && events && strstr(events, "ObstructiveApneaEnd") &&
@@ -4195,12 +4314,17 @@ static void phase_as10_timestamp_skew(void)
     cJSON_Delete(m);
     snprintf(p0, sizeof(p0), "%s/%s/20240115_221000_flow.snt", SD_STREAMS_DIR, DAY);
     CHECK(file_exists(p0), "AS10 flow.snt written");
-    snprintf(p0, sizeof(p0), "%s/%s/20240115_221000_pld.snt", SD_STREAMS_DIR, DAY);
-    CHECK(file_exists(p0), "AS10 pld.snt written");
-    snprintf(p0, sizeof(p0), "%s/%s/20240115_221000_sa2.snt", SD_STREAMS_DIR, DAY);
-    CHECK(file_exists(p0), "AS10 sa2.snt written");
+    snprintf(p0, sizeof(p0), "%s/%s/20240115_221000_overview.snt", SD_STREAMS_DIR, DAY);
+    CHECK(file_exists(p0), "AS10 overview.snt written");
+    {
+        snt_header_t h; int16_t *d = NULL;
+        snprintf(p0, sizeof(p0), "%s/%s/20240115_221000_pld.snt", SD_STREAMS_DIR, DAY);
+        CHECK(snt_read(p0, &h, &d), "AS10 pld stream written"); free(d);
+        snprintf(p0, sizeof(p0), "%s/%s/20240115_221000_sa2.snt", SD_STREAMS_DIR, DAY);
+        CHECK(snt_read(p0, &h, &d), "AS10 sa2 stream written"); free(d);
+    }
     snprintf(p0, sizeof(p0), "%s/%s/20240115_221000_events.snt", SD_STREAMS_DIR, DAY);
-    CHECK(file_exists(p0), "AS10 events.snt written");
+    { char *ev = read_events_text(p0); CHECK(ev != NULL, "AS10 events written"); free(ev); }
 
     /* 2. Header skew > IMP_HDR_SKEW_MS (+6s) is still rejected:
      *    staggered ann+wave defers in association, wave+pld cluster defers identity. */
@@ -4389,7 +4513,7 @@ static void phase_aborted_stub_and_bounce(void)
         cJSON_Delete(m);
         snprintf(p0, sizeof(p0), "%s/%s/20240115_221002_events.snt",
                  SD_STREAMS_DIR, DAY);
-        char *ev = read_text(p0);
+        char *ev = read_events_text(p0);
         CHECK(ev && strstr(ev, "ObstructiveApneaEnd"),
               "real session preserves respiratory events");
         free(ev);

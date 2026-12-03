@@ -40,6 +40,8 @@
 #include "cJSON.h"
 
 #include "snt_format.h"
+#include "snt4_reader.h"
+#include "snt4_gzip.h"
 #include "edf_data_dict.h"
 #include "as11_time.h"
 #include "sd_storage.h"

@@ -1121,6 +1121,58 @@ typedef struct {
  * as11_time_parse_iso8601_ms() and shifted by that session's own measured drift.
  * MaskOn/MaskOff are preferred; TherapyStart/TherapyStop are the fallback for
  * very short sessions where the AS11 emits no mask events. */
+static void sum_parse_mask_item(const cJSON *ev, int64_t noon_epoch_ms,
+                                int64_t session_drift_ms,
+                                int *on_min, int *n_on, int *off_min, int *n_off,
+                                int *ts_start_min, int *ts_stop_min)
+{
+    cJSON *label = cJSON_GetObjectItem(ev, "event");
+    cJSON *rt = cJSON_GetObjectItem(ev, "reportTime");
+    if (!label || !cJSON_IsString(label)) return;
+    if (!rt || !cJSON_IsString(rt)) return;
+
+    int64_t as11_ms = as11_time_parse_iso8601_ms(rt->valuestring);
+    if (as11_ms <= 0) return;
+    int64_t ntp_ms = as11_ms + session_drift_ms;
+    int min_from_noon = (int)((ntp_ms - noon_epoch_ms) / 60000);
+
+    const char *l = label->valuestring;
+    if (strcmp(l, "MaskOn") == 0) {
+        if (*n_on < 20) on_min[(*n_on)++] = min_from_noon;
+    } else if (strcmp(l, "MaskOff") == 0) {
+        if (*n_off < 20) off_min[(*n_off)++] = min_from_noon;
+    } else if (strcmp(l, "TherapyStart") == 0) {
+        if (*ts_start_min < 0) *ts_start_min = min_from_noon;
+    } else if (strcmp(l, "TherapyStop") == 0) {
+        *ts_stop_min = min_from_noon;
+    }
+}
+
+static void sum_parse_mask_msg(const cJSON *msg, int64_t noon_epoch_ms,
+                               int64_t session_drift_ms,
+                               int *on_min, int *n_on, int *off_min, int *n_off,
+                               int *ts_start_min, int *ts_stop_min)
+{
+    cJSON *data = cJSON_GetObjectItem(msg, "data");
+    if (data && cJSON_IsObject(data)) {
+        sum_parse_mask_item(data, noon_epoch_ms, session_drift_ms,
+                            on_min, n_on, off_min, n_off, ts_start_min, ts_stop_min);
+        return;
+    }
+    cJSON *params = cJSON_GetObjectItem(msg, "params");
+    cJSON *events = params ? cJSON_GetObjectItem(params, "events") : NULL;
+    if (events && cJSON_IsArray(events)) {
+        int n = cJSON_GetArraySize(events);
+        for (int i = 0; i < n; i++) {
+            cJSON *ev = cJSON_GetArrayItem(events, i);
+            if (ev) {
+                sum_parse_mask_item(ev, noon_epoch_ms, session_drift_ms,
+                                    on_min, n_on, off_min, n_off, ts_start_min, ts_stop_min);
+            }
+        }
+    }
+}
+
 static int collect_session_mask_pairs(const char *session_dir,
                                      const char *session_id,
                                      int64_t noon_epoch_ms,
@@ -1131,52 +1183,68 @@ static int collect_session_mask_pairs(const char *session_dir,
 {
     if (max_out <= 0) return 0;
 
-    char events_path[400];
-    snprintf(events_path, sizeof(events_path), "%s/%s_events.snt",
-             session_dir, session_id);
+    char ov_path[400], events_path[400];
+    snprintf(ov_path, sizeof(ov_path), "%s/%s_overview.snt", session_dir, session_id);
+    snprintf(events_path, sizeof(events_path), "%s/%s_events.snt", session_dir, session_id);
 
     int n_on = 0, n_off = 0;
     int on_min[20], off_min[20];
     int ts_start_min = -1, ts_stop_min = -1;
 
-    FILE *ef = fopen(events_path, "r");
-    if (ef) {
-        char line[640];
-        while (fgets(line, sizeof(line), ef)) {
-            cJSON *msg = cJSON_Parse(line);
-            if (!msg) continue;
-            cJSON *params = cJSON_GetObjectItem(msg, "params");
-            cJSON *events = params ? cJSON_GetObjectItem(params, "events") : NULL;
-            if (events && cJSON_IsArray(events)) {
-                int n = cJSON_GetArraySize(events);
-                for (int i = 0; i < n; i++) {
-                    cJSON *ev = cJSON_GetArrayItem(events, i);
-                    if (!ev) continue;
-                    cJSON *label = cJSON_GetObjectItem(ev, "event");
-                    cJSON *rt = cJSON_GetObjectItem(ev, "reportTime");
-                    if (!label || !cJSON_IsString(label)) continue;
-                    if (!rt || !cJSON_IsString(rt)) continue;
-
-                    int64_t as11_ms = as11_time_parse_iso8601_ms(rt->valuestring);
-                    if (as11_ms <= 0) continue;
-                    int64_t ntp_ms = as11_ms + session_drift_ms;
-                    int min_from_noon = (int)((ntp_ms - noon_epoch_ms) / 60000);
-
-                    const char *l = label->valuestring;
-                    if (strcmp(l, "MaskOn") == 0) {
-                        if (n_on < 20) on_min[n_on++] = min_from_noon;
-                    } else if (strcmp(l, "MaskOff") == 0) {
-                        if (n_off < 20) off_min[n_off++] = min_from_noon;
-                    } else if (strcmp(l, "TherapyStart") == 0) {
-                        if (ts_start_min < 0) ts_start_min = min_from_noon;
-                    } else if (strcmp(l, "TherapyStop") == 0) {
-                        ts_stop_min = min_from_noon;
+    if (snt4_file_is_gzip(ov_path)) {
+        snt4_reader_t *r4 = snt4_reader_open(ov_path);
+        if (r4) {
+            char *line = heap_caps_malloc(1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            size_t lcap = 1024;
+            snt4_record_t rec;
+            while (line && snt4_reader_next(r4, &rec) > 0) {
+                if (rec.type != SNT4_REC_EVENT_BLOCK || !rec.payload || rec.payload_len == 0)
+                    continue;
+                const char *p = (const char *)rec.payload;
+                const char *end = p + rec.payload_len;
+                while (p < end) {
+                    const char *nl = memchr(p, '\n', (size_t)(end - p));
+                    size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+                    if (llen > 0) {
+                        if (llen + 1u > lcap) {
+                            char *nb = heap_caps_realloc(line, llen + 1u,
+                                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                            if (!nb) break;
+                            line = nb;
+                            lcap = llen + 1u;
+                        }
+                        memcpy(line, p, llen);
+                        line[llen] = '\0';
+                        cJSON *msg = cJSON_Parse(line);
+                        if (msg) {
+                            sum_parse_mask_msg(msg, noon_epoch_ms, session_drift_ms,
+                                               on_min, &n_on, off_min, &n_off,
+                                               &ts_start_min, &ts_stop_min);
+                            cJSON_Delete(msg);
+                        }
                     }
+                    p = nl ? (nl + 1) : end;
                 }
             }
-            cJSON_Delete(msg);
+            free(line);
+            snt4_reader_close(r4);
         }
-        fclose(ef);
+    } else {
+        FILE *ef = fopen(events_path, "r");
+        if (ef) {
+            char *line = heap_caps_malloc(640, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            while (line && fgets(line, 640, ef)) {
+                cJSON *msg = cJSON_Parse(line);
+                if (msg) {
+                    sum_parse_mask_msg(msg, noon_epoch_ms, session_drift_ms,
+                                       on_min, &n_on, off_min, &n_off,
+                                       &ts_start_min, &ts_stop_min);
+                    cJSON_Delete(msg);
+                }
+            }
+            free(line);
+            fclose(ef);
+        }
     }
 
     /* Fall back to therapy events, then to the session's own span, so a

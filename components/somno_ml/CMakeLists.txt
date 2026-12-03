@@ -16,7 +16,7 @@ if(EXISTS "${_sst_model}" AND EXISTS "${_sst_ka}" AND EXISTS "${_sst_kb}")
              "somno_ml_model.c" "somno_ml_features.c" "somno_stage_csv.c"
         INCLUDE_DIRS "include"
         PRIV_INCLUDE_DIRS "."
-        REQUIRES mbedtls fatfs json esp_timer
+        REQUIRES mbedtls fatfs json esp_timer snt4
         EMBED_FILES "model.enc")
 
     # The blob must decrypt before any flash-writing task runs (flash-cache

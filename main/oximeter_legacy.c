@@ -36,6 +36,7 @@
 #include "nvs_writer.h"
 #include "oximetry_canonical.h"
 #include "ppg_writer.h"
+#include "snt4_gzip.h"
 #include "time_sync.h"
 #include "upload_sched.h"
 #include "log_stream.h"
@@ -1614,6 +1615,8 @@ static void legacy_live_write_active_marker(const legacy_live_rec_t *rec)
     if (!obj) return;
     cJSON_AddStringToObject(obj, "device_id", s_serial);
     cJSON_AddStringToObject(obj, "recording_id", rec->recording_id);
+    if (rec->raw_path[0])
+        cJSON_AddStringToObject(obj, "raw_path", rec->raw_path);
     cJSON_AddStringToObject(obj, "metrics_path", rec->metrics_path);
     cJSON_AddNumberToObject(obj, "start_utc_ms", (double)rec->start_utc_ms);
     char *txt = cJSON_PrintUnformatted(obj);
@@ -1669,8 +1672,16 @@ static void legacy_live_recover_orphan_on_boot(void)
     if (obj) {
         cJSON *dev = cJSON_GetObjectItemCaseSensitive(obj, "device_id");
         cJSON *rid = cJSON_GetObjectItemCaseSensitive(obj, "recording_id");
+        cJSON *rpath = cJSON_GetObjectItemCaseSensitive(obj, "raw_path");
         cJSON *mpath = cJSON_GetObjectItemCaseSensitive(obj, "metrics_path");
         cJSON *stms = cJSON_GetObjectItemCaseSensitive(obj, "start_utc_ms");
+        if (cJSON_IsString(rpath) && rpath->valuestring[0]) {
+            uint64_t trimmed = 0;
+            if (snt4_truncate_torn_tail(rpath->valuestring, &trimmed) == 0 && trimmed > 0) {
+                ESP_LOGW(TAG, "live PPG boot recovery trimmed %llu torn bytes from %s",
+                         (unsigned long long)trimmed, rpath->valuestring);
+            }
+        }
         if (cJSON_IsString(dev) && dev->valuestring[0] &&
             cJSON_IsString(rid) && rid->valuestring[0] &&
             cJSON_IsString(mpath) && mpath->valuestring[0] &&
@@ -1792,7 +1803,7 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
     snprintf(day_dir, sizeof(day_dir), "%s/%s", SD_PPG_DIR, day);
     mkdir(day_dir, 0775);
 
-    snprintf(rec->raw_path, sizeof(rec->raw_path), "%s/raw_ppg_%s.ppg.gz", day_dir, rec->recording_id);
+    snprintf(rec->raw_path, sizeof(rec->raw_path), "%s/raw_ppg_%s.snt", day_dir, rec->recording_id);
     snprintf(rec->metrics_path, sizeof(rec->metrics_path), "%s/metrics_%s.csv", day_dir, rec->recording_id);
 
     if (ppg_writer_open(s_ppg_writer, rec->raw_path, false,

@@ -493,9 +493,13 @@ static upload_result_t ps_day_end(const char *day, bool any_uploaded)
     }
     closedir(d);
 
-    static const char *const k_suffixes[] = {
+    static const char *const k_suffixes_v4[] = {
+        "_overview.snt",
         "_flow.snt",
-        "_press.snt",
+        "_session.json",
+    };
+    static const char *const k_suffixes_v2[] = {
+        "_flow.snt",
         "_flow_mm.snt",
         "_pld.snt",
         "_sa2.snt",
@@ -523,8 +527,16 @@ static upload_result_t ps_day_end(const char *day, bool any_uploaded)
         const char *name_ptrs[PS_MAX_FILES];
         int nf = 0;
 
-        for (size_t fi = 0; fi < sizeof(k_suffixes) / sizeof(k_suffixes[0]) && nf < PS_MAX_FILES; fi++) {
-            snprintf(names[nf], sizeof(names[nf]), "%s%s", sids[si], k_suffixes[fi]);
+        char ov_path[384];
+        snprintf(ov_path, sizeof(ov_path), "%s/%s_overview.snt", day_dir, sids[si]);
+        struct stat ov_st;
+        bool is_v4 = (stat(ov_path, &ov_st) == 0 && S_ISREG(ov_st.st_mode) && ov_st.st_size > 0);
+        const char *const *sfx_list = is_v4 ? k_suffixes_v4 : k_suffixes_v2;
+        size_t n_sfx = is_v4 ? (sizeof(k_suffixes_v4) / sizeof(k_suffixes_v4[0]))
+                             : (sizeof(k_suffixes_v2) / sizeof(k_suffixes_v2[0]));
+
+        for (size_t fi = 0; fi < n_sfx && nf < PS_MAX_FILES; fi++) {
+            snprintf(names[nf], sizeof(names[nf]), "%s%s", sids[si], sfx_list[fi]);
             snprintf(paths[nf], sizeof(paths[nf]), "%s/%s", day_dir, names[nf]);
             struct stat fst;
             if (stat(paths[nf], &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size > 0) {
@@ -558,7 +570,7 @@ static upload_result_t ps_ox_day_end(const char *day, bool any_uploaded)
 
 static upload_result_t ps_put_oximetry(const upload_ox_ref_t *ref)
 {
-    if (!ref || !ref->has_ppg || !ref->ppg_path[0]) {
+    if (!ref) {
         return UPLOAD_ERR_UNIT_REJECTED;
     }
 
@@ -571,15 +583,30 @@ static upload_result_t ps_put_oximetry(const upload_ox_ref_t *ref)
         return UPLOAD_ERR_UNIT_REJECTED;
     }
 
+    const char *paths[2] = { vitals_path, NULL };
+    const char *names[2] = { "vitals.snt", NULL };
+    int nf = 1;
     char ppg_name[96];
-    snprintf(ppg_name, sizeof(ppg_name), "raw_ppg_%s.ppg.gz", ref->recording_id);
+    if (ref->has_ppg && ref->ppg_path[0]) {
+        struct stat pst;
+        if (stat(ref->ppg_path, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size > 0) {
+            const char *bn = strrchr(ref->ppg_path, '/');
+            strlcpy(ppg_name, bn ? (bn + 1) : ref->ppg_path, sizeof(ppg_name));
+            paths[nf] = ref->ppg_path;
+            names[nf] = ppg_name;
+            nf++;
+        }
+    }
 
-    const char *paths[2] = { vitals_path, ref->ppg_path };
-    const char *names[2] = { "vitals.snt", ppg_name };
+    const char *unit_type = (nf == 2) ? "ppg" : "ox";
     char unit_id[96];
-    snprintf(unit_id, sizeof(unit_id), "raw_ppg_%s", ref->recording_id);
+    if (nf == 2) {
+        snprintf(unit_id, sizeof(unit_id), "raw_ppg_%s", ref->recording_id);
+    } else {
+        strlcpy(unit_id, ref->recording_id, sizeof(unit_id));
+    }
 
-    return ps_upload_unit("ppg", ref->day, unit_id, NULL, paths, names, 2);
+    return ps_upload_unit(unit_type, ref->day, unit_id, NULL, paths, names, nf);
 }
 
 static void ps_session_end(void)
@@ -655,7 +682,7 @@ const upload_backend_t projects_backend = {
     .label          = "Project S",
     .bundle_only_ok = false,
     .supports_ox    = true,
-    .ox_ppg_only    = true,
+    .ox_ppg_only    = false,
     .supports_stage = false,
     .stage_fmt      = UPLOAD_STAGE_FMT_CSV,
     .is_configured  = ps_is_configured,

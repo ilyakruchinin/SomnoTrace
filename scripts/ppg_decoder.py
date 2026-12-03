@@ -283,9 +283,127 @@ def iter_ppg_gz_members(data: bytes, strict: bool = False) -> tuple[list[bytes],
     return members, False
 
 
+def _decode_snt4_plane(buf: bytes, pos: int, enc: int, dtype: str, n: int) -> tuple[list[int], int]:
+    width_map = {"i8": (1, True), "u8": (1, False), "i16": (2, True), "u16": (2, False), "i32": (4, True), "u32": (4, False)}
+    w, signed = width_map[dtype]
+    bits = w * 8
+    mask = (1 << bits) - 1
+    sbit = 1 << (bits - 1)
+    fmt = {1: ("<b" if signed else "<B"), 2: ("<h" if signed else "<H"), 4: ("<i" if signed else "<I")}[w]
+    def to_signed(u: int) -> int:
+        return (u - (1 << bits)) if (signed and (u & sbit)) else u
+    def unzz(zz: int) -> int:
+        return ((zz >> 1) ^ (mask if (zz & 1) else 0)) & mask
+    def read_leb(p: int) -> tuple[int, int]:
+        val = 0
+        for shift in range(0, bits + 14, 7):
+            if p >= len(buf):
+                raise ValueError("Truncated varint in SNT4 plane")
+            b = buf[p]; p += 1
+            val |= (b & 0x7F) << shift
+            if (b & 0x80) == 0:
+                return val & mask, p
+        raise ValueError("Unterminated varint in SNT4 plane")
+
+    if n == 0:
+        return [], pos
+    if enc == 0:
+        need = w * n
+        if pos + need > len(buf):
+            raise ValueError("Truncated RAW plane in SNT4")
+        vals = [struct.unpack_from(fmt, buf, pos + i * w)[0] for i in range(n)]
+        return vals, pos + need
+    if pos + w > len(buf):
+        raise ValueError("Truncated seed in SNT4 plane")
+    prev = int.from_bytes(buf[pos : pos + w], "little")
+    pos += w
+    out = [to_signed(prev)]
+    if enc == 2:
+        rem = n - 1
+        if pos + w * rem > len(buf):
+            raise ValueError("Truncated shuffle plane in SNT4")
+        for i in range(rem):
+            zz = 0
+            for b in range(w):
+                zz |= buf[pos + b * rem + i] << (8 * b)
+            prev = (prev + unzz(zz)) & mask
+            out.append(to_signed(prev))
+        return out, pos + w * rem
+    prev_d1 = 0
+    for i in range(1, n):
+        zz, pos = read_leb(pos)
+        d = unzz(zz)
+        d1 = (prev_d1 + d) & mask if (enc == 3 and i >= 2) else d
+        prev_d1 = d1
+        prev = (prev + d1) & mask
+        out.append(to_signed(prev))
+    return out, pos
+
+
+def _decode_snt4_members(members: list[bytes], strict: bool, truncated: bool) -> tuple[list[PpgChunk], list[AccChunk], bool]:
+    raw_stream = b"".join(members)
+    if len(raw_stream) < 8 or raw_stream[:4] != b"SNT4":
+        raise ValueError("Missing SNT4 preamble")
+    pos = 8
+    schemas: dict[int, dict] = {}
+    ppg_chunks: list[PpgChunk] = []
+    acc_chunks: list[AccChunk] = []
+    ppg_idx = 0
+    acc_idx = 0
+    while pos + 8 <= len(raw_stream):
+        rtype, rflags, sid, plen = struct.unpack_from("<BBHI", raw_stream, pos)
+        pos += 8
+        if pos + plen > len(raw_stream):
+            if strict:
+                raise ValueError("Truncated SNT4 TLV payload")
+            return ppg_chunks, acc_chunks, True
+        payload = raw_stream[pos : pos + plen]
+        pos += plen
+        if rtype == 0x01:
+            schema = json.loads(payload.decode("utf-8"))
+            schemas[sid] = schema
+        elif rtype == 0x02:
+            schema = schemas.get(sid)
+            if not schema:
+                continue
+            start_us, dur_us, n_samples, bflags, blk_enc, _ = struct.unpack_from("<qQIHBB", payload, 0)
+            bpos = 24
+            planes: dict[str, list[int]] = {}
+            for ch in schema.get("channels", []):
+                enc = ch.get("encoding")
+                if enc is None:
+                    enc = blk_enc
+                vals, bpos = _decode_snt4_plane(payload, bpos, int(enc), ch["dtype"], n_samples)
+                planes[ch["name"]] = vals
+            stype = schema.get("stream_type")
+            per = schema.get("period_us", [20000, 3])
+            hz_x10 = int(round((10_000_000 * per[1]) / per[0])) if per[0] else 1500
+            if stype == "ppg.raw":
+                f_val = bflags
+                if schema.get("source") == "wellue_gen1":
+                    f_val |= PPG_FLAG_GEN1_OXY
+                ppg_chunks.append(PpgChunk(
+                    chunk_idx=ppg_idx, version=1, codec=blk_enc, flags=f_val,
+                    start_epoch_us=start_us, duration_us=dur_us, nominal_hz_x10=hz_x10,
+                    ch1=planes.get("ir_raw", []), ch2=planes.get("red_raw", []),
+                    sample_flags=planes.get("sample_flags", [0] * n_samples),
+                ))
+                ppg_idx += 1
+            elif stype == "imu.acc":
+                acc_chunks.append(AccChunk(
+                    chunk_idx=acc_idx, version=1, codec=blk_enc, flags=bflags,
+                    start_epoch_us=start_us, duration_us=dur_us, nominal_hz_x10=hz_x10,
+                    ax=planes.get("ax", []), ay=planes.get("ay", []), az=planes.get("az", []),
+                ))
+                acc_idx += 1
+    return ppg_chunks, acc_chunks, truncated
+
+
 def decode_ppg_gz_stream(data: bytes, strict: bool = False) -> tuple[list[PpgChunk], list[AccChunk], bool]:
-    """Decode all intact PPG1 and ACC1 chunks from .ppg.gz file bytes."""
+    """Decode all intact SNTv4 or legacy PPG1/ACC1 chunks from stream bytes."""
     members, truncated = iter_ppg_gz_members(data, strict=strict)
+    if members and members[0][:4] == b"SNT4":
+        return _decode_snt4_members(members, strict=strict, truncated=truncated)
     ppg_chunks: list[PpgChunk] = []
     acc_chunks: list[AccChunk] = []
     ppg_idx = 0

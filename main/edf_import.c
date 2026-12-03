@@ -58,6 +58,9 @@
 #include "cJSON.h"
 #include "sd_storage.h"
 #include "snt_format.h"
+#include "snt4_writer.h"
+#include "snt4_reader.h"
+#include "snt4_gzip.h"
 #include "as11_time.h"
 #include "settings_provenance.h"
 #include "source_store.h"
@@ -558,79 +561,164 @@ static bool imp_classify(const char *dir_path, const char *name, imp_file_t *out
     return true;
 }
 
-/* ── SNT stream writers (staging .part → rename on commit) ──────────── */
+/* ── SNTv4 stream writers (staging .part / .stg → rename on commit) ─── */
+
+#define IMP_SNT4_BATCH 250u
+
+static const char *const IMP_PLD_NAMES[12] = {
+    "mask_press", "therapy_press", "epr_press", "leak",
+    "resp_rate", "tid_vol", "min_vent", "tgt_vent",
+    "ie_ratio", "snore", "flow_lim", "insp_time",
+};
+
+static const char *const IMP_PLD_UNITS_V4[12] = {
+    "cmH2O", "cmH2O", "cmH2O", "L/min", "bpm", "L",
+    "L/min", "L/min", "%", "index", "index", "s",
+};
 
 typedef struct {
-    FILE         *f;
-    char          tmp_path[330];
-    char          final_path[330];
-    snt_header_t  hdr;
-    uint32_t      written;
-} snt_w_t;
+    snt4_writer_t       *w4;
+    char                 tmp_path[340];
+    char                 final_path[330];
+    uint16_t             stream_id;
+    uint32_t             period_us;
+    uint8_t              n_ch;
+    int64_t              next_start_us;
+    uint32_t             written;
+    snt4_channel_desc_t  ch_descs[12];
+    int16_t             *backing;
+    uint32_t             fill;
+} imp_snt4_w_t;
 
-static esp_err_t snt_w_open(snt_w_t *w, const char *final_path,
-                            uint8_t n_channels, uint16_t hz_x10, uint8_t tier,
-                            int64_t start_epoch_ms)
+static esp_err_t imp_snt4_open(imp_snt4_w_t *w, const char *final_path,
+                               const char *ext_suffix, const char *stream_type,
+                               uint32_t period_us, uint8_t n_ch,
+                               const char *const *ch_names,
+                               const char *const *ch_units,
+                               const char *const *ch_scales,
+                               int64_t start_epoch_ms)
 {
     memset(w, 0, sizeof(*w));
+    if (n_ch == 0 || n_ch > 12) return ESP_ERR_INVALID_ARG;
     snprintf(w->final_path, sizeof(w->final_path), "%s", final_path);
-    snprintf(w->tmp_path, sizeof(w->tmp_path), "%s.part", final_path);
-    w->f = fopen(w->tmp_path, "wb");
-    if (!w->f) {
+    snprintf(w->tmp_path, sizeof(w->tmp_path), "%s%s", final_path, ext_suffix);
+
+    w->backing = imp_malloc((size_t)n_ch * IMP_SNT4_BATCH * sizeof(int16_t));
+    if (!w->backing) return ESP_ERR_NO_MEM;
+
+    w->w4 = snt4_writer_open(w->tmp_path, false);
+    if (!w->w4) {
+        free(w->backing);
+        w->backing = NULL;
         ESP_LOGE(TAG, "import: cannot create %s: %s", w->tmp_path, strerror(errno));
         return ESP_FAIL;
     }
-    w->hdr = (snt_header_t){
-        .magic = SNT_MAGIC, .version = SNT_VERSION, .tier = tier,
-        .n_channels = n_channels, .sample_bytes = 2,
-        .sample_hz_x10 = hz_x10, .reserved = 0,
-        .start_epoch_ms = start_epoch_ms,
-        .sample_count = 0, .reserved2 = 0,
-    };
-    if (fwrite(&w->hdr, 1, sizeof(w->hdr), w->f) != sizeof(w->hdr)) {
-        fclose(w->f);
+
+    w->stream_id = 1u;
+    w->period_us = period_us;
+    w->n_ch = n_ch;
+    w->next_start_us = start_epoch_ms * 1000LL;
+
+    char *schema = imp_malloc(2048);
+    if (!schema) {
+        snt4_writer_close(w->w4);
+        w->w4 = NULL;
+        free(w->backing);
+        w->backing = NULL;
+        unlink(w->tmp_path);
+        return ESP_ERR_NO_MEM;
+    }
+
+    int pos = snprintf(schema, 2048,
+                       "{\"stream_type\":\"%s\",\"source\":\"edf_import\",\"kind\":\"periodic\","
+                       "\"period_us\":[%u,1],\"default_encoding\":1,\"channels\":[",
+                       stream_type, (unsigned)period_us);
+    for (uint8_t c = 0; c < n_ch && pos > 0 && pos < 1900; c++) {
+        snprintf(w->ch_descs[c].name, sizeof(w->ch_descs[c].name), "%s", ch_names[c]);
+        w->ch_descs[c].dtype = SNT4_DTYPE_I16;
+        w->ch_descs[c].encoding_override = -1;
+        pos += snprintf(schema + pos, (size_t)(2048 - pos),
+                        "%s{\"name\":\"%s\",\"unit\":\"%s\",\"dtype\":\"i16\",\"scale\":%s,\"missing\":-32768}",
+                        c ? "," : "", ch_names[c], ch_units[c], ch_scales[c]);
+    }
+    if (pos > 0 && pos < 2040) {
+        pos += snprintf(schema + pos, (size_t)(2048 - pos), "]}");
+    }
+
+    int rc = (pos > 0 && pos < 2048) ? snt4_writer_write_schema(w->w4, 1u, 0u, schema) : -1;
+    free(schema);
+    if (rc != 0) {
+        snt4_writer_close(w->w4);
+        w->w4 = NULL;
+        free(w->backing);
+        w->backing = NULL;
         unlink(w->tmp_path);
         return ESP_FAIL;
     }
     return ESP_OK;
 }
 
-/* Write n interleaved frames (n_channels each) and bump the count. */
-static esp_err_t snt_w_frames(snt_w_t *w, const int16_t *frames, uint32_t n)
+static esp_err_t imp_snt4_flush_batch(imp_snt4_w_t *w)
 {
-    size_t bytes = (size_t)n * w->hdr.n_channels * sizeof(int16_t);
-    if (fwrite(frames, 1, bytes, w->f) != bytes) return ESP_FAIL;
-    w->written += n;
+    if (!w->w4 || w->fill == 0) return ESP_OK;
+    const void *ptrs[12];
+    for (uint8_t c = 0; c < w->n_ch; c++) {
+        ptrs[c] = w->backing + (size_t)c * IMP_SNT4_BATCH;
+    }
+    uint64_t dur_us = (uint64_t)w->fill * (uint64_t)w->period_us;
+    if (snt4_writer_write_block(w->w4, w->stream_id, w->next_start_us, dur_us,
+                                w->fill, 0u, SNT4_ENC_PLANAR_DELTA_VARINT,
+                                w->ch_descs, ptrs, w->n_ch) != 0) {
+        return ESP_FAIL;
+    }
+    w->next_start_us += (int64_t)dur_us;
+    w->fill = 0;
     return ESP_OK;
 }
 
-/* Flush + fsync + back-patch the sample count; leaves the .part in place. */
-static esp_err_t snt_w_flush(snt_w_t *w)
+/* Write n interleaved frames (n_channels each) and bump the count. */
+static esp_err_t imp_snt4_frames(imp_snt4_w_t *w, const int16_t *frames, uint32_t n)
 {
-    if (!w->f) return ESP_OK;
-    w->hdr.sample_count = w->written;
-    FILE *f = w->f;
-    w->f = NULL;
-    if (fseek(f, 0, SEEK_SET) != 0 ||
-        fwrite(&w->hdr, 1, sizeof(w->hdr), f) != sizeof(w->hdr) ||
-        fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return ESP_FAIL;
+    for (uint32_t i = 0; i < n; i++) {
+        const int16_t *fr = frames + (size_t)i * w->n_ch;
+        for (uint8_t c = 0; c < w->n_ch; c++) {
+            w->backing[(size_t)c * IMP_SNT4_BATCH + w->fill] = fr[c];
+        }
+        w->fill++;
+        w->written++;
+        if (w->fill == IMP_SNT4_BATCH) {
+            if (imp_snt4_flush_batch(w) != ESP_OK) return ESP_FAIL;
+        }
     }
-    return imp_flush_close(f, w->tmp_path);
+    return ESP_OK;
 }
 
-static void snt_w_abort(snt_w_t *w)
+/* Flush + fsync + close; leaves the .part/.stg in place. */
+static esp_err_t imp_snt4_finish(imp_snt4_w_t *w)
 {
-    if (w->f) fclose(w->f), w->f = NULL;
+    esp_err_t ret = ESP_OK;
+    if (w->w4) {
+        if (imp_snt4_flush_batch(w) != ESP_OK) ret = ESP_FAIL;
+        if (snt4_writer_close(w->w4) != 0) ret = ESP_FAIL;
+        w->w4 = NULL;
+    }
+    free(w->backing);
+    w->backing = NULL;
+    return ret;
+}
+
+static void imp_snt4_abort(imp_snt4_w_t *w)
+{
+    if (w->w4) { snt4_writer_close(w->w4); w->w4 = NULL; }
+    free(w->backing);
+    w->backing = NULL;
     unlink(w->tmp_path);
 }
 
 /* ── Waveform converters ────────────────────────────────────────────── */
 
-/* BRP.edf → _flow.snt (1ch 25Hz) + _press.snt (1ch 25Hz) + _flow_mm.snt
- * (2ch 1Hz min/max envelope, matching the live L1 fast path).
- * out_n/out_n_press/out_n_mm receive frame counts (press may be absent). */
+/* BRP.edf → _flow.snt.part (1ch 25Hz) + _press.snt.part (1ch 25Hz) +
+ * _flow_mm.snt.stg (2ch 1Hz min/max envelope for _overview.snt). */
 static esp_err_t conv_brp(imp_edf_t *e, const char *dir, const char *id,
                           int64_t wav_ntp_ms, uint32_t *out_n,
                           uint32_t *out_n_press, uint32_t *out_n_mm)
@@ -645,22 +733,33 @@ static esp_err_t conv_brp(imp_edf_t *e, const char *dir, const char *id,
     }
     const imp_sig_t *fs = &e->sigs[fi];
 
+    static const char *const k_f_n[1]  = { "flow" };
+    static const char *const k_f_u[1]  = { "L/min" };
+    static const char *const k_f_s[1]  = { "0.6" };
+    static const char *const k_p_n[1]  = { "press" };
+    static const char *const k_p_u[1]  = { "cmH2O" };
+    static const char *const k_p_s[1]  = { "0.01" };
+    static const char *const k_m_n[2]  = { "flow_min", "flow_max" };
+    static const char *const k_m_u[2]  = { "L/min", "L/min" };
+    static const char *const k_m_s[2]  = { "0.6", "0.6" };
+
     char p[400];
-    snt_w_t wf, wp, wm;
+    imp_snt4_w_t wf, wp, wm;
+    memset(&wp, 0, sizeof(wp));
     snprintf(p, sizeof(p), "%s/%s_flow.snt", dir, id);
-    if (snt_w_open(&wf, p, 1, 250, SNT_TIER_RAW, wav_ntp_ms) != ESP_OK)
+    if (imp_snt4_open(&wf, p, ".part", "cpap.flow", 40000u, 1, k_f_n, k_f_u, k_f_s, wav_ntp_ms) != ESP_OK)
         return ESP_FAIL;
     snprintf(p, sizeof(p), "%s/%s_press.snt", dir, id);
-    if (pi >= 0 && snt_w_open(&wp, p, 1, 250, SNT_TIER_RAW, wav_ntp_ms) != ESP_OK) {
-        snt_w_abort(&wf); return ESP_FAIL;
+    if (pi >= 0 && imp_snt4_open(&wp, p, ".part", "cpap.press", 40000u, 1, k_p_n, k_p_u, k_p_s, wav_ntp_ms) != ESP_OK) {
+        imp_snt4_abort(&wf); return ESP_FAIL;
     }
     snprintf(p, sizeof(p), "%s/%s_flow_mm.snt", dir, id);
-    if (snt_w_open(&wm, p, 2, 10, SNT_TIER_MINMAX, wav_ntp_ms) != ESP_OK) {
-        snt_w_abort(&wf); if (pi >= 0) snt_w_abort(&wp); return ESP_FAIL;
+    if (imp_snt4_open(&wm, p, ".stg", "cpap.flow_mm", 1000000u, 2, k_m_n, k_m_u, k_m_s, wav_ntp_ms) != ESP_OK) {
+        imp_snt4_abort(&wf); if (pi >= 0) imp_snt4_abort(&wp); return ESP_FAIL;
     }
 
     FILE *f = fopen(e->path, "rb");
-    if (!f) { snt_w_abort(&wf); if (pi >= 0) snt_w_abort(&wp); snt_w_abort(&wm); return ESP_FAIL; }
+    if (!f) { imp_snt4_abort(&wf); if (pi >= 0) imp_snt4_abort(&wp); imp_snt4_abort(&wm); return ESP_FAIL; }
 
     esp_err_t ret = ESP_FAIL;
     uint8_t *rec = imp_malloc((size_t)e->rec_stride);
@@ -686,7 +785,7 @@ static esp_err_t conv_brp(imp_edf_t *e, const char *dir, const char *id,
                     memcpy(&fv, fblk + s * 2, 2);
                     sv = imp_dig_to_snt(fs, fv, false, "L/s");
                 }
-                if (snt_w_frames(&wf, &sv, 1) != ESP_OK) goto out_free;
+                if (imp_snt4_frames(&wf, &sv, 1) != ESP_OK) goto out_free;
                 if (pblk) {
                     int16_t sp = SNT_MISSING;
                     if (ok) {
@@ -694,7 +793,7 @@ static esp_err_t conv_brp(imp_edf_t *e, const char *dir, const char *id,
                         memcpy(&pv, pblk + s * 2, 2);
                         sp = imp_dig_to_snt(&e->sigs[pi], pv, false, "cmH2O");
                     }
-                    if (snt_w_frames(&wp, &sp, 1) != ESP_OK) goto out_free;
+                    if (imp_snt4_frames(&wp, &sp, 1) != ESP_OK) goto out_free;
                 }
                 if (sv == SNT_MISSING) { /* keep envelope clean */ }
                 else {
@@ -706,15 +805,15 @@ static esp_err_t conv_brp(imp_edf_t *e, const char *dir, const char *id,
                         (mm_min == INT16_MAX) ? SNT_MISSING : mm_min,
                         (mm_max == (int16_t)(INT16_MIN + 1)) ? SNT_MISSING : mm_max,
                     };
-                    if (snt_w_frames(&wm, mm, 1) != ESP_OK) goto out_free;
+                    if (imp_snt4_frames(&wm, mm, 1) != ESP_OK) goto out_free;
                     mm_min = INT16_MAX; mm_max = INT16_MIN + 1; mm_fill = 0;
                 }
             }
         }
     }
-    if (snt_w_flush(&wf) != ESP_OK) goto out_free;
-    if (pi >= 0 && snt_w_flush(&wp) != ESP_OK) goto out_free;
-    if (snt_w_flush(&wm) != ESP_OK) goto out_free;
+    if (imp_snt4_finish(&wf) != ESP_OK) goto out_free;
+    if (pi >= 0 && imp_snt4_finish(&wp) != ESP_OK) goto out_free;
+    if (imp_snt4_finish(&wm) != ESP_OK) goto out_free;
     *out_n = wf.written;
     *out_n_press = (pi >= 0) ? wp.written : 0;
     *out_n_mm = wm.written;
@@ -725,16 +824,14 @@ out_free:
     fclose(f);
 out_abort:
     if (ret != ESP_OK) {
-        snt_w_abort(&wf); if (pi >= 0) snt_w_abort(&wp); snt_w_abort(&wm);
+        imp_snt4_abort(&wf); if (pi >= 0) imp_snt4_abort(&wp); imp_snt4_abort(&wm);
     }
-    /* Success: the .part files are flushed+fsynced; publish_parts() renames
-     * them together with the rest of the session's staged output. */
+    /* Success: flow/press .part and flow_mm .stg are flushed; commit/augment
+     * folds .stg into _overview.snt.part and publish_parts() renames them. */
     return ret;
 }
 
-/* SA2.edf/SAD.edf → _sa2.snt (2ch 1Hz: Pulse, SpO2).  dig -1 and
- * out-of-range values become SNT_MISSING (SomnoStage treats them as
- * absent oximetry). */
+/* SA2.edf/SAD.edf → _sa2.snt.stg (2ch 1Hz: Pulse, SpO2). */
 static esp_err_t conv_sa2(imp_edf_t *e, const char *dir, const char *id,
                           int64_t wav_ntp_ms, uint32_t *out_n)
 {
@@ -742,17 +839,21 @@ static esp_err_t conv_sa2(imp_edf_t *e, const char *dir, const char *id,
     int si = imp_sig_find(e, "SpO2");
     if (pi < 0 && si < 0) return ESP_ERR_NOT_FOUND;
 
+    static const char *const k_s_n[2] = { "pulse", "spo2" };
+    static const char *const k_s_u[2] = { "bpm", "%" };
+    static const char *const k_s_s[2] = { "0.01", "0.01" };
+
     char p[400];
     snprintf(p, sizeof(p), "%s/%s_sa2.snt", dir, id);
-    snt_w_t w;
-    if (snt_w_open(&w, p, 2, 10, SNT_TIER_RAW, wav_ntp_ms) != ESP_OK)
+    imp_snt4_w_t w;
+    if (imp_snt4_open(&w, p, ".stg", "cpap.sa2", 1000000u, 2, k_s_n, k_s_u, k_s_s, wav_ntp_ms) != ESP_OK)
         return ESP_FAIL;
 
     FILE *f = fopen(e->path, "rb");
-    if (!f) { snt_w_abort(&w); return ESP_FAIL; }
+    if (!f) { imp_snt4_abort(&w); return ESP_FAIL; }
     esp_err_t ret = ESP_FAIL;
     uint8_t *rec = imp_malloc((size_t)e->rec_stride);
-    if (!rec) { fclose(f); snt_w_abort(&w); return ESP_FAIL; }
+    if (!rec) { fclose(f); imp_snt4_abort(&w); return ESP_FAIL; }
 
     for (int64_t r = 0; r < e->n_records; r++) {
         if (!imp_edf_read_rec(e, f, r, rec)) {
@@ -771,44 +872,43 @@ static esp_err_t conv_sa2(imp_edf_t *e, const char *dir, const char *id,
                 int16_t d; memcpy(&d, rec + e->sigs[si].rec_off + s * 2, 2);
                 fr[1] = imp_dig_to_snt(&e->sigs[si], d, true, "%");
             }
-            if (snt_w_frames(&w, fr, 1) != ESP_OK) goto out;
+            if (imp_snt4_frames(&w, fr, 1) != ESP_OK) goto out;
         }
     }
-    ret = snt_w_flush(&w);
+    ret = imp_snt4_finish(&w);
 out:
     free(rec);
     fclose(f);
-    if (ret != ESP_OK) { snt_w_abort(&w); return ret; }
+    if (ret != ESP_OK) { imp_snt4_abort(&w); return ret; }
     *out_n = w.written;
-    return ESP_OK;   /* staged .part — publish_parts() renames it */
+    return ESP_OK;   /* staged .stg */
 }
 
-/* Write an all-SNT_MISSING sa2.snt covering `secs` seconds — used when the
- * source had no SA2/SAD.edf (AS10 without oximeter module) so downstream
- * consumers see explicit absent data instead of a missing file. */
+/* Write an all-SNT_MISSING sa2.snt.stg covering `secs` seconds. */
 static esp_err_t write_missing_sa2(const char *dir, const char *id,
                                    int64_t start_ntp_ms, uint32_t secs,
                                    uint32_t *out_n)
 {
+    static const char *const k_s_n[2] = { "pulse", "spo2" };
+    static const char *const k_s_u[2] = { "bpm", "%" };
+    static const char *const k_s_s[2] = { "0.01", "0.01" };
+
     char p[400];
     snprintf(p, sizeof(p), "%s/%s_sa2.snt", dir, id);
-    snt_w_t w;
-    if (snt_w_open(&w, p, 2, 10, SNT_TIER_RAW, start_ntp_ms) != ESP_OK)
+    imp_snt4_w_t w;
+    if (imp_snt4_open(&w, p, ".stg", "cpap.sa2", 1000000u, 2, k_s_n, k_s_u, k_s_s, start_ntp_ms) != ESP_OK)
         return ESP_FAIL;
     int16_t fr[2] = { SNT_MISSING, SNT_MISSING };
     esp_err_t ret = ESP_OK;
     for (uint32_t i = 0; i < secs && ret == ESP_OK; i++)
-        ret = snt_w_frames(&w, fr, 1);
-    if (ret == ESP_OK) ret = snt_w_flush(&w);
-    if (ret != ESP_OK) { snt_w_abort(&w); return ret; }
+        ret = imp_snt4_frames(&w, fr, 1);
+    if (ret == ESP_OK) ret = imp_snt4_finish(&w);
+    if (ret != ESP_OK) { imp_snt4_abort(&w); return ret; }
     *out_n = w.written;
-    return ESP_OK;   /* staged .part */
+    return ESP_OK;   /* staged .stg */
 }
 
-/* PLD.edf → _pld.snt (12ch 0.5Hz).  Label→channel map mirrors the live
- * KEY_MASK_PRESSURE_2S ordering; channels absent from the source EDF are
- * written as 0 (same as the live writer emits for unpopulated channels).
- * Supports both AS11 labels and AS10 short aliases (RR, Vt, MV, TgMV, I:E, FL). */
+/* PLD.edf → _pld.snt.stg (12ch 0.5Hz). */
 static const char *const PLD_LABELS[12][2] = {
     { "MaskPress", NULL }, { "Press", NULL },     { "EprPress", NULL },
     { "Leak", NULL },      { "RespRate", "RR" },  { "TidVol", "Vt" },
@@ -823,9 +923,11 @@ static const char *const PLD_UNITS[12] = {
 static esp_err_t conv_pld(imp_edf_t *e, const char *dir, const char *id,
                           int64_t wav_ntp_ms, uint32_t *out_n)
 {
-    /* Resolve label→source-signal map (prefix match up to '\0' or '.',
-     * in canonical order).  "Press" cannot match "MaskPress" or "TidVol"
-     * match "Ti". */
+    static const char *const k_pld_scales[12] = {
+        "0.01", "0.01", "0.01", "0.6", "0.01", "0.01",
+        "0.01", "0.01", "0.01", "0.01", "0.01", "0.01",
+    };
+
     int map[12];
     bool taken[IMP_MAX_SIGS] = {0};
     for (int ch = 0; ch < 12; ch++) {
@@ -848,15 +950,16 @@ static esp_err_t conv_pld(imp_edf_t *e, const char *dir, const char *id,
 
     char p[400];
     snprintf(p, sizeof(p), "%s/%s_pld.snt", dir, id);
-    snt_w_t w;
-    if (snt_w_open(&w, p, 12, 5, SNT_TIER_RAW, wav_ntp_ms) != ESP_OK)
+    imp_snt4_w_t w;
+    if (imp_snt4_open(&w, p, ".stg", "cpap.pld", 2000000u, 12,
+                      IMP_PLD_NAMES, IMP_PLD_UNITS_V4, k_pld_scales, wav_ntp_ms) != ESP_OK)
         return ESP_FAIL;
 
     FILE *f = fopen(e->path, "rb");
-    if (!f) { snt_w_abort(&w); return ESP_FAIL; }
+    if (!f) { imp_snt4_abort(&w); return ESP_FAIL; }
     esp_err_t ret = ESP_FAIL;
     uint8_t *rec = imp_malloc((size_t)e->rec_stride);
-    if (!rec) { fclose(f); snt_w_abort(&w); return ESP_FAIL; }
+    if (!rec) { fclose(f); imp_snt4_abort(&w); return ESP_FAIL; }
 
     for (int64_t r = 0; r < e->n_records; r++) {
         if (!imp_edf_read_rec(e, f, r, rec)) {
@@ -883,16 +986,16 @@ static esp_err_t conv_pld(imp_edf_t *e, const char *dir, const char *id,
                                             PLD_UNITS[ch]);
                 }
             }
-            if (snt_w_frames(&w, fr, 1) != ESP_OK) goto out;
+            if (imp_snt4_frames(&w, fr, 1) != ESP_OK) goto out;
         }
     }
-    ret = snt_w_flush(&w);
+    ret = imp_snt4_finish(&w);
 out:
     free(rec);
     fclose(f);
-    if (ret != ESP_OK) { snt_w_abort(&w); return ret; }
+    if (ret != ESP_OK) { imp_snt4_abort(&w); return ret; }
     *out_n = w.written;
-    return ESP_OK;   /* staged .part */
+    return ESP_OK;   /* staged .stg */
 }
 
 /* ── Annotation (TAL) → _events.snt ─────────────────────────────────── */
@@ -1049,54 +1152,56 @@ static esp_err_t imp_ann_span_ms(const char *path, bool csl, int64_t *out_end)
  * to file output. */
 static int fmt_event_line(char *line, size_t cap, const char *data_id,
                           const char *event, int64_t dev_ms, int dur_s,
-                          int backdate_s)
+                          int backdate_s, int64_t shift_ms)
 {
     char iso[32];
     imp_dev_to_iso(dev_ms, iso, sizeof(iso));
+    int64_t dur_us = (dur_s > 0) ? (int64_t)dur_s * 1000000LL : 0;
+    int64_t t_us = (dev_ms + shift_ms) * 1000LL;
+    if (dur_us > 0 && strstr(event, "End")) t_us -= dur_us;
     int n;
     if (backdate_s > 0)
         n = snprintf(line, cap,
-            "{\"method\":\"EventNotification\",\"params\":{\"dataId\":\"%s\","
-            "\"events\":[{\"event\":\"%s\",\"reportTime\":\"%s\","
-            "\"backdateSeconds\":%d}]}}\n",
-            data_id, event, iso, backdate_s);
+            "{\"t_us\":%lld,\"dur_us\":%lld,\"type\":\"%s\",\"source\":\"edf_import\","
+            "\"data\":{\"dataId\":\"%s\",\"event\":\"%s\",\"reportTime\":\"%s\","
+            "\"backdateSeconds\":%d}}\n",
+            (long long)t_us, (long long)dur_us, event, data_id, event, iso, backdate_s);
     else if (dur_s > 0)
         n = snprintf(line, cap,
-            "{\"method\":\"EventNotification\",\"params\":{\"dataId\":\"%s\","
-            "\"events\":[{\"event\":\"%s\",\"reportTime\":\"%s\","
-            "\"durationSeconds\":%d}]}}\n",
-            data_id, event, iso, dur_s);
+            "{\"t_us\":%lld,\"dur_us\":%lld,\"type\":\"%s\",\"source\":\"edf_import\","
+            "\"data\":{\"dataId\":\"%s\",\"event\":\"%s\",\"reportTime\":\"%s\","
+            "\"durationSeconds\":%d}}\n",
+            (long long)t_us, (long long)dur_us, event, data_id, event, iso, dur_s);
     else
         n = snprintf(line, cap,
-            "{\"method\":\"EventNotification\",\"params\":{\"dataId\":\"%s\","
-            "\"events\":[{\"event\":\"%s\",\"reportTime\":\"%s\"}]}}\n",
-            data_id, event, iso);
+            "{\"t_us\":%lld,\"dur_us\":%lld,\"type\":\"%s\",\"source\":\"edf_import\","
+            "\"data\":{\"dataId\":\"%s\",\"event\":\"%s\",\"reportTime\":\"%s\"}}\n",
+            (long long)t_us, (long long)dur_us, event, data_id, event, iso);
     return (n > 0 && n < (int)cap) ? n : -1;
 }
 
 static int emit_event_line(FILE *f, const char *data_id, const char *event,
-                           int64_t dev_ms, int dur_s, int backdate_s)
+                           int64_t dev_ms, int dur_s, int backdate_s,
+                           int64_t shift_ms)
 {
     char line[512];
     int n = fmt_event_line(line, sizeof(line), data_id, event, dev_ms,
-                           dur_s, backdate_s);
+                           dur_s, backdate_s, shift_ms);
     if (n <= 0) return -1;
     if ((int)fwrite(line, 1, (size_t)n, f) != n) return -1;
     return n;
 }
 
-/* Emit sink: the events render below produces identical output whether it
- * lands in the staged file (commit path) or an in-memory line set (the
- * legacy-manifest coverage check in augment_session). */
 typedef int (*imp_emit_fn)(void *ctx, const char *data_id,
                            const char *event, int64_t dev_ms, int dur_s,
-                           int backdate_s);
+                           int backdate_s, int64_t shift_ms);
 
 static int emit_to_file(void *ctx, const char *data_id, const char *event,
-                        int64_t dev_ms, int dur_s, int backdate_s)
+                        int64_t dev_ms, int dur_s, int backdate_s,
+                        int64_t shift_ms)
 {
     return emit_event_line((FILE *)ctx, data_id, event, dev_ms, dur_s,
-                           backdate_s);
+                           backdate_s, shift_ms);
 }
 
 typedef struct {
@@ -1105,12 +1210,13 @@ typedef struct {
 } imp_line_set_t;
 
 static int emit_to_set(void *ctx, const char *data_id, const char *event,
-                       int64_t dev_ms, int dur_s, int backdate_s)
+                       int64_t dev_ms, int dur_s, int backdate_s,
+                       int64_t shift_ms)
 {
     imp_line_set_t *S = (imp_line_set_t *)ctx;
     char line[512];
     int n = fmt_event_line(line, sizeof(line), data_id, event, dev_ms,
-                           dur_s, backdate_s);
+                           dur_s, backdate_s, shift_ms);
     if (n <= 0) return -1;
     if (S->n >= S->cap) {
         int ncap = S->cap ? S->cap * 2 : 64;
@@ -1132,17 +1238,12 @@ static void line_set_free(imp_line_set_t *S)
     S->v = NULL; S->n = S->cap = 0;
 }
 
-/* The full events.snt render: synthetic Therapy/Mask window (device
- * domain) then respiratory (EVE) + CSR (CSL) annotations, byte-identical
- * via emit.  t_eve_dev = annotation-cluster start (TherapyStart), -1
- * when absent; t_wav_dev = waveform-cluster start (MaskOn/_ZLE), -1 when
- * absent; session start = t_eve when present else t_wav.
- * reportTime is written in the device clock domain so edf_annotations'
- * (as11 + drift - session) inversion lands exactly on the source onset. */
+/* The full events render: synthetic Therapy/Mask window (device domain)
+ * then respiratory (EVE) + CSR (CSL) annotations, byte-identical via emit. */
 static esp_err_t events_render(const imp_file_t *eve_f,
                                const imp_file_t *csl_f,
                                int64_t t_eve_dev, int64_t t_wav_dev,
-                               int64_t end_dev_ms,
+                               int64_t end_dev_ms, int64_t shift_ms,
                                imp_emit_fn emit, void *ctx,
                                uint32_t *out_events)
 {
@@ -1151,21 +1252,18 @@ static esp_err_t events_render(const imp_file_t *eve_f,
 
     int64_t sess_start = (t_eve_dev >= 0) ? t_eve_dev : t_wav_dev;
 
-    /* UsageEvents: synthetic Therapy/Mask window in the device domain.
-     * collect_session_mask_pairs() prefers MaskOn/MaskOff; TherapyStart/
-     * TherapyStop are the fallback and mirror what the AS11 emits. */
     if (sess_start >= 0 &&
         emit(ctx, "UsageEvents-TherapyStatusEvents", "TherapyStart",
-             sess_start, 0, 0) < 0) ret = ESP_FAIL;
+             sess_start, 0, 0, shift_ms) < 0) ret = ESP_FAIL;
     if (ret == ESP_OK && t_wav_dev >= 0 &&
         emit(ctx, "UsageEvents-TherapyStatusEvents", "MaskOn",
-             t_wav_dev, 0, 0) < 0) ret = ESP_FAIL;
+             t_wav_dev, 0, 0, shift_ms) < 0) ret = ESP_FAIL;
     if (ret == ESP_OK && t_wav_dev >= 0 && end_dev_ms > t_wav_dev &&
         emit(ctx, "UsageEvents-TherapyStatusEvents", "MaskOff",
-             end_dev_ms, 0, 0) < 0) ret = ESP_FAIL;
+             end_dev_ms, 0, 0, shift_ms) < 0) ret = ESP_FAIL;
     if (ret == ESP_OK && end_dev_ms > sess_start &&
         emit(ctx, "UsageEvents-TherapyStatusEvents", "TherapyStop",
-             end_dev_ms, 0, 0) < 0) ret = ESP_FAIL;
+             end_dev_ms, 0, 0, shift_ms) < 0) ret = ESP_FAIL;
 
     for (int pass = 0; pass < 2 && ret == ESP_OK; pass++) {
         const imp_file_t *src = pass ? csl_f : eve_f;
@@ -1185,7 +1283,7 @@ static esp_err_t events_render(const imp_file_t *eve_f,
                 if (!name) continue;
                 if (emit(ctx, "TherapyEvents-RespiratoryEvents",
                          name, src->ts_dev_ms + L.ev[i].onset_ms,
-                         (int)(L.ev[i].dur_ms / 1000), 0) < 0)
+                         (int)(L.ev[i].dur_ms / 1000), 0, shift_ms) < 0)
                     ret = ESP_FAIL;
                 else
                     n_ev++;
@@ -1197,35 +1295,29 @@ static esp_err_t events_render(const imp_file_t *eve_f,
     return ret;
 }
 
-/* Build <id>_events.snt for a session. */
+/* Build staged <id>_events.snt.stg (JSONL lines for _overview.snt). */
 static esp_err_t write_events_snt(const char *dir, const char *id,
                                   const imp_file_t *eve_f, const imp_file_t *csl_f,
                                   int64_t t_eve_dev, int64_t t_wav_dev,
-                                  int64_t end_dev_ms, uint32_t *out_events)
+                                  int64_t end_dev_ms, int64_t shift_ms,
+                                  uint32_t *out_events)
 {
-    char path[400], tmp[408];
-    snprintf(path, sizeof(path), "%s/%s_events.snt", dir, id);
-    snprintf(tmp, sizeof(tmp), "%s.part", path);
+    char tmp[408];
+    snprintf(tmp, sizeof(tmp), "%s/%s_events.snt.stg", dir, id);
     FILE *f = fopen(tmp, "w");
     if (!f) return ESP_FAIL;
     esp_err_t ret = events_render(eve_f, csl_f, t_eve_dev, t_wav_dev,
-                                  end_dev_ms, emit_to_file, f, out_events);
+                                  end_dev_ms, shift_ms, emit_to_file, f, out_events);
     if (ret == ESP_OK) ret = imp_flush_close(f, tmp);
     else fclose(f);
     if (ret != ESP_OK) { unlink(tmp); return ret; }
-    /* Leave the .part staged — publish_parts() renames it with the rest of
-     * the session output. */
     return ESP_OK;
 }
 
-/* Collect the TherapyEvents lines the offered annotation files would
- * emit — the part of events.snt that EVE/CSL actually own.  The
- * synthetic UsageEvents block is session-anchored, not source-anchored,
- * so it is intentionally excluded here: an annotation-only re-offer
- * cannot reproduce wave-derived MaskOn/MaskOff times and must not be
- * judged on them. */
+/* Collect the TherapyEvents lines the offered annotation files would emit. */
 static esp_err_t collect_ann_lines(const imp_file_t *eve_f,
                                    const imp_file_t *csl_f,
+                                   int64_t shift_ms,
                                    imp_line_set_t *S, uint32_t *out_events)
 {
     esp_err_t ret = ESP_OK;
@@ -1248,7 +1340,7 @@ static esp_err_t collect_ann_lines(const imp_file_t *eve_f,
                 if (!name) continue;
                 if (emit_to_set(S, "TherapyEvents-RespiratoryEvents",
                                 name, src->ts_dev_ms + L.ev[i].onset_ms,
-                                (int)(L.ev[i].dur_ms / 1000), 0) < 0)
+                                (int)(L.ev[i].dur_ms / 1000), 0, shift_ms) < 0)
                     ret = ESP_FAIL;
                 else
                     n_ev++;
@@ -3777,47 +3869,179 @@ static void manifest_set_num(cJSON *mj, const char *key, double v)
     else cJSON_AddNumberToObject(mj, key, v);
 }
 
+static void stream_type_for_suffix(const char *suffix, char *out, size_t cap,
+                                   uint8_t *n_ch, uint16_t *stream_id)
+{
+    if (!strcmp(suffix, "flow"))         { snprintf(out, cap, "cpap.flow");    *n_ch = 1;  *stream_id = 1; }
+    else if (!strcmp(suffix, "press"))   { snprintf(out, cap, "cpap.press");   *n_ch = 1;  *stream_id = 1; }
+    else if (!strcmp(suffix, "flow_mm")) { snprintf(out, cap, "cpap.flow_mm"); *n_ch = 2;  *stream_id = 1; }
+    else if (!strcmp(suffix, "pld"))     { snprintf(out, cap, "cpap.pld");     *n_ch = 12; *stream_id = 2; }
+    else                                 { snprintf(out, cap, "cpap.sa2");     *n_ch = 2;  *stream_id = 3; }
+}
+
+typedef struct {
+    bool           is_v4;
+    snt4_reader_t *r4;
+    FILE          *f2;
+    char           want_type[24];
+    int            n_ch;
+    int16_t       *buf;     /* planar for v4 (n_ch * cap), interleaved for v2 */
+    uint32_t       cap;
+    uint32_t       len;
+    uint32_t       pos;
+    uint32_t       expected;
+    uint32_t       total;
+    bool           eof;
+    bool           err;
+} imp_cmp_cur_t;
+
+static void imp_cmp_cur_close(imp_cmp_cur_t *c)
+{
+    if (c->r4) { snt4_reader_close(c->r4); c->r4 = NULL; }
+    if (c->f2) { fclose(c->f2); c->f2 = NULL; }
+    free(c->buf);
+    c->buf = NULL;
+}
+
+static bool imp_cmp_cur_open(imp_cmp_cur_t *c, const char *path,
+                             const char *want_type, int want_ch)
+{
+    memset(c, 0, sizeof(*c));
+    c->n_ch = want_ch;
+    snprintf(c->want_type, sizeof(c->want_type), "%s", want_type);
+
+    if (snt4_file_is_gzip(path)) {
+        c->is_v4 = true;
+        c->r4 = snt4_reader_open(path);
+        if (!c->r4) return false;
+        c->cap = 512;
+        c->buf = imp_malloc((size_t)want_ch * c->cap * sizeof(int16_t));
+        if (!c->buf) { imp_cmp_cur_close(c); return false; }
+        return true;
+    }
+
+    c->f2 = fopen(path, "rb");
+    if (!c->f2) return false;
+    snt_header_t h;
+    struct stat st;
+    if (snt_read_header(c->f2, &h) || fstat(fileno(c->f2), &st) ||
+        st.st_size < 0 || h.n_channels != want_ch || h.sample_bytes != 2 ||
+        (uint64_t)st.st_size != sizeof(h) + (uint64_t)h.n_channels * 2u * h.sample_count) {
+        imp_cmp_cur_close(c);
+        return false;
+    }
+    c->expected = h.sample_count;
+    c->cap = 256;
+    c->buf = imp_malloc((size_t)want_ch * c->cap * sizeof(int16_t));
+    if (!c->buf) { imp_cmp_cur_close(c); return false; }
+    return true;
+}
+
+static bool imp_cmp_cur_next(imp_cmp_cur_t *c, int16_t *out_fr)
+{
+    while (c->pos >= c->len && !c->eof && !c->err) {
+        c->pos = c->len = 0;
+        if (c->is_v4) {
+            snt4_record_t rec;
+            snt4_iter_status_t st = snt4_reader_next(c->r4, &rec);
+            if (st == SNT4_ITER_EOF) {
+                if (snt4_reader_had_error(c->r4)) c->err = true;
+                else c->eof = true;
+                break;
+            }
+            if (st < 0) { c->err = true; break; }
+            if (st != SNT4_ITER_DATA_BLOCK || !rec.stream ||
+                strcmp(rec.stream->stream_type, c->want_type) != 0)
+                continue;
+            if (rec.block.n_samples == 0) continue;
+            if (rec.stream->n_channels != c->n_ch) { c->err = true; break; }
+            if (rec.block.n_samples > c->cap) {
+                int16_t *nb = imp_realloc(c->buf, (size_t)c->n_ch * rec.block.n_samples * sizeof(int16_t));
+                if (!nb) { c->err = true; break; }
+                c->buf = nb;
+                c->cap = rec.block.n_samples;
+            }
+            void *ptrs[12];
+            for (int i = 0; i < c->n_ch; i++)
+                ptrs[i] = c->buf + (size_t)i * c->cap;
+            if (snt4_reader_decode_all(&rec, ptrs, c->n_ch) != 0) {
+                c->err = true;
+                break;
+            }
+            c->len = rec.block.n_samples;
+        } else {
+            uint32_t rem = c->expected - c->total;
+            if (rem == 0) { c->eof = true; break; }
+            uint32_t want = rem < c->cap ? rem : c->cap;
+            size_t got = fread(c->buf, (size_t)c->n_ch * 2u, want, c->f2);
+            if (got != want) { c->err = true; break; }
+            c->len = (uint32_t)got;
+        }
+    }
+    if (c->pos >= c->len) return false;
+    if (c->is_v4) {
+        for (int i = 0; i < c->n_ch; i++)
+            out_fr[i] = c->buf[(size_t)i * c->cap + c->pos];
+    } else {
+        memcpy(out_fr, c->buf + (size_t)c->pos * c->n_ch, (size_t)c->n_ch * sizeof(int16_t));
+    }
+    c->pos++;
+    c->total++;
+    return true;
+}
+
 /* Compare converted samples rather than trusting a filename or sample count.
- * Both the old and new file must be complete and the shorter must be an
- * exact prefix. The result is 1 for growth, 2 for a shorter covered input,
- * 0 for equality, and -1 for conflict. */
+ * Both old and new streams must decode cleanly and the shorter must be an
+ * exact prefix.  Returns 1 for growth, 2 for shorter, 0 for equal, -1 for conflict. */
 static int staged_stream_relation(const char *dir, const char *id, const char *suffix)
 {
-    char path[448], part[456];
-    snprintf(path, sizeof(path), "%s/%s_%s.snt", dir, id, suffix);
-    snprintf(part, sizeof(part), "%s.part", path);
-    FILE *old = fopen(path, "rb"), *next = fopen(part, "rb");
-    if (!old || !next) {
-        if (old) fclose(old);
-        if (next) fclose(next);
+    bool is_raw = (!strcmp(suffix, "flow") || !strcmp(suffix, "press"));
+    char stype[24];
+    uint8_t n_ch = 0;
+    uint16_t sid = 0;
+    stream_type_for_suffix(suffix, stype, sizeof(stype), &n_ch, &sid);
+
+    char old_path[448], new_path[456];
+    if (is_raw) {
+        snprintf(old_path, sizeof(old_path), "%s/%s_%s.snt", dir, id, suffix);
+        snprintf(new_path, sizeof(new_path), "%s.part", old_path);
+    } else {
+        snprintf(old_path, sizeof(old_path), "%s/%s_overview.snt", dir, id);
+        struct stat st;
+        if (stat(old_path, &st) != 0)
+            snprintf(old_path, sizeof(old_path), "%s/%s_%s.snt", dir, id, suffix);
+        snprintf(new_path, sizeof(new_path), "%s/%s_%s.snt.stg", dir, id, suffix);
+    }
+
+    imp_cmp_cur_t old_c, new_c;
+    if (!imp_cmp_cur_open(&old_c, old_path, stype, n_ch)) return -1;
+    if (!imp_cmp_cur_open(&new_c, new_path, stype, n_ch)) {
+        imp_cmp_cur_close(&old_c);
         return -1;
     }
-    snt_header_t a, b;
+
     int result = -1;
-    if (snt_read_header(old, &a) || snt_read_header(next, &b)) goto done;
-    uint32_t old_count = a.sample_count, new_count = b.sample_count;
-    a.sample_count = b.sample_count = 0;
-    if (memcmp(&a, &b, sizeof(a)) || !a.n_channels || !a.sample_bytes)
-        goto done;
-    uint64_t frame = (uint64_t)a.n_channels * a.sample_bytes;
-    struct stat os, ns;
-    if (fstat(fileno(old), &os) || fstat(fileno(next), &ns) ||
-        os.st_size < 0 || ns.st_size < 0 ||
-        (uint64_t)os.st_size != sizeof(a) + frame * old_count ||
-        (uint64_t)ns.st_size != sizeof(b) + frame * new_count)
-        goto done;
-    uint64_t left = frame * (old_count < new_count ? old_count : new_count);
-    unsigned char x[512], y[512];
-    while (left) {
-        size_t n = left < sizeof(x) ? (size_t)left : sizeof(x);
-        if (fread(x, 1, n, old) != n || fread(y, 1, n, next) != n ||
-            memcmp(x, y, n)) goto done;
-        left -= n;
+    int16_t fa[12], fb[12];
+    for (;;) {
+        bool ha = imp_cmp_cur_next(&old_c, fa);
+        bool hb = imp_cmp_cur_next(&new_c, fb);
+        if (!ha && !hb) break;
+        if (ha && hb) {
+            if (memcmp(fa, fb, (size_t)n_ch * sizeof(int16_t)) != 0) goto done;
+        } else if (ha) {
+            while (imp_cmp_cur_next(&old_c, fa)) {}
+            break;
+        } else {
+            while (imp_cmp_cur_next(&new_c, fb)) {}
+            break;
+        }
     }
-    result = new_count > old_count ? 1 : (new_count < old_count ? 2 : 0);
+    if (old_c.err || new_c.err) goto done;
+    result = new_c.total > old_c.total ? 1 : (new_c.total < old_c.total ? 2 : 0);
+
 done:
-    fclose(old);
-    fclose(next);
+    imp_cmp_cur_close(&old_c);
+    imp_cmp_cur_close(&new_c);
     return result;
 }
 
@@ -3826,41 +4050,379 @@ static void remove_staged_stream(const char *dir, const char *id, const char *su
     char path[456];
     snprintf(path, sizeof(path), "%s/%s_%s.snt.part", dir, id, suffix);
     unlink(path);
+    snprintf(path, sizeof(path), "%s/%s_%s.snt.stg", dir, id, suffix);
+    unlink(path);
+}
+
+static bool extract_legacy_event_line(const char *raw, char *out, size_t cap)
+{
+    size_t len = strlen(raw);
+    while (len > 0 && (raw[len - 1] == '\n' || raw[len - 1] == '\r')) len--;
+    if (len == 0) return false;
+    cJSON *root = cJSON_Parse(raw);
+    if (!root) return false;
+    bool ok = false;
+    cJSON *params = cJSON_GetObjectItem(root, "params");
+    cJSON *did = params ? cJSON_GetObjectItem(params, "dataId") : NULL;
+    cJSON *events = params ? cJSON_GetObjectItem(params, "events") : NULL;
+    cJSON *ev = (events && cJSON_IsArray(events)) ? cJSON_GetArrayItem(events, 0) : NULL;
+    cJSON *evt = ev ? cJSON_GetObjectItem(ev, "event") : NULL;
+    cJSON *rt = ev ? cJSON_GetObjectItem(ev, "reportTime") : NULL;
+    if (cJSON_IsString(evt) && cJSON_IsString(rt)) {
+        cJSON *dur = cJSON_GetObjectItem(ev, "durationSeconds");
+        cJSON *bd = cJSON_GetObjectItem(ev, "backdateSeconds");
+        int64_t ms = as11_time_parse_iso8601_ms(rt->valuestring);
+        int dur_s = cJSON_IsNumber(dur) ? (int)dur->valuedouble : 0;
+        int bd_s = cJSON_IsNumber(bd) ? (int)bd->valuedouble : 0;
+        int n = fmt_event_line(out, cap,
+                               cJSON_IsString(did) ? did->valuestring : "Event",
+                               evt->valuestring, ms > 0 ? ms : 0, dur_s, bd_s, 0);
+        ok = (n > 0);
+    }
+    cJSON_Delete(root);
+    return ok;
+}
+
+static esp_err_t read_old_overview_events(const char *dir, const char *id,
+                                          imp_line_set_t *S, bool *is_v4_old)
+{
+    char ov_path[448];
+    snprintf(ov_path, sizeof(ov_path), "%s/%s_overview.snt", dir, id);
+    *is_v4_old = snt4_file_is_gzip(ov_path);
+    if (*is_v4_old) {
+        snt4_reader_t *r = snt4_reader_open(ov_path);
+        if (!r) return ESP_FAIL;
+        snt4_record_t rec;
+        esp_err_t ret = ESP_OK;
+        while (snt4_reader_next(r, &rec) > 0 && ret == ESP_OK) {
+            if (rec.type != SNT4_REC_EVENT_BLOCK || !rec.payload || rec.payload_len == 0)
+                continue;
+            const char *p = (const char *)rec.payload;
+            const char *end = p + rec.payload_len;
+            while (p < end && ret == ESP_OK) {
+                const char *nl = memchr(p, '\n', (size_t)(end - p));
+                size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+                if (llen > 0) {
+                    char *dup = imp_malloc(llen + 2u);
+                    if (!dup) { ret = ESP_FAIL; break; }
+                    memcpy(dup, p, llen);
+                    dup[llen] = '\n';
+                    dup[llen + 1] = '\0';
+                    if (S->n >= S->cap) {
+                        int ncap = S->cap ? S->cap * 2 : 64;
+                        char **t = imp_realloc(S->v, (size_t)ncap * sizeof(char *));
+                        if (!t) { free(dup); ret = ESP_FAIL; break; }
+                        S->v = t; S->cap = ncap;
+                    }
+                    S->v[S->n++] = dup;
+                }
+                p = nl ? (nl + 1) : end;
+            }
+        }
+        if (snt4_reader_had_error(r)) ret = ESP_FAIL;
+        snt4_reader_close(r);
+        return ret;
+    }
+
+    char ev_path[448];
+    snprintf(ev_path, sizeof(ev_path), "%s/%s_events.snt", dir, id);
+    FILE *old = fopen(ev_path, "r");
+    if (!old) return ESP_FAIL;
+    char *line = imp_malloc(640);
+    if (!line) { fclose(old); return ESP_FAIL; }
+    esp_err_t ret = ESP_OK;
+    while (fgets(line, 640, old)) {
+        if (!strchr(line, '\n')) { ret = ESP_FAIL; break; }
+        char conv[640];
+        const char *use = extract_legacy_event_line(line, conv, sizeof(conv)) ? conv : line;
+        size_t ul = strlen(use);
+        char *dup = imp_malloc(ul + 1u);
+        if (!dup) { ret = ESP_FAIL; break; }
+        memcpy(dup, use, ul + 1u);
+        if (S->n >= S->cap) {
+            int ncap = S->cap ? S->cap * 2 : 64;
+            char **t = imp_realloc(S->v, (size_t)ncap * sizeof(char *));
+            if (!t) { free(dup); ret = ESP_FAIL; break; }
+            S->v = t; S->cap = ncap;
+        }
+        S->v[S->n++] = dup;
+    }
+    if (ferror(old)) ret = ESP_FAIL;
+    free(line);
+    fclose(old);
+    return ret;
+}
+
+static bool write_v4_overview_schemas(snt4_writer_t *w)
+{
+    static const char *const s_mm =
+        "{\"stream_type\":\"cpap.flow_mm\",\"source\":\"edf_import\",\"kind\":\"periodic\","
+        "\"period_us\":[1000000,1],\"default_encoding\":1,\"channels\":["
+        "{\"name\":\"flow_min\",\"unit\":\"L/min\",\"dtype\":\"i16\",\"scale\":0.6,\"missing\":-32768},"
+        "{\"name\":\"flow_max\",\"unit\":\"L/min\",\"dtype\":\"i16\",\"scale\":0.6,\"missing\":-32768}]}";
+    static const char *const s_pld =
+        "{\"stream_type\":\"cpap.pld\",\"source\":\"edf_import\",\"kind\":\"periodic\","
+        "\"period_us\":[2000000,1],\"default_encoding\":1,\"channels\":["
+        "{\"name\":\"mask_press\",\"unit\":\"cmH2O\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"therapy_press\",\"unit\":\"cmH2O\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"epr_press\",\"unit\":\"cmH2O\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"leak\",\"unit\":\"L/min\",\"dtype\":\"i16\",\"scale\":0.6,\"missing\":-32768},"
+        "{\"name\":\"resp_rate\",\"unit\":\"bpm\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"tid_vol\",\"unit\":\"L\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"min_vent\",\"unit\":\"L/min\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"tgt_vent\",\"unit\":\"L/min\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"ie_ratio\",\"unit\":\"%\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"snore\",\"unit\":\"index\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"flow_lim\",\"unit\":\"index\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"insp_time\",\"unit\":\"s\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768}]}";
+    static const char *const s_sa2 =
+        "{\"stream_type\":\"cpap.sa2\",\"source\":\"edf_import\",\"kind\":\"periodic\","
+        "\"period_us\":[1000000,1],\"default_encoding\":1,\"channels\":["
+        "{\"name\":\"pulse\",\"unit\":\"bpm\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"spo2\",\"unit\":\"%\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768}]}";
+    return snt4_writer_write_schema(w, 1u, 0u, s_mm) == 0 &&
+           snt4_writer_write_schema(w, 2u, 0u, s_pld) == 0 &&
+           snt4_writer_write_schema(w, 3u, 0u, s_sa2) == 0;
+}
+
+static esp_err_t copy_stream_into_overview(const char *src_path, const char *want_type,
+                                           uint16_t dst_stream_id, const char *const *ch_names,
+                                           int n_ch, uint32_t period_us,
+                                           snt4_writer_t *dst_w)
+{
+    if (!src_path) return ESP_OK;
+    struct stat st;
+    if (stat(src_path, &st) != 0) return ESP_OK;
+
+    snt4_channel_desc_t descs[12];
+    for (int i = 0; i < n_ch; i++) {
+        memset(&descs[i], 0, sizeof(descs[i]));
+        snprintf(descs[i].name, sizeof(descs[i].name), "%s", ch_names[i]);
+        descs[i].dtype = SNT4_DTYPE_I16;
+        descs[i].encoding_override = -1;
+    }
+
+    if (snt4_file_is_gzip(src_path)) {
+        snt4_reader_t *r = snt4_reader_open(src_path);
+        if (!r) return ESP_FAIL;
+        uint32_t cap = 512;
+        int16_t *buf = imp_malloc((size_t)n_ch * cap * sizeof(int16_t));
+        if (!buf) { snt4_reader_close(r); return ESP_ERR_NO_MEM; }
+        esp_err_t ret = ESP_OK;
+        snt4_record_t rec;
+        while (snt4_reader_next(r, &rec) > 0) {
+            if (rec.type != SNT4_REC_DATA_BLOCK || !rec.stream ||
+                strcmp(rec.stream->stream_type, want_type) != 0)
+                continue;
+            if (rec.block.n_samples == 0) continue;
+            if (rec.block.n_samples > cap) {
+                int16_t *nb = imp_realloc(buf, (size_t)n_ch * rec.block.n_samples * sizeof(int16_t));
+                if (!nb) { ret = ESP_ERR_NO_MEM; break; }
+                buf = nb;
+                cap = rec.block.n_samples;
+            }
+            void *ptrs[12];
+            for (int i = 0; i < n_ch; i++) ptrs[i] = buf + (size_t)i * cap;
+            if (snt4_reader_decode_channels(&rec, ch_names, ptrs, n_ch) != 0 ||
+                snt4_writer_write_block(dst_w, dst_stream_id, rec.block.start_epoch_us,
+                                        rec.block.duration_us, rec.block.n_samples,
+                                        rec.block.block_flags, rec.block.encoding,
+                                        descs, (const void *const *)ptrs, n_ch) != 0) {
+                ret = ESP_FAIL;
+                break;
+            }
+        }
+        if (snt4_reader_had_error(r)) ret = ESP_FAIL;
+        free(buf);
+        snt4_reader_close(r);
+        return ret;
+    }
+
+    FILE *f = fopen(src_path, "rb");
+    if (!f) return ESP_FAIL;
+    snt_header_t h;
+    if (snt_read_header(f, &h) || h.n_channels != (uint8_t)n_ch || h.sample_bytes != 2) {
+        fclose(f);
+        return ESP_FAIL;
+    }
+    const uint32_t batch = IMP_SNT4_BATCH;
+    int16_t *planar = imp_malloc((size_t)n_ch * batch * sizeof(int16_t));
+    int16_t *inter = imp_malloc((size_t)n_ch * batch * sizeof(int16_t));
+    if (!planar || !inter) {
+        free(planar); free(inter); fclose(f);
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t ret = ESP_OK;
+    int64_t next_us = h.start_epoch_ms * 1000LL;
+    uint32_t rem = h.sample_count;
+    while (rem > 0 && ret == ESP_OK) {
+        uint32_t n = rem < batch ? rem : batch;
+        if (fread(inter, (size_t)n_ch * 2u, n, f) != n) { ret = ESP_FAIL; break; }
+        void *ptrs[12];
+        for (int c = 0; c < n_ch; c++) ptrs[c] = planar + (size_t)c * batch;
+        for (uint32_t i = 0; i < n; i++)
+            for (int c = 0; c < n_ch; c++)
+                planar[(size_t)c * batch + i] = inter[(size_t)i * n_ch + c];
+        uint64_t dur_us = (uint64_t)n * (uint64_t)period_us;
+        if (snt4_writer_write_block(dst_w, dst_stream_id, next_us, dur_us, n,
+                                    0u, SNT4_ENC_PLANAR_DELTA_VARINT,
+                                    descs, (const void *const *)ptrs, n_ch) != 0)
+            ret = ESP_FAIL;
+        next_us += (int64_t)dur_us;
+        rem -= n;
+    }
+    free(planar);
+    free(inter);
+    fclose(f);
+    return ret;
+}
+
+static esp_err_t assemble_overview_snt4(const char *dir, const char *id,
+                                        const char *old_ov, int64_t start_ntp_ms,
+                                        int64_t end_ntp_ms, int64_t shift_ms,
+                                        bool use_mm_stg, bool use_pld_stg,
+                                        bool use_sa2_stg, bool use_ev_stg)
+{
+    static const char *const k_mm_n[2]  = { "flow_min", "flow_max" };
+    static const char *const k_sa2_n[2] = { "pulse", "spo2" };
+
+    char part_path[448], mm_path[448], pld_path[448], sa2_path[448], ev_path[448];
+    snprintf(part_path, sizeof(part_path), "%s/%s_overview.snt.part", dir, id);
+    snprintf(mm_path, sizeof(mm_path), "%s/%s_flow_mm.snt.stg", dir, id);
+    snprintf(pld_path, sizeof(pld_path), "%s/%s_pld.snt.stg", dir, id);
+    snprintf(sa2_path, sizeof(sa2_path), "%s/%s_sa2.snt.stg", dir, id);
+    snprintf(ev_path, sizeof(ev_path), "%s/%s_events.snt.stg", dir, id);
+
+    char leg_mm[448], leg_pld[448], leg_sa2[448];
+    snprintf(leg_mm, sizeof(leg_mm), "%s/%s_flow_mm.snt", dir, id);
+    snprintf(leg_pld, sizeof(leg_pld), "%s/%s_pld.snt", dir, id);
+    snprintf(leg_sa2, sizeof(leg_sa2), "%s/%s_sa2.snt", dir, id);
+
+    snt4_writer_t *ov = snt4_writer_open(part_path, false);
+    if (!ov) return ESP_FAIL;
+
+    esp_err_t ret = ESP_OK;
+    if (!write_v4_overview_schemas(ov)) ret = ESP_FAIL;
+
+    const char *mm_src  = use_mm_stg  ? mm_path  : (old_ov ? old_ov : leg_mm);
+    const char *pld_src = use_pld_stg ? pld_path : (old_ov ? old_ov : leg_pld);
+    const char *sa2_src = use_sa2_stg ? sa2_path : (old_ov ? old_ov : leg_sa2);
+
+    if (ret == ESP_OK) ret = copy_stream_into_overview(mm_src,  "cpap.flow_mm", 1u, k_mm_n,        2,  1000000u, ov);
+    if (ret == ESP_OK) ret = copy_stream_into_overview(pld_src, "cpap.pld",     2u, IMP_PLD_NAMES, 12, 2000000u, ov);
+    if (ret == ESP_OK) ret = copy_stream_into_overview(sa2_src, "cpap.sa2",     3u, k_sa2_n,       2,  1000000u, ov);
+
+    if (ret == ESP_OK) {
+        if (use_ev_stg) {
+            FILE *ef = fopen(ev_path, "r");
+            if (ef) {
+                char *chunk = imp_malloc(8192);
+                char *line = imp_malloc(640);
+                size_t clen = 0;
+                if (!chunk || !line) { ret = ESP_ERR_NO_MEM; }
+                while (ret == ESP_OK && fgets(line, 640, ef)) {
+                    size_t ll = strlen(line);
+                    if (clen + ll > 8192 && clen > 0) {
+                        if (snt4_writer_write_events(ov, 4u, chunk, clen) != 0) ret = ESP_FAIL;
+                        clen = 0;
+                    }
+                    if (ll > 8192) { ret = ESP_FAIL; break; }
+                    memcpy(chunk + clen, line, ll);
+                    clen += ll;
+                }
+                if (ret == ESP_OK && clen > 0) {
+                    if (snt4_writer_write_events(ov, 4u, chunk, clen) != 0) ret = ESP_FAIL;
+                }
+                free(chunk);
+                free(line);
+                fclose(ef);
+            }
+        } else {
+            imp_line_set_t prev_ev = {0};
+            bool unused_v4 = false;
+            if (read_old_overview_events(dir, id, &prev_ev, &unused_v4) == ESP_OK && prev_ev.n > 0) {
+                char *chunk = imp_malloc(8192);
+                size_t clen = 0;
+                if (!chunk) ret = ESP_ERR_NO_MEM;
+                for (int i = 0; i < prev_ev.n && ret == ESP_OK; i++) {
+                    size_t ll = strlen(prev_ev.v[i]);
+                    if (clen + ll > 8192 && clen > 0) {
+                        if (snt4_writer_write_events(ov, 4u, chunk, clen) != 0) ret = ESP_FAIL;
+                        clen = 0;
+                    }
+                    memcpy(chunk + clen, prev_ev.v[i], ll);
+                    clen += ll;
+                }
+                if (ret == ESP_OK && clen > 0) {
+                    if (snt4_writer_write_events(ov, 4u, chunk, clen) != 0) ret = ESP_FAIL;
+                }
+                free(chunk);
+            }
+            line_set_free(&prev_ev);
+        }
+    }
+
+    if (ret == ESP_OK) {
+        char meta[256];
+        snprintf(meta, sizeof(meta),
+                 "{\"fmt\":4,\"source\":\"edf_import\",\"start_epoch_ms\":%lld,"
+                 "\"end_epoch_ms\":%lld,\"clock_drift_ms\":%lld,\"clean_close\":true}",
+                 (long long)start_ntp_ms, (long long)end_ntp_ms, (long long)shift_ms);
+        if (snt4_writer_write_meta(ov, meta) != 0) ret = ESP_FAIL;
+    }
+
+    if (snt4_writer_close(ov) != 0) ret = ESP_FAIL;
+    unlink(mm_path);
+    unlink(pld_path);
+    unlink(sa2_path);
+    unlink(ev_path);
+    if (ret != ESP_OK) unlink(part_path);
+    return ret;
 }
 
 /* Keep previously imported respiratory events when only one annotation
- * file arrives. Rebuild the synthetic usage window from the reconciled
- * anchors, then append genuinely new event lines. */
+ * file arrives.  Reads old events from _overview.snt (or legacy _events.snt)
+ * and stages merged SNTv4 JSONL lines into _events.snt.stg. */
 static esp_err_t stage_merged_events(const char *dir, const char *id,
                                      const imp_cluster_t *cl,
                                      int64_t eve_dev, int64_t wav_dev,
-                                     int64_t end_dev, bool *changed,
-                                     uint8_t *new_kinds)
+                                     int64_t end_dev, int64_t shift_ms,
+                                     bool *changed, uint8_t *new_kinds)
 {
-    imp_line_set_t cand = {0};
+    imp_line_set_t cand = {0}, old_lines = {0}, out_lines = {0};
     *new_kinds = 0;
+    *changed = false;
     uint32_t n_events = 0;
-    if (collect_ann_lines(cl->eve, cl->csl, &cand, &n_events) != ESP_OK) {
+    if (collect_ann_lines(cl->eve, cl->csl, shift_ms, &cand, &n_events) != ESP_OK) {
         line_set_free(&cand);
         return ESP_FAIL;
     }
     bool *seen = imp_calloc(cand.n ? (size_t)cand.n : 1, sizeof(bool));
-    char path[448], part[456];
-    snprintf(path, sizeof(path), "%s/%s_events.snt", dir, id);
-    snprintf(part, sizeof(part), "%s.part", path);
-    FILE *old = fopen(path, "r");
-    FILE *out = old && seen ? fopen(part, "w") : NULL;
+    bool is_v4_old = false;
     esp_err_t ret = ESP_FAIL;
-    if (!old || !out) goto done;
+    if (!seen || read_old_overview_events(dir, id, &old_lines, &is_v4_old) != ESP_OK)
+        goto done;
+
     uint32_t ignored = 0;
-    if (events_render(NULL, NULL, eve_dev, wav_dev, end_dev,
-                      emit_to_file, out, &ignored) != ESP_OK) goto done;
-    char line[640];
-    while (fgets(line, sizeof(line), old)) {
-        if (!strchr(line, '\n')) goto done;
+    if (events_render(NULL, NULL, eve_dev, wav_dev, end_dev, shift_ms,
+                      emit_to_set, &out_lines, &ignored) != ESP_OK) goto done;
+
+    for (int j = 0; j < old_lines.n; j++) {
+        const char *line = old_lines.v[j];
         if (strstr(line, "\"dataId\":\"UsageEvents-TherapyStatusEvents\""))
             continue;
-        if (fputs(line, out) < 0) goto done;
+        size_t ll = strlen(line);
+        char *dup = imp_malloc(ll + 1u);
+        if (!dup) goto done;
+        memcpy(dup, line, ll + 1u);
+        if (out_lines.n >= out_lines.cap) {
+            int ncap = out_lines.cap ? out_lines.cap * 2 : 64;
+            char **t = imp_realloc(out_lines.v, (size_t)ncap * sizeof(char *));
+            if (!t) { free(dup); goto done; }
+            out_lines.v = t; out_lines.cap = ncap;
+        }
+        out_lines.v[out_lines.n++] = dup;
+
         bool found = false;
         for (int i = 0; i < cand.n; i++) {
             if (!seen[i] && !strcmp(line, cand.v[i])) {
@@ -3872,52 +4434,51 @@ static esp_err_t stage_merged_events(const char *dir, const char *id,
         bool respiratory = strstr(line, "\"dataId\":\"TherapyEvents-RespiratoryEvents\"") != NULL;
         bool csl_event = strstr(line, "\"event\":\"CsrStart\"") ||
                          strstr(line, "\"event\":\"CsrEnd\"");
-        if (respiratory && (csl_event ? cl->csl != NULL : cl->eve != NULL) &&
-            !found) {
+        if (respiratory && (csl_event ? cl->csl != NULL : cl->eve != NULL) && !found) {
             ret = ESP_ERR_NOT_SUPPORTED;
             goto done;
         }
     }
-    if (ferror(old)) goto done;
     for (int i = 0; i < cand.n; i++) {
         if (seen[i]) continue;
-        if (fputs(cand.v[i], out) < 0) goto done;
+        size_t ll = strlen(cand.v[i]);
+        char *dup = imp_malloc(ll + 1u);
+        if (!dup) goto done;
+        memcpy(dup, cand.v[i], ll + 1u);
+        if (out_lines.n >= out_lines.cap) {
+            int ncap = out_lines.cap ? out_lines.cap * 2 : 64;
+            char **t = imp_realloc(out_lines.v, (size_t)ncap * sizeof(char *));
+            if (!t) { free(dup); goto done; }
+            out_lines.v = t; out_lines.cap = ncap;
+        }
+        out_lines.v[out_lines.n++] = dup;
         bool csl = strstr(cand.v[i], "\"event\":\"CsrStart\"") ||
                    strstr(cand.v[i], "\"event\":\"CsrEnd\"");
         *new_kinds |= (uint8_t)(1u << (csl ? 4 : 3));
     }
-    if (imp_flush_close(out, part) != ESP_OK) {
-        out = NULL;
-        goto done;
+
+    *changed = (out_lines.n != old_lines.n);
+    for (int i = 0; !*changed && i < out_lines.n; i++) {
+        if (strcmp(out_lines.v[i], old_lines.v[i]) != 0) *changed = true;
     }
-    out = NULL;
-    fclose(old);
-    old = fopen(path, "rb");
-    FILE *next = fopen(part, "rb");
-    if (!old || !next) {
-        if (next) fclose(next);
-        goto done;
+
+    char stg_path[456];
+    snprintf(stg_path, sizeof(stg_path), "%s/%s_events.snt.stg", dir, id);
+    FILE *out = fopen(stg_path, "w");
+    if (!out) goto done;
+    bool wok = true;
+    for (int i = 0; i < out_lines.n && wok; i++) {
+        if (fputs(out_lines.v[i], out) < 0) wok = false;
     }
-    *changed = false;
-    unsigned char a[512], b[512];
-    for (;;) {
-        size_t na = fread(a, 1, sizeof(a), old);
-        size_t nb = fread(b, 1, sizeof(b), next);
-        if (na != nb || memcmp(a, b, na)) { *changed = true; break; }
-        if (na < sizeof(a)) {
-            if (ferror(old) || ferror(next)) { fclose(next); goto done; }
-            break;
-        }
-    }
-    fclose(next);
-    if (!*changed) unlink(part);
-    ret = ESP_OK;
+    if (wok) ret = imp_flush_close(out, stg_path);
+    else { fclose(out); unlink(stg_path); ret = ESP_FAIL; }
+    if (ret == ESP_OK && !*changed) unlink(stg_path);
+
 done:
-    if (old) fclose(old);
-    if (out) fclose(out);
-    if (ret != ESP_OK) unlink(part);
     free(seen);
     line_set_free(&cand);
+    line_set_free(&old_lines);
+    line_set_free(&out_lines);
     return ret;
 }
 
@@ -3941,9 +4502,18 @@ static bool frozen_exact_duplicate(const char *dir, const char *id,
     if (stat(path, &st) == 0 || errno != ENOENT) return false;
     snprintf(path, sizeof(path), "%s/%s_augment.pending", dir, id);
     if (stat(path, &st) == 0 || errno != ENOENT) return false;
-    static const char *const artifacts[] = {
+    char ov_path[448];
+    snprintf(ov_path, sizeof(ov_path), "%s/%s_overview.snt", dir, id);
+    const cJSON *fmt_j = cJSON_GetObjectItemCaseSensitive(manifest, "fmt");
+    bool is_v4 = (cJSON_IsNumber(fmt_j) && fmt_j->valuedouble == 4.0) ||
+                 (stat(ov_path, &st) == 0);
+    static const char *const artifacts_v2[] = {
         "_flow.snt", "_pld.snt", "_sa2.snt", "_events.snt", "_events.snt"
     };
+    static const char *const artifacts_v4[] = {
+        "_flow.snt", "_overview.snt", "_overview.snt", "_overview.snt", "_overview.snt"
+    };
+    const char *const *artifacts = is_v4 ? artifacts_v4 : artifacts_v2;
     uint8_t offered = 0;
     for (int i = 0; i < 5; i++) {
         const imp_file_t *file = cluster_source(cl, i);
@@ -4093,7 +4663,7 @@ static esp_err_t augment_sourced_session(const char *dir, const char *id,
         if (!change_pld) remove_staged_stream(dir, id, "pld");
     }
     esp_err_t event_result = stage_merged_events(dir, id, cl, eve_dev, wav_dev,
-                                                 end_dev, &events_changed,
+                                                 end_dev, shift, &events_changed,
                                                  &new_event_kinds);
     if (event_result == ESP_ERR_NOT_SUPPORTED) goto conflict;
     if (event_result != ESP_OK) goto done;
@@ -4154,6 +4724,16 @@ static esp_err_t augment_sourced_session(const char *dir, const char *id,
         if (preserve_overflowing_drift(dir, id, mj) != ESP_OK) goto done;
         manifest_enforce_cap(mj);
         if (!manifest_fits_reader_limit(mj)) goto done;
+        if (change_brp || change_sa2 || change_pld || events_changed) {
+            char old_ov[448];
+            snprintf(old_ov, sizeof(old_ov), "%s/%s_overview.snt", dir, id);
+            struct stat ov_st;
+            const char *use_old_ov = (stat(old_ov, &ov_st) == 0) ? old_ov : NULL;
+            if (assemble_overview_snt4(dir, id, use_old_ov, start_ntp, end_ntp, shift,
+                                       change_brp, change_pld, change_sa2,
+                                       events_changed) != ESP_OK) goto done;
+            manifest_set_num(mj, "fmt", 4);
+        }
         /* A manifest is published last. If power or a write fails after
          * replacing any stream, a retry must republish the offered sources
          * and refresh the manifest/export even when the bytes now match. */
@@ -4179,9 +4759,8 @@ done:
         remove_staged_stream(dir, id, "press");
         remove_staged_stream(dir, id, "sa2");
         remove_staged_stream(dir, id, "pld");
-        char ep[456];
-        snprintf(ep, sizeof(ep), "%s/%s_events.snt.part", dir, id);
-        unlink(ep);
+        remove_staged_stream(dir, id, "overview");
+        remove_staged_stream(dir, id, "events");
     }
     cJSON_Delete(mj);
     return ret;
@@ -4319,43 +4898,33 @@ static esp_err_t commit_session(imp_work_t *w, const imp_cluster_t *cl,
         if (write_missing_sa2(dir, w->id, wav_ntp, (uint32_t)wav_secs,
                               &n_sa2) != ESP_OK) goto out;
     }
-    /* Empty streams for kinds the source didn't carry → header-only EDFs
-     * on re-export (matches sub-60 s session behaviour).  Staged as .part
-     * like everything else; publish_parts() renames them.  Each stub is
-     * gated on its own stream being absent — writing _sa2.snt here when a
-     * real sa2.part was just staged would clobber it. */
+    /* Empty streams for kinds the source didn't carry → header/schema-only
+     * EDFs on re-export (matches sub-60 s session behaviour). */
     if (!have_brp) {
-        struct { const char *sfx; uint8_t ch; uint16_t hz; uint8_t tier; } T[] = {
-            { "_flow.snt",    1, 250, SNT_TIER_RAW },
-            { "_press.snt",   1, 250, SNT_TIER_RAW },
-            { "_flow_mm.snt", 2, 10,  SNT_TIER_MINMAX },
-        };
-        for (int i = 0; i < 3; i++) {
-            char p[400];
-            snt_w_t t;
-            snprintf(p, sizeof(p), "%s/%s%s", dir, w->id, T[i].sfx);
-            if (snt_w_open(&t, p, T[i].ch, T[i].hz, T[i].tier, wav_ntp) != ESP_OK ||
-                snt_w_flush(&t) != ESP_OK) goto out;
-        }
-    }
-    if (n_sa2 == 0) {
+        static const char *const k_f_n[1] = { "flow" };
+        static const char *const k_f_u[1] = { "L/min" };
+        static const char *const k_f_s[1] = { "0.6" };
+        static const char *const k_p_n[1] = { "press" };
+        static const char *const k_p_u[1] = { "cmH2O" };
+        static const char *const k_p_s[1] = { "0.01" };
         char p[400];
-        snt_w_t t;
-        snprintf(p, sizeof(p), "%s/%s_sa2.snt", dir, w->id);
-        if (snt_w_open(&t, p, 2, 10, SNT_TIER_RAW, wav_ntp) != ESP_OK ||
-            snt_w_flush(&t) != ESP_OK) goto out;
-    }
-    if (!have_pld) {
-        char p[400];
-        snt_w_t t;
-        snprintf(p, sizeof(p), "%s/%s_pld.snt", dir, w->id);
-        if (snt_w_open(&t, p, 12, 5, SNT_TIER_RAW, wav_ntp) != ESP_OK ||
-            snt_w_flush(&t) != ESP_OK) goto out;
+        imp_snt4_w_t t;
+        snprintf(p, sizeof(p), "%s/%s_flow.snt", dir, w->id);
+        if (imp_snt4_open(&t, p, ".part", "cpap.flow", 40000u, 1, k_f_n, k_f_u, k_f_s, wav_ntp) != ESP_OK ||
+            imp_snt4_finish(&t) != ESP_OK) goto out;
+        snprintf(p, sizeof(p), "%s/%s_press.snt", dir, w->id);
+        if (imp_snt4_open(&t, p, ".part", "cpap.press", 40000u, 1, k_p_n, k_p_u, k_p_s, wav_ntp) != ESP_OK ||
+            imp_snt4_finish(&t) != ESP_OK) goto out;
     }
 
-    /* ── Events → staged .part ── */
+    /* ── Events → staged .stg ── */
     if (write_events_snt(dir, w->id, cl->eve, cl->csl,
-                         cl->eve_ts, wav_dev, end_dev, &n_ev) != ESP_OK)
+                         cl->eve_ts, wav_dev, end_dev, shift, &n_ev) != ESP_OK)
+        goto out;
+
+    /* Assemble consolidated <id>_overview.snt.part from staged streams + events */
+    if (assemble_overview_snt4(dir, w->id, NULL, start_ntp, end_ntp, shift,
+                               have_brp, have_pld, (n_sa2 > 0), true) != ESP_OK)
         goto out;
 
     /* ── Drift sidecar: embed verbatim, or project + relocate (see above) ── */
@@ -4401,7 +4970,7 @@ static esp_err_t commit_session(imp_work_t *w, const imp_cluster_t *cl,
         imp_epoch_to_local_iso(end_ntp, iso, sizeof(iso));
         cJSON_AddStringToObject(r, "end_iso", iso);
         cJSON_AddStringToObject(r, "state", "completed");
-        cJSON_AddNumberToObject(r, "fmt", 2);
+        cJSON_AddNumberToObject(r, "fmt", 4);
         cJSON_AddBoolToObject(r, "pre_gated", true);
         cJSON_AddNumberToObject(r, "waveform_offset_ms", (double)wav_off_ms);
         cJSON_AddNumberToObject(r, "brp_samples", (double)n_flow);
@@ -5099,10 +5668,152 @@ static int32_t hist_pct(const uint32_t *hist, int bins, int32_t lo,
     return lo + (int32_t)((int64_t)(bins - 1) * step_milli / 1000);
 }
 
-/* Build a spool day record from the imported sessions of streams/<day>.
- * Fills SessionModeEntries from manifests and event indices by counting
- * *End events in each _events.snt; computes PLD/SpO2 percentiles with a
- * bounded two-pass histogram per channel. */
+static void scan_day_event_line(const char *line, int *cnt_oai, int *cnt_cai,
+                                int *cnt_uai, int *cnt_hyp, int *cnt_rera,
+                                int64_t *csr_t0, int64_t *csr_min)
+{
+    if (strstr(line, "\"ObstructiveApneaEnd\"")) (*cnt_oai)++;
+    else if (strstr(line, "\"CentralApneaEnd\"")) (*cnt_cai)++;
+    else if (strstr(line, "\"ApneaEnd\"")) (*cnt_uai)++;
+    else if (strstr(line, "\"HypopneaEnd\"")) (*cnt_hyp)++;
+    else if (strstr(line, "\"ReraEnd\"")) (*cnt_rera)++;
+    else if (strstr(line, "\"CsrStart\"")) {
+        const char *rt = strstr(line, "\"reportTime\":\"");
+        if (rt) *csr_t0 = as11_time_parse_iso8601_ms(rt + 14);
+    } else if (strstr(line, "\"CsrEnd\"") && *csr_t0 >= 0) {
+        const char *rt = strstr(line, "\"reportTime\":\"");
+        if (rt) {
+            int64_t t = as11_time_parse_iso8601_ms(rt + 14);
+            if (t > *csr_t0) *csr_min += (t - *csr_t0) / 60000;
+        }
+        *csr_t0 = -1;
+    }
+}
+
+static void scan_day_hist_file(const char *dir, const char *nm, bool pass_b,
+                               int32_t lo[6], int32_t hi[6], uint32_t cnt[6],
+                               uint32_t (*hist)[2048])
+{
+    size_t nl = strlen(nm);
+    bool is_ov  = nl > 13 && !strcmp(nm + nl - 13, "_overview.snt");
+    bool is_pld = nl > 8  && !strcmp(nm + nl - 8,  "_pld.snt");
+    bool is_sa2 = nl > 8  && !strcmp(nm + nl - 8,  "_sa2.snt");
+    if (!is_ov && !is_pld && !is_sa2) return;
+
+    char fp[600];
+    if (!is_ov) {
+        snprintf(fp, sizeof(fp), "%s/%.*s_overview.snt", dir, (int)(nl - 8), nm);
+        struct stat st;
+        if (stat(fp, &st) == 0) return;
+    }
+
+    if (snprintf(fp, sizeof(fp), "%s/%s", dir, nm) >= (int)sizeof(fp)) return;
+    if (is_ov || snt4_file_is_gzip(fp)) {
+        static const char *const k_pld_want[5] = {
+            "mask_press", "leak", "resp_rate", "tid_vol", "min_vent"
+        };
+        static const char *const k_sa2_want[1] = { "spo2" };
+        snt4_reader_t *r = snt4_reader_open(fp);
+        if (!r) return;
+        uint32_t cap = 512;
+        int16_t *buf = imp_malloc(5u * cap * sizeof(int16_t));
+        if (!buf) { snt4_reader_close(r); return; }
+        snt4_record_t rec;
+        while (snt4_reader_next(r, &rec) > 0) {
+            if (rec.type != SNT4_REC_DATA_BLOCK || !rec.stream || rec.block.n_samples == 0)
+                continue;
+            bool pld_blk = strcmp(rec.stream->stream_type, "cpap.pld") == 0;
+            bool sa2_blk = strcmp(rec.stream->stream_type, "cpap.sa2") == 0;
+            if (!pld_blk && !sa2_blk) continue;
+            if (rec.block.n_samples > cap) {
+                int16_t *nb = imp_realloc(buf, 5u * rec.block.n_samples * sizeof(int16_t));
+                if (!nb) break;
+                buf = nb;
+                cap = rec.block.n_samples;
+            }
+            if (pld_blk) {
+                void *ptrs[5];
+                for (int c = 0; c < 5; c++) ptrs[c] = buf + (size_t)c * cap;
+                if (snt4_reader_decode_channels(&rec, k_pld_want, ptrs, 5) == 0) {
+                    for (uint32_t i = 0; i < rec.block.n_samples; i++) {
+                        for (int c = 0; c < 5; c++) {
+                            int32_t v = ((const int16_t *)ptrs[c])[i];
+                            if (v == SNT_MISSING) continue;
+                            if (!pass_b) {
+                                if (!cnt[c] || v < lo[c]) lo[c] = v;
+                                if (!cnt[c] || v > hi[c]) hi[c] = v;
+                                cnt[c]++;
+                            } else if (cnt[c] && hi[c] > lo[c]) {
+                                int b = (int)(((int64_t)(v - lo[c]) * 2047) / (hi[c] - lo[c]));
+                                if (b < 0) b = 0;
+                                if (b > 2047) b = 2047;
+                                hist[c][b]++;
+                            }
+                        }
+                    }
+                }
+            } else {
+                void *ptrs[1] = { buf };
+                if (snt4_reader_decode_channels(&rec, k_sa2_want, ptrs, 1) == 0) {
+                    for (uint32_t i = 0; i < rec.block.n_samples; i++) {
+                        int32_t v = buf[i];
+                        if (v == SNT_MISSING) continue;
+                        if (!pass_b) {
+                            if (!cnt[5] || v < lo[5]) lo[5] = v;
+                            if (!cnt[5] || v > hi[5]) hi[5] = v;
+                            cnt[5]++;
+                        } else if (cnt[5] && hi[5] > lo[5]) {
+                            int b = (int)(((int64_t)(v - lo[5]) * 2047) / (hi[5] - lo[5]));
+                            if (b < 0) b = 0;
+                            if (b > 2047) b = 2047;
+                            hist[5][b]++;
+                        }
+                    }
+                }
+            }
+        }
+        free(buf);
+        snt4_reader_close(r);
+        return;
+    }
+
+    static const int PC_CH[6] = { 0, 3, 4, 5, 6, -2 };  /* -2 → sa2 ch1 */
+    FILE *f = fopen(fp, "rb");
+    if (!f) return;
+    snt_header_t h;
+    if (fread(&h, 1, sizeof(h), f) != sizeof(h) ||
+        h.magic != SNT_MAGIC || h.n_channels == 0) { fclose(f); return; }
+    int16_t *buf = imp_malloc(512u * sizeof(int16_t));
+    if (!buf) { fclose(f); return; }
+    size_t nf;
+    while ((nf = fread(buf, (size_t)h.n_channels * 2, 512 / h.n_channels, f)) > 0) {
+        for (size_t i = 0; i < nf; i++) {
+            const int16_t *fr = buf + i * h.n_channels;
+            for (int c = 0; c < 6; c++) {
+                int ch = PC_CH[c];
+                if (is_sa2 != (ch == -2)) continue;
+                if (ch == -2) ch = 1;
+                if (ch >= (int)h.n_channels) continue;
+                int32_t v = fr[ch];
+                if (v == SNT_MISSING) continue;
+                if (!pass_b) {
+                    if (!cnt[c] || v < lo[c]) lo[c] = v;
+                    if (!cnt[c] || v > hi[c]) hi[c] = v;
+                    cnt[c]++;
+                } else if (cnt[c] && hi[c] > lo[c]) {
+                    int b = (int)(((int64_t)(v - lo[c]) * 2047) / (hi[c] - lo[c]));
+                    if (b < 0) b = 0;
+                    if (b > 2047) b = 2047;
+                    hist[c][b]++;
+                }
+            }
+        }
+    }
+    free(buf);
+    fclose(f);
+}
+
+/* Build a spool day record from the imported sessions of streams/<day>. */
 static esp_err_t synthesize_day_spool(const char *day, bool *out_wrote)
 {
     if (out_wrote) *out_wrote = false;
@@ -5168,31 +5879,48 @@ static esp_err_t synthesize_day_spool(const char *day, bool *out_wrote)
         n_sess++;
 
         /* events → indices */
-        char ep[360];
-        snprintf(ep, sizeof(ep), "%s/%.*s_events.snt", dir, (int)(nl - 13), nm);
-        FILE *ef = fopen(ep, "r");
-        if (ef) {
-            char line[640];
-            int64_t csr_t0 = -1;
-            while (fgets(line, sizeof(line), ef)) {
-                if (strstr(line, "\"ObstructiveApneaEnd\"")) cnt_oai++;
-                else if (strstr(line, "\"CentralApneaEnd\"")) cnt_cai++;
-                else if (strstr(line, "\"ApneaEnd\"")) cnt_uai++;
-                else if (strstr(line, "\"HypopneaEnd\"")) cnt_hyp++;
-                else if (strstr(line, "\"ReraEnd\"")) cnt_rera++;
-                else if (strstr(line, "\"CsrStart\"")) {
-                    const char *rt = strstr(line, "\"reportTime\":\"");
-                    if (rt) csr_t0 = as11_time_parse_iso8601_ms(rt + 14);
-                } else if (strstr(line, "\"CsrEnd\"") && csr_t0 >= 0) {
-                    const char *rt = strstr(line, "\"reportTime\":\"");
-                    if (rt) {
-                        int64_t t = as11_time_parse_iso8601_ms(rt + 14);
-                        if (t > csr_t0) csr_min += (t - csr_t0) / 60000;
+        char ovp[360];
+        snprintf(ovp, sizeof(ovp), "%s/%.*s_overview.snt", dir, (int)(nl - 13), nm);
+        if (snt4_file_is_gzip(ovp)) {
+            snt4_reader_t *r4 = snt4_reader_open(ovp);
+            if (r4) {
+                char *line = imp_malloc(640);
+                snt4_record_t rec;
+                int64_t csr_t0 = -1;
+                while (line && snt4_reader_next(r4, &rec) > 0) {
+                    if (rec.type != SNT4_REC_EVENT_BLOCK || !rec.payload || rec.payload_len == 0)
+                        continue;
+                    const char *p = (const char *)rec.payload;
+                    const char *end = p + rec.payload_len;
+                    while (p < end) {
+                        const char *nl_p = memchr(p, '\n', (size_t)(end - p));
+                        size_t llen = nl_p ? (size_t)(nl_p - p) : (size_t)(end - p);
+                        if (llen > 0 && llen < 640) {
+                            memcpy(line, p, llen);
+                            line[llen] = '\0';
+                            scan_day_event_line(line, &cnt_oai, &cnt_cai, &cnt_uai,
+                                                &cnt_hyp, &cnt_rera, &csr_t0, &csr_min);
+                        }
+                        p = nl_p ? (nl_p + 1) : end;
                     }
-                    csr_t0 = -1;
                 }
+                free(line);
+                snt4_reader_close(r4);
             }
-            fclose(ef);
+        } else {
+            char ep[360];
+            snprintf(ep, sizeof(ep), "%s/%.*s_events.snt", dir, (int)(nl - 13), nm);
+            FILE *ef = fopen(ep, "r");
+            if (ef) {
+                char *line = imp_malloc(640);
+                int64_t csr_t0 = -1;
+                while (line && fgets(line, 640, ef)) {
+                    scan_day_event_line(line, &cnt_oai, &cnt_cai, &cnt_uai,
+                                        &cnt_hyp, &cnt_rera, &csr_t0, &csr_min);
+                }
+                free(line);
+                fclose(ef);
+            }
         }
     }
 
@@ -5236,7 +5964,6 @@ static esp_err_t synthesize_day_spool(const char *day, bool *out_wrote)
      * Pass A streams each file for [min,max,count]; pass B bins over that
      * range (≤2048 bins/channel).  Raw spool values are phys×100 — the
      * same units the .snt stores, so no rescaling is needed. */
-    static const int PC_CH[6] = { 0, 3, 4, 5, 6, -2 };  /* -2 → sa2 ch1 */
     static const int PC_FD[6] = {
         SF_MEAN_MASK_PRESS, SF_LEAK, SF_RESP_RATE, SF_TIDAL_VOL,
         SF_MIN_VENT, SF_SPO2
@@ -5248,38 +5975,7 @@ static esp_err_t synthesize_day_spool(const char *day, bool *out_wrote)
     /* scan A: ranges */
     d = opendir(dir);
     while (d && (ent = readdir(d)) != NULL) {
-        const char *nm = ent->d_name;
-        size_t nl = strlen(nm);
-        bool is_pld = nl > 8 && !strcmp(nm + nl - 8, "_pld.snt");
-        bool is_sa2 = nl > 8 && !strcmp(nm + nl - 8, "_sa2.snt");
-        if (!is_pld && !is_sa2) continue;
-        char fp[600];
-        snprintf(fp, sizeof(fp), "%s/%s", dir, nm);
-        FILE *f = fopen(fp, "rb");
-        if (!f) continue;
-        snt_header_t h;
-        if (fread(&h, 1, sizeof(h), f) != sizeof(h) ||
-            h.magic != SNT_MAGIC || h.n_channels == 0) { fclose(f); continue; }
-        int16_t buf[512];
-        size_t nf;
-        while ((nf = fread(buf, (size_t)h.n_channels * 2,
-                          512 / h.n_channels, f)) > 0) {
-            for (size_t i = 0; i < nf; i++) {
-                const int16_t *fr = buf + i * h.n_channels;
-                for (int c = 0; c < 6; c++) {
-                    int ch = PC_CH[c];
-                    if (is_sa2 != (ch == -2)) continue;
-                    if (ch == -2) ch = 1;
-                    if (ch >= (int)h.n_channels) continue;
-                    int32_t v = fr[ch];
-                    if (v == SNT_MISSING) continue;
-                    if (!cnt[c] || v < lo[c]) lo[c] = v;
-                    if (!cnt[c] || v > hi[c]) hi[c] = v;
-                    cnt[c]++;
-                }
-            }
-        }
-        fclose(f);
+        scan_day_hist_file(dir, ent->d_name, false, lo, hi, cnt, NULL);
     }
     if (d) closedir(d);
 
@@ -5288,40 +5984,7 @@ static esp_err_t synthesize_day_spool(const char *day, bool *out_wrote)
         /* scan B: fill bins */
         d = opendir(dir);
         while (d && (ent = readdir(d)) != NULL) {
-            const char *nm = ent->d_name;
-            size_t nl = strlen(nm);
-            bool is_pld = nl > 8 && !strcmp(nm + nl - 8, "_pld.snt");
-            bool is_sa2 = nl > 8 && !strcmp(nm + nl - 8, "_sa2.snt");
-            if (!is_pld && !is_sa2) continue;
-            char fp[600];
-            snprintf(fp, sizeof(fp), "%s/%s", dir, nm);
-            FILE *f = fopen(fp, "rb");
-            if (!f) continue;
-            snt_header_t h;
-            if (fread(&h, 1, sizeof(h), f) != sizeof(h) ||
-                h.magic != SNT_MAGIC || h.n_channels == 0) { fclose(f); continue; }
-            int16_t buf[512];
-            size_t nf;
-            while ((nf = fread(buf, (size_t)h.n_channels * 2,
-                              512 / h.n_channels, f)) > 0) {
-                for (size_t i = 0; i < nf; i++) {
-                    const int16_t *fr = buf + i * h.n_channels;
-                    for (int c = 0; c < 6; c++) {
-                        int ch = PC_CH[c];
-                        if (is_sa2 != (ch == -2)) continue;
-                        if (!cnt[c] || hi[c] <= lo[c]) continue;
-                        if (ch == -2) ch = 1;
-                        if (ch >= (int)h.n_channels) continue;
-                        int32_t v = fr[ch];
-                        if (v == SNT_MISSING) continue;
-                        int b = (int)(((int64_t)(v - lo[c]) * 2047) / (hi[c] - lo[c]));
-                        if (b < 0) b = 0;
-                        if (b > 2047) b = 2047;
-                        hist[c][b]++;
-                    }
-                }
-            }
-            fclose(f);
+            scan_day_hist_file(dir, ent->d_name, true, lo, hi, cnt, hist);
         }
         if (d) closedir(d);
 

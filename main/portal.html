@@ -5084,9 +5084,308 @@ var dashClampToCpap = false;
  * 'somnotrace_prefer_as11_oxi'. */
 var dashPreferAs11Oxi = false;
 
+/* ── SNTv4 container decoder (spec v1: SNT4 + TLVs 0x01..0x05) ─────── */
+function parseSntV4(buf) {
+  if (!buf || buf.byteLength < 8) return null;
+  var bytes = new Uint8Array(buf);
+  var dv = new DataView(buf);
+  if (dv.getUint32(0, true) !== 0x34544e53 || bytes[4] !== 1) return null;
+
+  var decUtf8 = (typeof TextDecoder !== 'undefined') ? new TextDecoder('utf-8') : null;
+  function utf8(u8) {
+    if (decUtf8) return decUtf8.decode(u8);
+    var s = '';
+    for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+    return s;
+  }
+  function dtypeInfo(dt) {
+    if (dt === 'i8')  return { bits: 8,  bytes: 1, signed: true,  isFloat: false };
+    if (dt === 'u8')  return { bits: 8,  bytes: 1, signed: false, isFloat: false };
+    if (dt === 'i16') return { bits: 16, bytes: 2, signed: true,  isFloat: false };
+    if (dt === 'u16') return { bits: 16, bytes: 2, signed: false, isFloat: false };
+    if (dt === 'i32') return { bits: 32, bytes: 4, signed: true,  isFloat: false };
+    if (dt === 'u32') return { bits: 32, bytes: 4, signed: false, isFloat: false };
+    if (dt === 'i64') return { bits: 64, bytes: 8, signed: true,  isFloat: false };
+    if (dt === 'u64') return { bits: 64, bytes: 8, signed: false, isFloat: false };
+    if (dt === 'f32') return { bits: 32, bytes: 4, signed: true,  isFloat: true  };
+    return null;
+  }
+  function toSigned(u, info) {
+    var mask = (1n << BigInt(info.bits)) - 1n;
+    u &= mask;
+    if (info.signed && (u & (1n << BigInt(info.bits - 1)))) {
+      u -= (1n << BigInt(info.bits));
+    }
+    return Number(u);
+  }
+  function readUleb(posObj) {
+    var val = 0n, shift = 0n;
+    while (posObj.p < bytes.length) {
+      var b = bytes[posObj.p++];
+      val |= BigInt(b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return val;
+      shift += 7n;
+    }
+    throw new Error('truncated varint');
+  }
+  function zigzagDecode(u) {
+    return (u & 1n) ? -((u >> 1n) + 1n) : (u >> 1n);
+  }
+  function readElemLe(p, nBytes) {
+    var u = 0n;
+    for (var b = 0; b < nBytes; b++) {
+      u |= BigInt(bytes[p + b]) << BigInt(8 * b);
+    }
+    return u;
+  }
+
+  var streams = {};
+  var events = [];
+  var meta = {};
+  var timeAdjustments = [];
+  var summary = null;
+  var off = 8;
+
+  while (off + 8 <= bytes.length) {
+    var recType = bytes[off];
+    var recFlags = bytes[off + 1];
+    var streamId = dv.getUint16(off + 2, true);
+    var payloadLen = dv.getUint32(off + 4, true);
+    off += 8;
+    if (off + payloadLen > bytes.length) break;
+    var end = off + payloadLen;
+
+    if (recType === 0x01) {
+      try {
+        var schema = JSON.parse(utf8(bytes.subarray(off, end)));
+        var existing = streams[streamId];
+        if (recFlags & 0x01) {
+          events = events.filter(function(ev) { return ev.streamId !== streamId; });
+          existing = null;
+        }
+        streams[streamId] = {
+          streamId: streamId,
+          schema: schema,
+          blocks: existing ? existing.blocks : []
+        };
+      } catch (e) {}
+    } else if (recType === 0x02) {
+      var st = streams[streamId];
+      if (st && payloadLen >= 24) {
+        var startUs = Number(dv.getBigInt64(off, true));
+        var durUs = Number(dv.getBigUint64(off + 8, true));
+        var nSamples = dv.getUint32(off + 16, true);
+        var blockFlags = dv.getUint16(off + 20, true);
+        var blkEnc = bytes[off + 22];
+        var chs = (st.schema && Array.isArray(st.schema.channels)) ? st.schema.channels : [];
+        var defEnc = (st.schema && typeof st.schema.default_encoding === 'number') ? st.schema.default_encoding : 0;
+        var posObj = { p: off + 24 };
+        var cols = {};
+        var decodeOk = true;
+        try {
+          for (var c = 0; c < chs.length; c++) {
+            var ch = chs[c];
+            var info = dtypeInfo(ch.dtype);
+            if (!info) { decodeOk = false; break; }
+            var enc = (typeof ch.encoding === 'number') ? ch.encoding : (blkEnc != null ? blkEnc : defEnc);
+            var arr = info.isFloat ? new Float64Array(nSamples) : new Array(nSamples);
+            if (enc === 0) {
+              var need = nSamples * info.bytes;
+              if (posObj.p + need > end) { decodeOk = false; break; }
+              for (var i = 0; i < nSamples; i++) {
+                var p = posObj.p + i * info.bytes;
+                if (ch.dtype === 'f32') arr[i] = dv.getFloat32(p, true);
+                else if (ch.dtype === 'i8') arr[i] = dv.getInt8(p);
+                else if (ch.dtype === 'u8') arr[i] = dv.getUint8(p);
+                else if (ch.dtype === 'i16') arr[i] = dv.getInt16(p, true);
+                else if (ch.dtype === 'u16') arr[i] = dv.getUint16(p, true);
+                else if (ch.dtype === 'i32') arr[i] = dv.getInt32(p, true);
+                else if (ch.dtype === 'u32') arr[i] = dv.getUint32(p, true);
+                else if (ch.dtype === 'i64') arr[i] = Number(dv.getBigInt64(p, true));
+                else arr[i] = Number(dv.getBigUint64(p, true));
+              }
+              posObj.p += need;
+            } else if (enc === 1 && !info.isFloat) {
+              if (nSamples > 0) {
+                if (posObj.p + info.bytes > end) { decodeOk = false; break; }
+                var mask1 = (1n << BigInt(info.bits)) - 1n;
+                var prev1 = readElemLe(posObj.p, info.bytes) & mask1;
+                posObj.p += info.bytes;
+                arr[0] = toSigned(prev1, info);
+                for (var i1 = 1; i1 < nSamples; i1++) {
+                  var d1u = zigzagDecode(readUleb(posObj));
+                  prev1 = (prev1 + d1u) & mask1;
+                  arr[i1] = toSigned(prev1, info);
+                }
+              }
+            } else if (enc === 2 && !info.isFloat) {
+              var need2 = nSamples * info.bytes;
+              if (posObj.p + need2 > end) { decodeOk = false; break; }
+              if (nSamples > 0) {
+                var mask2 = (1n << BigInt(info.bits)) - 1n;
+                var prev2 = readElemLe(posObj.p, info.bytes) & mask2;
+                arr[0] = toSigned(prev2, info);
+                var nRem = nSamples - 1;
+                var shufOff = posObj.p + info.bytes;
+                for (var i2 = 1; i2 < nSamples; i2++) {
+                  var zz2 = 0n;
+                  for (var lane = 0; lane < info.bytes; lane++) {
+                    zz2 |= BigInt(bytes[shufOff + lane * nRem + (i2 - 1)]) << BigInt(8 * lane);
+                  }
+                  prev2 = (prev2 + zigzagDecode(zz2)) & mask2;
+                  arr[i2] = toSigned(prev2, info);
+                }
+              }
+              posObj.p += need2;
+            } else if (enc === 3 && !info.isFloat) {
+              if (nSamples > 0) {
+                if (posObj.p + info.bytes > end) { decodeOk = false; break; }
+                var mask3 = (1n << BigInt(info.bits)) - 1n;
+                var prevSample = readElemLe(posObj.p, info.bytes) & mask3;
+                posObj.p += info.bytes;
+                arr[0] = toSigned(prevSample, info);
+                var prevDelta = 0n;
+                for (var i3 = 1; i3 < nSamples; i3++) {
+                  var d3 = zigzagDecode(readUleb(posObj));
+                  var delta = (i3 >= 2) ? ((prevDelta + d3) & mask3) : (d3 & mask3);
+                  prevDelta = delta;
+                  prevSample = (prevSample + delta) & mask3;
+                  arr[i3] = toSigned(prevSample, info);
+                }
+              }
+            } else {
+              decodeOk = false; break;
+            }
+            if (ch && ch.name) cols[ch.name] = arr;
+          }
+        } catch (e) { decodeOk = false; }
+        if (decodeOk) {
+          st.blocks.push({ startUs: startUs, durUs: durUs, nSamples: nSamples, blockFlags: blockFlags, cols: cols });
+        }
+      }
+    } else if (recType === 0x03) {
+      var evText = utf8(bytes.subarray(off, end));
+      var lines = evText.split('\n');
+      for (var li = 0; li < lines.length; li++) {
+        var ln = lines[li].trim();
+        if (!ln) continue;
+        try {
+          var obj = JSON.parse(ln);
+          obj.streamId = streamId;
+          events.push(obj);
+        } catch (e) {}
+      }
+    } else if (recType === 0x04) {
+      try {
+        var m = JSON.parse(utf8(bytes.subarray(off, end)));
+        if (m && typeof m === 'object') {
+          Object.keys(m).forEach(function(k) { meta[k] = m[k]; });
+          if (Array.isArray(m.time_adjustments)) {
+            for (var ai = 0; ai < m.time_adjustments.length; ai++) {
+              var adj = m.time_adjustments[ai];
+              if (adj && typeof adj.from_us === 'number' && typeof adj.to_us === 'number' && typeof adj.offset_us === 'number') {
+                timeAdjustments.push(adj);
+              }
+            }
+          }
+        }
+      } catch (e) {}
+    } else if (recType === 0x05) {
+      try { summary = JSON.parse(utf8(bytes.subarray(off, end))); } catch (e) {}
+    }
+    off = end;
+  }
+
+  var streamsByType = {};
+  Object.keys(streams).forEach(function(sid) {
+    var s = streams[sid];
+    if (s && s.schema && s.schema.stream_type) streamsByType[s.schema.stream_type] = s;
+  });
+  return {
+    streams: streams,
+    streamsByType: streamsByType,
+    events: events,
+    meta: meta,
+    timeAdjustments: timeAdjustments,
+    summary: summary
+  };
+}
+
+function snt4AdjustMs(v4, rawUs) {
+  var u = rawUs;
+  if (v4 && v4.timeAdjustments && v4.timeAdjustments.length) {
+    for (var i = 0; i < v4.timeAdjustments.length; i++) {
+      var a = v4.timeAdjustments[i];
+      if (rawUs >= a.from_us && rawUs < a.to_us) u += a.offset_us;
+    }
+  }
+  return u / 1000;
+}
+
+function snt4GetChannelMeta(st, name) {
+  var chs = (st && st.schema && Array.isArray(st.schema.channels)) ? st.schema.channels : [];
+  for (var i = 0; i < chs.length; i++) {
+    if (chs[i].name === name) return chs[i];
+  }
+  return null;
+}
+
+function snt4TotalSamples(st) {
+  if (!st || !st.blocks) return 0;
+  var n = 0;
+  for (var i = 0; i < st.blocks.length; i++) n += st.blocks[i].nSamples;
+  return n;
+}
+
 function parseOximetrySnt(buf) {
-  if (!buf || buf.byteLength < 64) return null;
-  var d = new DataView(buf);
+  if (!buf || buf.byteLength < 8) return null;
+  var d0 = new DataView(buf);
+  if (d0.getUint32(0, true) === 0x34544e53) {
+    var v4 = parseSntV4(buf);
+    var st = v4 && v4.streamsByType['ox.vitals'];
+    if (!st) return null;
+    var sch = st.schema || {};
+    var pu = (Array.isArray(sch.period_us) && sch.period_us.length >= 2) ? sch.period_us : [1000000, 1];
+    var stepMs = (pu[0] / pu[1]) / 1000;
+    var chSp = snt4GetChannelMeta(st, 'spo2');
+    var chPr = snt4GetChannelMeta(st, 'pulse');
+    var chMo = snt4GetChannelMeta(st, 'motion');
+    var chPi = snt4GetChannelMeta(st, 'pi_pct');
+    var mSp = chSp && typeof chSp.missing === 'number' ? chSp.missing : -32768;
+    var mPr = chPr && typeof chPr.missing === 'number' ? chPr.missing : -32768;
+    var mMo = chMo && typeof chMo.missing === 'number' ? chMo.missing : -32768;
+    var mPi = chPi && typeof chPi.missing === 'number' ? chPi.missing : -32768;
+    var scSp = chSp && typeof chSp.scale === 'number' ? chSp.scale : 0.01;
+    var scPr = chPr && typeof chPr.scale === 'number' ? chPr.scale : 0.01;
+    var scPi = chPi && typeof chPi.scale === 'number' ? chPi.scale : 0.01;
+    var out = {t:[], spo2:[], pulse:[], motion:[], pi:[], status:[], validCount: 0, hasPi: false};
+    for (var bi = 0; bi < st.blocks.length; bi++) {
+      var b = st.blocks[bi];
+      var t0 = snt4AdjustMs(v4, b.startUs);
+      var aSp = b.cols.spo2 || [], aPr = b.cols.pulse || [], aMo = b.cols.motion || [];
+      var aSt = b.cols.status || [], aPi = b.cols.pi_pct || null;
+      for (var i = 0; i < b.nSamples; i++) {
+        out.t.push(t0 + i * stepMs);
+        var spRaw = aSp[i], hrRaw = aPr[i], moRaw = aMo[i];
+        var sp = (spRaw === mSp || spRaw == null) ? NaN : spRaw * scSp;
+        var hr = (hrRaw === mPr || hrRaw == null) ? NaN : hrRaw * scPr;
+        out.spo2.push(sp);
+        out.pulse.push(hr);
+        out.motion.push(moRaw != null && moRaw !== mMo ? moRaw : NaN);
+        out.status.push(aSt[i] != null ? aSt[i] : 0);
+        if (aPi) {
+          var piRaw = aPi[i];
+          var piVal = (piRaw === mPi || piRaw == null) ? NaN : piRaw * scPi;
+          out.pi.push(piVal);
+          if (!isNaN(piVal)) out.hasPi = true;
+        }
+        if (!isNaN(sp) || !isNaN(hr)) out.validCount++;
+      }
+    }
+    return out;
+  }
+  if (buf.byteLength < 64) return null;
+  var d = d0;
   if (d.getUint32(0, true) !== 0x33544e53 || d.getUint8(4) !== 3) return null;
   var hlen = d.getUint16(10, true), nCh = d.getUint8(7), bytes = d.getUint8(8);
   var periodNum = d.getUint32(12, true), periodDen = d.getUint32(16, true);
@@ -5123,8 +5422,38 @@ function parseOximetrySnt(buf) {
  * 0xFF = missing/insufficient.  Returns null on any format problem or when
  * the INSUFFICIENT flag marks a presence-guard stub. */
 function parseSst(buf) {
-  if (!buf || buf.byteLength < 64) return null;
+  if (!buf || buf.byteLength < 8) return null;
   var d = new DataView(buf);
+  if (d.getUint32(0, true) === 0x34544e53) {
+    var v4 = parseSntV4(buf);
+    var st = v4 && v4.streamsByType['ml.sleep_stage'];
+    if (!st) return null;
+    var meta = v4.meta || {};
+    if (meta.insufficient) return null;
+    var n = snt4TotalSamples(st);
+    if (n < 1) return null;
+    var pu = (st.schema && Array.isArray(st.schema.period_us) && st.schema.period_us.length >= 2)
+      ? st.schema.period_us : [30000000, 1];
+    var epMs = (pu[0] / pu[1]) / 1000;
+    var t0 = st.blocks.length ? snt4AdjustMs(v4, st.blocks[0].startUs)
+      : (typeof meta.start_epoch_ms === 'number' ? meta.start_epoch_ms : 0);
+    var stages = new Uint8Array(n);
+    var conf = new Uint8Array(n);
+    var pos = 0;
+    for (var bi = 0; bi < st.blocks.length; bi++) {
+      var blk = st.blocks[bi];
+      var sCol = blk.cols.stage || [], cCol = blk.cols.confidence || [];
+      for (var i = 0; i < blk.nSamples; i++, pos++) {
+        stages[pos] = sCol[i] != null ? sCol[i] : 255;
+        conf[pos] = cCol[i] != null ? cCol[i] : 0;
+      }
+    }
+    return { t0: t0, epMs: epMs, n: n,
+             stages: stages, conf: conf,
+             partial: !!meta.partial,
+             motion: !!meta.motion_used };
+  }
+  if (buf.byteLength < 64) return null;
   if (d.getUint32(0, true) !== 0x31545353 || d.getUint16(4, true) !== 1) return null;
   var flags = d.getUint8(7);
   if (flags & 0x04) return null;              /* INSUFFICIENT marker stub */
@@ -5462,41 +5791,52 @@ var DASH_SIGNALS = [
  * End   = last _ZLE falling edge (value=0), falling back to the last MaskOff.
  * Timestamps use the ms-precision reportTime plus the session's NTP drift
  * (the injected ntpTimeMs is only second-granular). */
-function parseSessionGate(text, driftMs) {
+function parseSessionGate(textOrMsgs, driftMs) {
   var g = { start: null, end: null, gated: false, windows: [] };
-  if (!text) return g;
+  if (!textOrMsgs) return g;
   var d = driftMs || 0;
   var wins = [], cur = null, maskOn = null, maskOff = null;
-  var lines = text.split('\n');
-  for (var i = 0; i < lines.length; i++) {
-    var ln = lines[i].trim();
-    if (!ln) continue;
-    var msg; try { msg = JSON.parse(ln); } catch (e) { continue; }
-    var p = msg && msg.params;
-    if (!p || !Array.isArray(p.events)) continue;
-    for (var j = 0; j < p.events.length; j++) {
-      var ev = p.events[j];
-      if (!ev) continue;
-      var t = Date.parse(ev.reportTime);
-      if (isNaN(t)) {
-        if (typeof ev.ntpTimeMs === 'number' && ev.ntpTimeMs > 0) t = ev.ntpTimeMs;
-        else continue;
-      } else {
-        t += d;
-      }
-      if (p.dataId === '_ZLE' && typeof ev.value === 'number') {
-        if (ev.value === 1) {
-          if (!cur) cur = { start: t, end: null };
-        } else if (ev.value === 0) {
-          if (cur && t > cur.start) {
-            cur.end = t;
-            wins.push(cur);
-            cur = null;
-          }
+  var msgs = Array.isArray(textOrMsgs) ? textOrMsgs : textOrMsgs.split('\n');
+  function stepEvent(dataId, ev, fbType, fbMs) {
+    if (!ev) return;
+    var t = Date.parse(ev.reportTime);
+    if (isNaN(t)) {
+      if (typeof ev.ntpTimeMs === 'number' && ev.ntpTimeMs > 0) t = ev.ntpTimeMs;
+      else if (typeof fbMs === 'number' && fbMs > 0) t = fbMs;
+      else return;
+    } else {
+      t += d;
+    }
+    if (dataId === '_ZLE' && typeof ev.value === 'number') {
+      if (ev.value === 1) {
+        if (!cur) cur = { start: t, end: null };
+      } else if (ev.value === 0) {
+        if (cur && t > cur.start) {
+          cur.end = t;
+          wins.push(cur);
+          cur = null;
         }
       }
-      if (ev.event === 'MaskOn' && maskOn === null) maskOn = t;
-      if (ev.event === 'MaskOff') maskOff = t;
+    }
+    var lbl = ev.event || fbType;
+    if (lbl === 'MaskOn' && maskOn === null) maskOn = t;
+    if (lbl === 'MaskOff') maskOff = t;
+  }
+  for (var i = 0; i < msgs.length; i++) {
+    var msg = msgs[i];
+    if (typeof msg === 'string') {
+      var ln = msg.trim();
+      if (!ln) continue;
+      try { msg = JSON.parse(ln); } catch (e) { continue; }
+    }
+    if (!msg) continue;
+    if (msg.data && typeof msg.data === 'object') {
+      stepEvent(msg.data.dataId || '', msg.data, msg.type || '',
+                typeof msg.t_us === 'number' ? msg.t_us / 1000 : NaN);
+    } else if (msg.params && Array.isArray(msg.params.events)) {
+      for (var j = 0; j < msg.params.events.length; j++) {
+        stepEvent(msg.params.dataId || '', msg.params.events[j], '', NaN);
+      }
     }
   }
   if (cur) {
@@ -5785,7 +6125,137 @@ function readSntHeader(buf) {
  *   brp_mm.snt (L1, 4-ch: flowMin/Max + pressMin/Max).
  * Missing-data sentinel (v1 -1, v2 INT16_MIN) → NaN (gap).
  * Scaling: flow dig*0.6 = L/min, pressure dig*0.01 = cmH2O. */
+function parseSntBrpV4(v4, wantType) {
+  if (!v4 || !v4.streamsByType) return null;
+  var st = wantType ? v4.streamsByType[wantType]
+    : (v4.streamsByType['cpap.flow'] || v4.streamsByType['cpap.flow_mm']);
+  if (!st) return null;
+  var isL1 = (st.schema && st.schema.stream_type === 'cpap.flow_mm');
+  var n = snt4TotalSamples(st);
+  var pu = (st.schema && Array.isArray(st.schema.period_us) && st.schema.period_us.length >= 2)
+    ? st.schema.period_us : (isL1 ? [1000000, 1] : [40000, 1]);
+  var stepMs = (pu[0] / pu[1]) / 1000;
+  var chFlow = snt4GetChannelMeta(st, isL1 ? 'flow_min' : 'flow');
+  var chMax = isL1 ? snt4GetChannelMeta(st, 'flow_max') : null;
+  var scF = chFlow && typeof chFlow.scale === 'number' ? chFlow.scale : 0.6;
+  var scMx = chMax && typeof chMax.scale === 'number' ? chMax.scale : scF;
+  var mF = chFlow && typeof chFlow.missing === 'number' ? chFlow.missing : -32768;
+  var mMx = chMax && typeof chMax.missing === 'number' ? chMax.missing : mF;
+  var t = new Float64Array(n);
+  var flow = new Float64Array(n);
+  var press = new Float64Array(n);
+  var flowMin = isL1 ? new Float64Array(n) : null;
+  var flowMax = isL1 ? new Float64Array(n) : null;
+  var pos = 0;
+  for (var bi = 0; bi < st.blocks.length; bi++) {
+    var b = st.blocks[bi];
+    var t0 = snt4AdjustMs(v4, b.startUs);
+    if (isL1) {
+      var cMn = b.cols.flow_min || [], cMx = b.cols.flow_max || [];
+      for (var i = 0; i < b.nSamples; i++, pos++) {
+        var fmn = cMn[i], fmx = cMx[i];
+        if ((fmn == null || fmn === mF) && (fmx == null || fmx === mMx)) {
+          flow[pos] = NaN; flowMin[pos] = NaN; flowMax[pos] = NaN;
+        } else {
+          flowMin[pos] = (fmn == null || fmn === mF) ? 0 : fmn * scF;
+          flowMax[pos] = (fmx == null || fmx === mMx) ? 0 : fmx * scMx;
+          flow[pos] = (flowMin[pos] + flowMax[pos]) / 2;
+        }
+        press[pos] = NaN;
+        t[pos] = t0 + i * stepMs;
+      }
+    } else {
+      var cFl = b.cols.flow || [];
+      for (var j = 0; j < b.nSamples; j++, pos++) {
+        var fv = cFl[j];
+        flow[pos] = (fv == null || fv === mF) ? NaN : fv * scF;
+        press[pos] = NaN;
+        t[pos] = t0 + j * stepMs;
+      }
+    }
+  }
+  return { t: t, flow: flow, flowMin: flowMin, flowMax: flowMax,
+           press: press, pressMin: null, pressMax: null,
+           isL1: isL1, ready: true };
+}
+
+function parseSntPldV4(v4) {
+  var st = v4 && v4.streamsByType && v4.streamsByType['cpap.pld'];
+  if (!st) return null;
+  var n = snt4TotalSamples(st);
+  var pu = (st.schema && Array.isArray(st.schema.period_us) && st.schema.period_us.length >= 2)
+    ? st.schema.period_us : [2000000, 1];
+  var stepMs = (pu[0] / pu[1]) / 1000;
+  function colCfg(nm, defScale) {
+    var cm = snt4GetChannelMeta(st, nm);
+    return {
+      sc: cm && typeof cm.scale === 'number' ? cm.scale : defScale,
+      ms: cm && typeof cm.missing === 'number' ? cm.missing : -32768
+    };
+  }
+  var cPr = colCfg('therapy_press', 0.01), cEp = colCfg('epr_press', 0.01);
+  var cRr = colCfg('resp_rate', 0.01), cLk = colCfg('leak', 0.6);
+  var cSn = colCfg('snore', 0.01), cFl = colCfg('flow_lim', 0.01);
+  var t = new Float64Array(n);
+  var press = new Float64Array(n), eprPress = new Float64Array(n), respRate = new Float64Array(n);
+  var leak = new Float64Array(n), snore = new Float64Array(n), flowlim = new Float64Array(n);
+  var pos = 0;
+  for (var bi = 0; bi < st.blocks.length; bi++) {
+    var b = st.blocks[bi];
+    var t0 = snt4AdjustMs(v4, b.startUs);
+    var colPr = b.cols.therapy_press || [], colEp = b.cols.epr_press || [];
+    var colRr = b.cols.resp_rate || [], colLk = b.cols.leak || [];
+    var colSn = b.cols.snore || [], colFl = b.cols.flow_lim || [];
+    for (var i = 0; i < b.nSamples; i++, pos++) {
+      var pr = colPr[i], ep = colEp[i], rr = colRr[i], lk = colLk[i], sn = colSn[i], fl = colFl[i];
+      press[pos]    = (pr == null || pr === cPr.ms) ? NaN : pr * cPr.sc;
+      eprPress[pos] = (ep == null || ep === cEp.ms) ? NaN : ep * cEp.sc;
+      respRate[pos] = (rr == null || rr === cRr.ms) ? NaN : rr * cRr.sc;
+      leak[pos]     = (lk == null || lk === cLk.ms) ? NaN : lk * cLk.sc;
+      snore[pos]    = (sn == null || sn === cSn.ms) ? NaN : sn * cSn.sc;
+      flowlim[pos]  = (fl == null || fl === cFl.ms) ? NaN : fl * cFl.sc;
+      t[pos] = t0 + i * stepMs;
+    }
+  }
+  return { t: t, press: press, eprPress: eprPress, respRate: respRate,
+           leak: leak, snore: snore, flowlim: flowlim, ready: true };
+}
+
+function parseSntSa2V4(v4) {
+  var st = v4 && v4.streamsByType && v4.streamsByType['cpap.sa2'];
+  if (!st) return null;
+  var n = snt4TotalSamples(st);
+  var pu = (st.schema && Array.isArray(st.schema.period_us) && st.schema.period_us.length >= 2)
+    ? st.schema.period_us : [1000000, 1];
+  var stepMs = (pu[0] / pu[1]) / 1000;
+  var cmP = snt4GetChannelMeta(st, 'pulse'), cmS = snt4GetChannelMeta(st, 'spo2');
+  var scP = cmP && typeof cmP.scale === 'number' ? cmP.scale : 0.01;
+  var scS = cmS && typeof cmS.scale === 'number' ? cmS.scale : 0.01;
+  var mP = cmP && typeof cmP.missing === 'number' ? cmP.missing : -32768;
+  var mS = cmS && typeof cmS.missing === 'number' ? cmS.missing : -32768;
+  var t = new Float64Array(n), pulse = new Float64Array(n), spo2 = new Float64Array(n);
+  var validCount = 0, pos = 0;
+  for (var bi = 0; bi < st.blocks.length; bi++) {
+    var b = st.blocks[bi];
+    var t0 = snt4AdjustMs(v4, b.startUs);
+    var cP = b.cols.pulse || [], cS = b.cols.spo2 || [];
+    for (var i = 0; i < b.nSamples; i++, pos++) {
+      var hr = cP[i], sp = cS[i];
+      var p = (hr == null || hr === mP || hr <= 0) ? NaN : hr * scP;
+      var s = (sp == null || sp === mS || sp <= 0) ? NaN : sp * scS;
+      pulse[pos] = p; spo2[pos] = s;
+      if (!isNaN(p) || !isNaN(s)) validCount++;
+      t[pos] = t0 + i * stepMs;
+    }
+  }
+  return { t: t, pulse: pulse, spo2: spo2, validCount: validCount, ready: true };
+}
+
 function parseSntBrp(buf) {
+  if (typeof parseSntV4 === 'function' && buf && buf.byteLength >= 8 &&
+      new DataView(buf).getUint32(0, true) === 0x34544e53) {
+    return parseSntBrpV4(parseSntV4(buf));
+  }
   var h = readSntHeader(buf);
   if (!h) return null;
   var dv = h.dv, n = h.n, missing = h.missing;
@@ -5851,6 +6321,10 @@ function parseSntBrp(buf) {
  *   Snore          dig*0.01            (phys 0..5, dimensionless index)
  *   FlowLim        dig*0.01            (phys 0..1, dimensionless index) */
 function parseSntPld(buf) {
+  if (typeof parseSntV4 === 'function' && buf && buf.byteLength >= 8 &&
+      new DataView(buf).getUint32(0, true) === 0x34544e53) {
+    return parseSntPldV4(parseSntV4(buf));
+  }
   var h = readSntHeader(buf);
   if (!h || h.nCh < 11) return null;
   var dv = h.dv, n = h.n, missing = h.missing, rb = h.recBytes;
@@ -5881,6 +6355,10 @@ function parseSntPld(buf) {
  * Missing-data sentinel -> NaN.
  * Scaling: pulse dig*0.01 = bpm, spo2 dig*0.01 = %. */
 function parseSntSa2(buf) {
+  if (typeof parseSntV4 === 'function' && buf && buf.byteLength >= 8 &&
+      new DataView(buf).getUint32(0, true) === 0x34544e53) {
+    return parseSntSa2V4(parseSntV4(buf));
+  }
   var h = readSntHeader(buf);
   if (!h || h.nCh < 2) return null;
   var dv = h.dv, n = h.n, missing = h.missing, rb = h.recBytes;
@@ -6645,35 +7123,48 @@ function hexA(hex, a) {
   var r = parseInt(h.slice(0,2),16), g = parseInt(h.slice(2,4),16), b = parseInt(h.slice(4,6),16);
   return 'rgba(' + r + ',' + g + ',' + b + ',' + a + ')';
 }
-/* Parse one session's events.snt (JSONL) into `out`, applying its NTP drift. */
-function parseSessionEvents(text, driftMs, out) {
-  if (!text) return;
-  var lines = text.split('\n');
-  for (var i = 0; i < lines.length; i++) {
-    var ln = lines[i].trim();
-    if (!ln) continue;
-    var msg; try { msg = JSON.parse(ln); } catch (e) { continue; }
-    var params = msg && msg.params;
-    if (!params || params.dataId !== 'TherapyEvents-RespiratoryEvents') continue;
-    var evs = params.events;
-    if (!Array.isArray(evs)) continue;
-    for (var j = 0; j < evs.length; j++) {
-      var ev = evs[j];
-      var def = ev && ev.event && EVENT_DEFS[ev.event];
-      if (!def) continue;
-      var endMs = Date.parse(ev.reportTime);
-      if (isNaN(endMs)) continue;
+/* Parse one session's events (legacy JSONL or SNTv4 EVENT_BLOCK array) into `out`. */
+function parseSessionEvents(textOrMsgs, driftMs, out) {
+  if (!textOrMsgs) return;
+  var msgs = Array.isArray(textOrMsgs) ? textOrMsgs : textOrMsgs.split('\n');
+  function pushEv(ev, fbType, fbEndMs, fbDurMs) {
+    if (!ev) return;
+    var lbl = ev.event || fbType;
+    var def = lbl && EVENT_DEFS[lbl];
+    if (!def) return;
+    var endMs = Date.parse(ev.reportTime);
+    if (isNaN(endMs)) {
+      if (typeof fbEndMs === 'number' && fbEndMs > 0) endMs = fbEndMs;
+      else return;
+    } else {
       endMs += (driftMs || 0);
-      var dur = (typeof ev.durationSeconds === 'number' && ev.durationSeconds > 0) ? ev.durationSeconds : 0;
-      out.push({ t0: endMs - dur * 1000, t1: endMs, code: def.code, color: def.color });
+    }
+    var durMs = (typeof ev.durationSeconds === 'number' && ev.durationSeconds > 0)
+      ? ev.durationSeconds * 1000 : (fbDurMs > 0 ? fbDurMs : 0);
+    out.push({ t0: endMs - durMs, t1: endMs, code: def.code, color: def.color });
+  }
+  for (var i = 0; i < msgs.length; i++) {
+    var msg = msgs[i];
+    if (typeof msg === 'string') {
+      var ln = msg.trim();
+      if (!ln) continue;
+      try { msg = JSON.parse(ln); } catch (e) { continue; }
+    }
+    if (!msg) continue;
+    if (msg.data && typeof msg.data === 'object') {
+      if (msg.data.dataId && msg.data.dataId !== 'TherapyEvents-RespiratoryEvents') continue;
+      var durMs = typeof msg.dur_us === 'number' ? msg.dur_us / 1000 : 0;
+      var tStartMs = typeof msg.t_us === 'number' ? msg.t_us / 1000 : NaN;
+      pushEv(msg.data, msg.type || '', !isNaN(tStartMs) ? tStartMs + durMs : NaN, durMs);
+    } else if (msg.params && msg.params.dataId === 'TherapyEvents-RespiratoryEvents' && Array.isArray(msg.params.events)) {
+      for (var j = 0; j < msg.params.events.length; j++) {
+        pushEv(msg.params.events[j], '', NaN, 0);
+      }
     }
   }
 }
-/* Fetch each session's events.snt once and derive both the respiratory-event
- * overlay and the AS11 data-gating window from it.  Returns a promise so the
- * caller can await the gates before fetching waveform data — the gates must be
- * known before the first paint so graphs and statistics are never shown
- * ungated (and never visibly change once gating arrives). Events are tiny. */
+/* Fetch each session's overview (SNTv4) or events.snt (legacy) once and derive
+ * both the respiratory-event overlay and the AS11 data-gating window from it. */
 function loadEvents(noonDay, loadId) {
   dashEvents = [];
   dashEventsLoaded = false;
@@ -6681,21 +7172,31 @@ function loadEvents(noonDay, loadId) {
   var chain = Promise.resolve();
   dashSessions.forEach(function(s, idx) {
     chain = chain.then(function() {
-      if (loadId !== dashLoadId) return;
+      if (loadId !== dashLoadId) return null;
+      if (s.has_overview || (s.fmt || 1) >= 4) {
+        return fetch('/api/session/file?session=' + s.id + '&date=' + noonDay + '&type=overview')
+          .then(function(r){ return r.ok ? r.arrayBuffer() : null; })
+          .then(function(buf){
+            var v4 = buf ? parseSntV4(buf) : null;
+            if (v4) return { v4: v4 };
+            return fetch('/api/session/file?session=' + s.id + '&date=' + noonDay + '&type=events')
+              .then(function(r2){ return r2.ok ? r2.text() : null; })
+              .then(function(txt){ return { txt: txt }; });
+          }).catch(function(){ return null; });
+      }
       return fetch('/api/session/file?session=' + s.id + '&date=' + noonDay + '&type=events')
-        .then(function(r){ return r.ok ? r.text() : null; }).catch(function(){ return null; });
-    }).then(function(txt) {
+        .then(function(r){ return r.ok ? r.text() : null; })
+        .then(function(txt){ return { txt: txt }; }).catch(function(){ return null; });
+    }).then(function(res) {
       if (loadId !== dashLoadId) return;
       var drift = s.clock_drift_ms || 0;
-      parseSessionEvents(txt, drift, dashEvents);
-      var gate = parseSessionGate(txt, drift);
+      var evSrc = res && res.v4 ? res.v4.events : (res ? res.txt : null);
+      parseSessionEvents(evSrc, drift, dashEvents);
+      var gate = parseSessionGate(evSrc, drift);
       if (dashSessionData && dashSessionData[idx]) {
+        if (res && res.v4) dashSessionData[idx].v4 = res.v4;
         dashSessionData[idx].gate = gate;
-        dashSessionData[idx].eventsReady = txt !== null;
-        /* No gating signal at all and less than one full 60 s record of
-         * breathing data means the AS11 never delivered therapy (e.g. therapy
-         * started then SmartStop fired seconds later).  It writes no files for
-         * such sessions, so exclude them here too. */
+        dashSessionData[idx].eventsReady = evSrc !== null;
         dashSessionData[idx].noTherapy =
           (!gate.gated && (s.brp_samples || 0) < 1500);
       }
@@ -7089,13 +7590,18 @@ function loadDashboardData() {
     var l1Chain = gateChain;
     dashSessions.forEach(function(s, idx) {
       l1Chain = l1Chain.then(function() {
+        if (myLoadId !== dashLoadId) return null;  /* cancelled */
+        if (dashSessionData[idx].noTherapy) return null;
+        if (dashSessionData[idx].v4) {
+          return { parsed: parseSntBrpV4(dashSessionData[idx].v4, 'cpap.flow_mm') };
+        }
+        return fetchSntFile(s.id, noonDay, s.fmt >= 2 ? 'flow_mm' : 'brp_mm')
+          .then(function(buf){ return buf ? { buf: buf } : null; });
+      }).then(function(res) {
         if (myLoadId !== dashLoadId) return;  /* cancelled */
-        if (dashSessionData[idx].noTherapy) return;
-        return fetchSntFile(s.id, noonDay, s.fmt >= 2 ? 'flow_mm' : 'brp_mm');
-      }).then(function(buf) {
-        if (myLoadId !== dashLoadId) return;  /* cancelled */
-        if (buf) {
-          var parsed = gateTrim(parseSntBrp(buf), dashSessionData[idx].gate);
+        if (res) {
+          var rawBrp = res.parsed || (res.buf ? parseSntBrp(res.buf) : null);
+          var parsed = gateTrim(rawBrp, dashSessionData[idx].gate);
           if (parsed && parsed.t.length) {
             dashSessionData[idx].brp = parsed;
             updateDashView();
@@ -7113,34 +7619,36 @@ function loadDashboardData() {
       if (myLoadId === dashLoadId)
         dashProgShow('Loading leak/snore...', W_EVENTS + W_BRP_MM, true);
 
-      /* Step 2: PLD (leak, flow limit, snore) + SA2 (if present) — fetched
-       * after the breathing overview so those panels light up early. */
+      /* Step 2: PLD + SA2 (from cached overview SNTv4 when available, else legacy) + stages. */
       var pldDone = 0;
       var pldChain = Promise.resolve();
       dashSessions.forEach(function(s, idx) {
         pldChain = pldChain.then(function() {
-          if (myLoadId !== dashLoadId) return;  /* cancelled */
-          if (dashSessionData[idx].noTherapy) return;
-          var fetchPld = fetchSntFile(s.id, noonDay, 'pld');
-          var fetchSa2 = (s.sa2_samples && s.sa2_samples > 0)
+          if (myLoadId !== dashLoadId) return null;  /* cancelled */
+          if (dashSessionData[idx].noTherapy) return null;
+          var v4 = dashSessionData[idx].v4 || null;
+          var fetchPld = v4 ? Promise.resolve(null) : fetchSntFile(s.id, noonDay, 'pld');
+          var fetchSa2 = (!v4 && s.sa2_samples && s.sa2_samples > 0)
             ? fetchSntFile(s.id, noonDay, 'sa2')
             : Promise.resolve(null);
           var fetchStg = s.has_stages === false
             ? Promise.resolve(null)
             : fetchSntFile(s.id, noonDay, 'stages');
-          return Promise.all([fetchPld, fetchSa2, fetchStg]);
+          return Promise.all([fetchPld, fetchSa2, fetchStg, Promise.resolve(v4)]);
         }).then(function(res) {
           if (myLoadId !== dashLoadId || !res) return;  /* cancelled */
-          var pldBuf = res[0], sa2Buf = res[1], stgBuf = res[2];
-          if (pldBuf) {
-            var parsed = gateTrim(parseSntPld(pldBuf), dashSessionData[idx].gate);
+          var pldBuf = res[0], sa2Buf = res[1], stgBuf = res[2], v4 = res[3];
+          var rawPld = v4 ? parseSntPldV4(v4) : (pldBuf ? parseSntPld(pldBuf) : null);
+          if (rawPld) {
+            var parsed = gateTrim(rawPld, dashSessionData[idx].gate);
             if (parsed) {
               dashSessionData[idx].pld = parsed;
             }
           }
           dashSessionData[idx].pldState = dashSessionData[idx].pld ? 'ready' : 'unavailable';
-          if (sa2Buf) {
-            var parsedSa2 = gateTrim(parseSntSa2(sa2Buf), dashSessionData[idx].gate);
+          var rawSa2 = v4 ? parseSntSa2V4(v4) : (sa2Buf ? parseSntSa2(sa2Buf) : null);
+          if (rawSa2) {
+            var parsedSa2 = gateTrim(rawSa2, dashSessionData[idx].gate);
             if (parsedSa2 && parsedSa2.t.length) {
               dashSessionData[idx].sa2 = parsedSa2;
             }

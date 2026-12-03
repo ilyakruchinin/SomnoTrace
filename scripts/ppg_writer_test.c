@@ -23,6 +23,8 @@
  */
 
 #include "ppg_writer.h"
+#include "snt4_reader.h"
+#include "snt4_gzip.h"
 
 #include <assert.h>
 #include <math.h>
@@ -73,96 +75,79 @@ static size_t read_all_bytes(const char *path, uint8_t **out)
     return rd;
 }
 
-/* Decompress concatenated RFC 1952 gzip members via zlib (16 + MAX_WBITS),
- * stopping on torn tail if allow_truncated=true. */
+/* Verify SNTv4 concatenated gzip file via snt4_reader, optionally testing torn-tail recovery. */
 static int verify_gz_file_ex(const char *path, bool allow_truncated,
                              int *chunks_out, uint32_t *samples_out,
                              int *acc_chunks_out, uint32_t *acc_samples_out,
                              uint32_t *discont_out, uint32_t *overflow_out,
                              uint32_t *expected_idx_base)
 {
-    uint8_t *gz = NULL;
-    size_t gz_len = read_all_bytes(path, &gz);
-    size_t pos = 0;
-    int chunks = 0, acc_chunks = 0;
-    uint32_t samples = 0, acc_samples = 0, discont = 0, overflow = 0;
+    uint32_t *dec1 = malloc(PPG_CHUNK_MAX_SAMPLES * sizeof(uint32_t));
+    uint32_t *dec2 = malloc(PPG_CHUNK_MAX_SAMPLES * sizeof(uint32_t));
+    uint8_t  *decf = malloc(PPG_CHUNK_MAX_SAMPLES * sizeof(uint8_t));
+    int16_t  *dax  = malloc(PPG_ACC_MAX_SAMPLES * sizeof(int16_t));
+    int16_t  *day  = malloc(PPG_ACC_MAX_SAMPLES * sizeof(int16_t));
+    int16_t  *daz  = malloc(PPG_ACC_MAX_SAMPLES * sizeof(int16_t));
+    assert(dec1 && dec2 && decf && dax && day && daz);
 
-    static uint8_t member_buf[16384];
-    static uint32_t dec1[PPG_CHUNK_MAX_SAMPLES];
-    static uint32_t dec2[PPG_CHUNK_MAX_SAMPLES];
-    static uint8_t decf[PPG_CHUNK_MAX_SAMPLES];
-    static int16_t dax[PPG_ACC_MAX_SAMPLES];
-    static int16_t day[PPG_ACC_MAX_SAMPLES];
-    static int16_t daz[PPG_ACC_MAX_SAMPLES];
-
-    while (pos < gz_len) {
-        z_stream zs;
-        memset(&zs, 0, sizeof(zs));
-        assert(inflateInit2(&zs, 16 + MAX_WBITS) == Z_OK);
-        zs.next_in = gz + pos;
-        zs.avail_in = (uInt)(gz_len - pos);
-        zs.next_out = member_buf;
-        zs.avail_out = sizeof(member_buf);
-
-        int rc = inflate(&zs, Z_FINISH);
-        size_t out_len = zs.total_out;
-        size_t consumed = zs.total_in;
-        inflateEnd(&zs);
-
-        if (rc != Z_STREAM_END) {
-            if (allow_truncated)
-                break;
-            free(gz);
+    if (allow_truncated) {
+        if (snt4_truncate_torn_tail(path, NULL) != 0) {
+            free(dec1); free(dec2); free(decf); free(dax); free(day); free(daz);
             return -1;
-        }
-        assert(consumed > 0);
-        pos += consumed;
-
-        size_t off = 0;
-        while (off < out_len) {
-            assert(out_len - off >= PPG_CHUNK_HDR_SIZE);
-            ppg_chunk_hdr_t hdr;
-            int used = -1;
-            if (member_buf[off] == 'A' && member_buf[off + 1] == 'C' &&
-                member_buf[off + 2] == 'C' && member_buf[off + 3] == '1') {
-                used = ppg_decode_acc_chunk(member_buf + off, out_len - off,
-                                            &hdr, dax, day, daz,
-                                            PPG_ACC_MAX_SAMPLES);
-                assert(used > 0);
-                for (uint16_t i = 0; i < hdr.sample_count; i++) {
-                    int16_t ex, ey, ez;
-                    synth_acc(acc_samples + i, &ex, &ey, &ez);
-                    assert(dax[i] == ex);
-                    assert(day[i] == ey);
-                    assert(daz[i] == ez);
-                }
-                acc_samples += hdr.sample_count;
-                acc_chunks++;
-            } else {
-                used = ppg_decode_chunk(member_buf + off, out_len - off,
-                                        &hdr, dec1, dec2, decf,
-                                        PPG_CHUNK_MAX_SAMPLES);
-                assert(used > 0);
-                if (hdr.flags & PPG_FLAG_DISCONTINUITY) discont++;
-                if (hdr.flags & PPG_FLAG_FIFO_OVERFLOW) overflow++;
-
-                for (uint16_t i = 0; i < hdr.sample_count; i++) {
-                    uint32_t exp1, exp2;
-                    uint8_t expf;
-                    uint32_t gidx = expected_idx_base ? (expected_idx_base[0] + samples + i) : (samples + i);
-                    synth_sample(gidx, &exp1, &exp2, &expf);
-                    assert(dec1[i] == exp1);
-                    assert(dec2[i] == exp2);
-                    assert(decf[i] == expf);
-                }
-                samples += hdr.sample_count;
-                chunks++;
-            }
-            off += (size_t)used;
         }
     }
 
-    free(gz);
+    snt4_reader_t *r = snt4_reader_open(path);
+    if (!r) {
+        free(dec1); free(dec2); free(decf); free(dax); free(day); free(daz);
+        return -1;
+    }
+
+    int chunks = 0, acc_chunks = 0;
+    uint32_t samples = 0, acc_samples = 0, discont = 0, overflow = 0;
+    snt4_record_t rec;
+    snt4_iter_status_t st;
+    while ((st = snt4_reader_next(r, &rec)) > 0) {
+        if (st != SNT4_ITER_DATA_BLOCK || !rec.stream) continue;
+        if (strcmp(rec.stream->stream_type, "ppg.raw") == 0) {
+            assert(rec.block.n_samples <= PPG_CHUNK_MAX_SAMPLES);
+            const char *want[3] = { "ir_raw", "red_raw", "sample_flags" };
+            void *ptrs[3] = { dec1, dec2, decf };
+            assert(snt4_reader_decode_channels(&rec, want, ptrs, 3) == 0);
+            if (rec.block.block_flags & SNT4_BLOCK_DISCONTINUITY) discont++;
+            if (rec.block.block_flags & SNT4_BLOCK_FIFO_OVERFLOW) overflow++;
+            for (uint32_t i = 0; i < rec.block.n_samples; i++) {
+                uint32_t exp1, exp2;
+                uint8_t expf;
+                uint32_t gidx = expected_idx_base ? (expected_idx_base[0] + samples + i) : (samples + i);
+                synth_sample(gidx, &exp1, &exp2, &expf);
+                assert(dec1[i] == exp1);
+                assert(dec2[i] == exp2);
+                assert(decf[i] == expf);
+            }
+            samples += rec.block.n_samples;
+            chunks++;
+        } else if (strcmp(rec.stream->stream_type, "imu.acc") == 0) {
+            assert(rec.block.n_samples <= PPG_ACC_MAX_SAMPLES);
+            const char *want[3] = { "ax", "ay", "az" };
+            void *ptrs[3] = { dax, day, daz };
+            assert(snt4_reader_decode_channels(&rec, want, ptrs, 3) == 0);
+            for (uint32_t i = 0; i < rec.block.n_samples; i++) {
+                int16_t ex, ey, ez;
+                synth_acc(acc_samples + i, &ex, &ey, &ez);
+                assert(dax[i] == ex);
+                assert(day[i] == ey);
+                assert(daz[i] == ez);
+            }
+            acc_samples += rec.block.n_samples;
+            acc_chunks++;
+        }
+    }
+    bool had_err = (st < 0 || snt4_reader_had_error(r));
+    snt4_reader_close(r);
+    free(dec1); free(dec2); free(decf); free(dax); free(day); free(daz);
+
+    if (had_err && !allow_truncated) return -1;
     if (chunks_out) *chunks_out = chunks;
     if (samples_out) *samples_out = samples;
     if (acc_chunks_out) *acc_chunks_out = acc_chunks;

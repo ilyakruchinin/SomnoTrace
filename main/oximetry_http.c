@@ -155,13 +155,24 @@ static esp_err_t oximetry_file_handler(httpd_req_t *req)
         httpd_resp_send_500(req);
         return ESP_FAIL;
     }
+    uint8_t gz_magic[2] = {0, 0};
+    bool is_gzip = (size >= 2 && fread(gz_magic, 1, 2, f) == 2 &&
+                    gz_magic[0] == 0x1Fu && gz_magic[1] == 0x8Bu);
+    fseek(f, 0, SEEK_SET);
+
     httpd_resp_set_type(req, strcmp(track, "events") == 0 ? "application/jsonl" :
                         "application/octet-stream");
     httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=3600");
-    httpd_resp_set_hdr(req, "Accept-Ranges", "bytes");
+    if (is_gzip) {
+        httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+        httpd_resp_set_hdr(req, "Accept-Ranges", "none");
+    } else {
+        httpd_resp_set_hdr(req, "Accept-Ranges", "bytes");
+    }
     long start = 0, end = size - 1;
     char range[64];
-    if (httpd_req_get_hdr_value_str(req, "Range", range, sizeof(range)) == ESP_OK &&
+    if (!is_gzip &&
+        httpd_req_get_hdr_value_str(req, "Range", range, sizeof(range)) == ESP_OK &&
         strncmp(range, "bytes=", 6) == 0) {
         char *dash = strchr(range + 6, '-');
         if (dash) {

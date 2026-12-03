@@ -603,12 +603,15 @@ static int scan_day(const char *day, upload_ox_ref_t *out, int max_out,
         }
         cJSON_Delete(p);
         char ppg_path[UPLOAD_OX_PATH_LEN];
-        if (snprintf(ppg_path, sizeof(ppg_path), "%s/%s/raw_ppg_%s.ppg.gz",
-                     SD_PPG_DIR, day, r->recording_id) < (int)sizeof(ppg_path)) {
-            struct stat pst;
-            if (stat(ppg_path, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size > 0) {
-                r->has_ppg = true;
-                strlcpy(r->ppg_path, ppg_path, sizeof(r->ppg_path));
+        static const char *const k_ppg_exts[2] = { ".snt", ".ppg.gz" };
+        for (int pe = 0; pe < 2 && !r->has_ppg; pe++) {
+            if (snprintf(ppg_path, sizeof(ppg_path), "%s/%s/raw_ppg_%s%s",
+                         SD_PPG_DIR, day, r->recording_id, k_ppg_exts[pe]) < (int)sizeof(ppg_path)) {
+                struct stat pst;
+                if (stat(ppg_path, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size > 0) {
+                    r->has_ppg = true;
+                    strlcpy(r->ppg_path, ppg_path, sizeof(r->ppg_path));
+                }
             }
         }
         if (r->n_files >= 2) n++;

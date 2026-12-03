@@ -195,7 +195,8 @@ typedef struct {
     uint32_t sa2_samples;
     long brp_bytes;
     long brp_mm_bytes;
-    int fmt;                    /* session format: 2=flow/press split, 1=legacy brp */
+    bool has_overview;
+    int fmt;                    /* session format: 4=SNTv4, 2=flow/press split, 1=legacy brp */
     uint32_t stream_notifications;  /* BLE notifications received */
     uint32_t gap_events;            /* gap detections (compensated) */
     uint32_t gap_missing;           /* total missing notifications compensated */
@@ -363,13 +364,17 @@ static esp_err_t sessions_list_impl(httpd_req_t *req)
         cJSON_Delete(j);
 
         /* Stat the .snt files for sizes.
-         * v2: flow.snt + flow_mm.snt; v1 (backwards compat): brp.snt + brp_mm.snt */
+         * v4: flow.snt + overview.snt; v2: flow.snt + flow_mm.snt; v1: brp.snt + brp_mm.snt */
         char fpath[600];
-        if (s->fmt >= 2) {
+        snprintf(fpath, sizeof(fpath), "%s/%s_overview.snt", day_dir, session_id);
+        long ov_bytes = file_size_stat(fpath);
+        s->has_overview = (ov_bytes > 0);
+        if (s->has_overview || s->fmt >= 2) {
             snprintf(fpath, sizeof(fpath), "%s/%s_flow.snt", day_dir, session_id);
             s->brp_bytes = file_size_stat(fpath);
             snprintf(fpath, sizeof(fpath), "%s/%s_flow_mm.snt", day_dir, session_id);
             s->brp_mm_bytes = file_size_stat(fpath);
+            if (s->brp_mm_bytes <= 0 && ov_bytes > 0) s->brp_mm_bytes = ov_bytes;
         } else {
             snprintf(fpath, sizeof(fpath), "%s/%s_brp.snt", day_dir, session_id);
             s->brp_bytes = file_size_stat(fpath);
@@ -381,7 +386,13 @@ static esp_err_t sessions_list_impl(httpd_req_t *req)
         snprintf(fpath, sizeof(fpath), "%s/%s_stages.sst", day_dir, session_id);
         struct stat stage_stat;
         if (stat(fpath, &stage_stat) != 0) {
-            s->stage_status = errno == ENOENT ? "absent" : "error";
+            int err_sst = errno;
+            snprintf(fpath, sizeof(fpath), "%s/%s_stages.snt", day_dir, session_id);
+            if (stat(fpath, &stage_stat) == 0 && stage_stat.st_size > 0) {
+                s->stage_status = "ready";
+            } else {
+                s->stage_status = (err_sst == ENOENT) ? "absent" : "error";
+            }
         } else {
             somno_sst_header_t hdr;
             FILE *sf = fopen(fpath, "rb");
@@ -439,7 +450,7 @@ static esp_err_t sessions_list_impl(httpd_req_t *req)
             "\"device_tz_delta_ms\":%lld,\"imported\":%s,"
             "\"brp_samples\":%u,\"brp_mm_samples\":%u,\"pld_samples\":%u,\"sa2_samples\":%u,"
             "\"brp_bytes\":%ld,\"brp_mm_bytes\":%ld,\"has_stages\":%s,\"stage_status\":\"%s\","
-            "\"fmt\":%d,\"stream_notifications\":%u,\"gap_events\":%u,\"gap_missing\":%u",
+            "\"has_overview\":%s,\"fmt\":%d,\"stream_notifications\":%u,\"gap_events\":%u,\"gap_missing\":%u",
             s->id, s->state, s->partial ? "true" : "false",
             (long long)s->start_epoch_ms, (long long)s->end_epoch_ms,
             (long long)s->clock_drift_ms, s->clock_drift_valid ? "true" : "false",
@@ -447,7 +458,8 @@ static esp_err_t sessions_list_impl(httpd_req_t *req)
             (unsigned)s->brp_samples, (unsigned)s->brp_mm_samples, (unsigned)s->pld_samples, (unsigned)s->sa2_samples,
             s->brp_bytes, s->brp_mm_bytes,
             !strcmp(s->stage_status, "ready") ? "true" : "false", s->stage_status,
-            s->fmt, (unsigned)s->stream_notifications, (unsigned)s->gap_events, (unsigned)s->gap_missing);
+            s->has_overview ? "true" : "false", s->fmt,
+            (unsigned)s->stream_notifications, (unsigned)s->gap_events, (unsigned)s->gap_missing);
         if (s->has_tz_offsets) {
             pos += snprintf(json + pos, json_cap - pos,
                 ",\"device_tz_offset_s\":%d,\"esp_tz_offset_s\":%d",
@@ -1303,16 +1315,24 @@ esp_err_t session_file_handler(httpd_req_t *req)
         strcmp(type, "flow") != 0 && strcmp(type, "flow_mm") != 0 &&
         strcmp(type, "pld") != 0 && strcmp(type, "sa2") != 0 &&
         strcmp(type, "events") != 0 && strcmp(type, "press") != 0 &&
-        strcmp(type, "stages") != 0) {
+        strcmp(type, "stages") != 0 && strcmp(type, "overview") != 0) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid type");
         return ESP_FAIL;
     }
 
     char file_path[400];
-    snprintf(file_path, sizeof(file_path), "%s/%s_%s.%s", day_dir, session_id,
-             type, strcmp(type, "stages") == 0 ? "sst" : "snt");
-
-    FILE *f = fopen(file_path, "rb");
+    FILE *f = NULL;
+    if (strcmp(type, "stages") == 0) {
+        snprintf(file_path, sizeof(file_path), "%s/%s_stages.snt", day_dir, session_id);
+        f = fopen(file_path, "rb");
+        if (!f && errno == ENOENT) {
+            snprintf(file_path, sizeof(file_path), "%s/%s_stages.sst", day_dir, session_id);
+            f = fopen(file_path, "rb");
+        }
+    } else {
+        snprintf(file_path, sizeof(file_path), "%s/%s_%s.snt", day_dir, session_id, type);
+        f = fopen(file_path, "rb");
+    }
     if (!f) {
         if (strcmp(type, "stages") == 0 && errno == ENOENT) {
             httpd_resp_set_status(req, "404 Not Found");
@@ -1329,21 +1349,31 @@ esp_err_t session_file_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    /* Determine file size */
+    /* Determine file size and whether file starts with gzip magic (SNTv4). */
     fseek(f, 0, SEEK_END);
     long file_size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t gz_magic[2] = {0, 0};
+    bool is_gzip = (file_size >= 2 && fread(gz_magic, 1, 2, f) == 2 &&
+                    gz_magic[0] == 0x1Fu && gz_magic[1] == 0x8Bu);
     fseek(f, 0, SEEK_SET);
 
     httpd_resp_set_type(req, "application/octet-stream");
     httpd_resp_set_hdr(req, "Content-Disposition", "attachment");
-    httpd_resp_set_hdr(req, "Accept-Ranges", "bytes");
     httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=3600");
+    if (is_gzip) {
+        httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+        httpd_resp_set_hdr(req, "Accept-Ranges", "none");
+    } else {
+        httpd_resp_set_hdr(req, "Accept-Ranges", "bytes");
+    }
 
-    /* Parse Range header if present */
+    /* Parse Range header if present (uncompressed legacy files only; gzip-encoded
+     * responses must not be byte-sliced or browser gunzip fails). */
     long range_start = 0, range_end = file_size - 1;
     bool has_range = false;
     char range_hdr[64];
-    if (httpd_req_get_hdr_value_str(req, "Range", range_hdr, sizeof(range_hdr)) == ESP_OK) {
+    if (!is_gzip && httpd_req_get_hdr_value_str(req, "Range", range_hdr, sizeof(range_hdr)) == ESP_OK) {
         /* Parse "bytes=start-end" */
         if (strncmp(range_hdr, "bytes=", 6) == 0) {
             char *p = range_hdr + 6;

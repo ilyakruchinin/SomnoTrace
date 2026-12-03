@@ -168,14 +168,31 @@ run_test sdcard_api_test    -I"$MAIN_DIR" -Werror=frame-larger-than=3072 scripts
 run_test as11_reconnect_test -I"$SHIM" -I"$MAIN_DIR" scripts/as11_reconnect_test.c "$MAIN_DIR/as11_reconnect.c"
 run_test leak_roll_test     -I"$SHIM" -I"$MAIN_DIR" scripts/leak_roll_test.c "$MAIN_DIR/leak_roll.c"
 run_test bridge_indicator_test -I"$MAIN_DIR" scripts/bridge_indicator_test.c "$MAIN_DIR/bridge_indicator.c"
+# Discover real cJSON once so both SNTv4 and JSON-heavy tests can use it.
+if [ -n "${CJSON_DIR:-}" ]; then
+    CJ_INC="-I$CJSON_DIR"; CJ_SRC="$CJSON_DIR/cJSON.c"; CJ_LIB=""
+elif [ -f /usr/include/cjson/cJSON.h ]; then
+    CJ_INC="-I/usr/include/cjson"; CJ_SRC=""; CJ_LIB="-lcjson"
+else
+    CJ_INC=""; CJ_SRC=""; CJ_LIB=""
+fi
+
 # SomnoBridge wire helpers: frame header, v2 block codecs, IMPORT path mapping.
 # Links the system zlib (raw inflate, same wire format): apt install zlib1g-dev.
 if [ -f /usr/include/zlib.h ]; then
     run_test sb_ble_test     -I"$SHIM" -I"$MAIN_DIR" -DSB_PROTO_HOST \
         scripts/sb_ble_test.c "$MAIN_DIR/sb_proto.c" "$MAIN_DIR/sb_root.c" -lz
-    run_test ppg_writer_test -I"$MAIN_DIR" -DPPG_WRITER_HOST \
-        -Werror=frame-larger-than=3072 \
-        scripts/ppg_writer_test.c "$MAIN_DIR/ppg_writer.c" -lz -lm
+    if [ -n "$CJ_INC" ]; then
+        run_test ppg_writer_test $CJ_INC -I"$SHIM" -I"$MAIN_DIR" -Icomponents/snt4/include \
+            -DPPG_WRITER_HOST -DSNT4_HOST \
+            -Werror=frame-larger-than=3072 \
+            scripts/ppg_writer_test.c "$MAIN_DIR/ppg_writer.c" \
+            components/snt4/snt4_codec.c components/snt4/snt4_gzip.c \
+            components/snt4/snt4_writer.c components/snt4/snt4_reader.c \
+            $CJ_SRC $CJ_LIB -lz -lm
+    else
+        skip_test ppg_writer_test "no cJSON"
+    fi
 else
     skip_test sb_ble_test "no zlib (apt install zlib1g-dev)"
     skip_test ppg_writer_test "no zlib (apt install zlib1g-dev)"
@@ -204,12 +221,7 @@ fi
 
 # edf_gen_test #includes the real edf_gen.c and needs a real cJSON.
 # Include order matters: the real cJSON.h must shadow the shim in $SHIM.
-if [ -n "${CJSON_DIR:-}" ]; then
-    CJ_INC="-I$CJSON_DIR"; CJ_SRC="$CJSON_DIR/cJSON.c"; CJ_LIB=""
-elif [ -f /usr/include/cjson/cJSON.h ]; then
-    CJ_INC="-I/usr/include/cjson"; CJ_SRC=""; CJ_LIB="-lcjson"
-else
-    CJ_INC=""
+if [ -z "$CJ_INC" ]; then
     skip_test edf_gen_test "no cJSON (apt install libcjson-dev, or set CJSON_DIR=<dir with cJSON.c/.h>)"
     skip_test edf_properties_test "no cJSON"
     skip_test source_store_test "no cJSON"
@@ -217,17 +229,24 @@ else
     skip_test upload_stage_test "no cJSON"
     skip_test br_parse_test "no cJSON"
     skip_test br_backend_test "no cJSON"
+    skip_test snt4_test "no cJSON"
     skip_test mqtt_live_contract_test "no cJSON"
     skip_test edf_import_test "no cJSON"
     skip_test edf_roundtrip_test "no cJSON"
 fi
 if [ -n "$CJ_INC" ]; then
-    run_test edf_gen_test $CJ_INC -I"$SHIM" -I"$MAIN_DIR" \
+    run_test edf_gen_test $CJ_INC -I"$SHIM" -I"$MAIN_DIR" -Icomponents/snt4/include -DSNT4_HOST \
         "-DSD_MOUNT_POINT=\"$OUT/edf_gen_card\"" \
-        scripts/edf_gen_test.c "$MAIN_DIR/as11_time.c" "$MAIN_DIR/settings_provenance.c" "$MAIN_DIR/settings_resolver.c" $CJ_SRC $CJ_LIB -lm
+        scripts/edf_gen_test.c "$MAIN_DIR/as11_time.c" "$MAIN_DIR/settings_provenance.c" "$MAIN_DIR/settings_resolver.c" \
+        components/snt4/snt4_codec.c components/snt4/snt4_gzip.c \
+        components/snt4/snt4_writer.c components/snt4/snt4_reader.c \
+        $CJ_SRC $CJ_LIB -lz -lm
     # upstream's EDF pipeline property suite (54ae598)
-    run_test edf_properties_test $CJ_INC -I"$SHIM" -I"$MAIN_DIR" \
-        scripts/edf_properties_test.c "$MAIN_DIR/as11_time.c" "$MAIN_DIR/settings_provenance.c" "$MAIN_DIR/settings_resolver.c" $CJ_SRC $CJ_LIB -lm
+    run_test edf_properties_test $CJ_INC -I"$SHIM" -I"$MAIN_DIR" -Icomponents/snt4/include -DSNT4_HOST \
+        scripts/edf_properties_test.c "$MAIN_DIR/as11_time.c" "$MAIN_DIR/settings_provenance.c" "$MAIN_DIR/settings_resolver.c" \
+        components/snt4/snt4_codec.c components/snt4/snt4_gzip.c \
+        components/snt4/snt4_writer.c components/snt4/snt4_reader.c \
+        $CJ_SRC $CJ_LIB -lz -lm
     # WP3 append-only transaction log: commit/replay, illegal transitions,
     # torn-tail truncation, middle corruption, fault injection, backup restore.
     run_test tx_log_test -I"$SHIM" -I"$MAIN_DIR" -DTX_LOG_HOST -DTX_LOG_FAULT_INJECT \
@@ -260,29 +279,43 @@ if [ -n "$CJ_INC" ]; then
         scripts/br_parse_test.c "$UPLOADER_DIR/br_parse.c" $CJ_SRC $CJ_LIB
     run_test br_backend_test $CJ_INC -I"$SHIM" -I"$UPLOADER_DIR" \
         scripts/br_backend_test.c "$UPLOADER_DIR/br_parse.c" $CJ_SRC $CJ_LIB
+    run_test snt4_test $CJ_INC -I"$SHIM" -Icomponents/snt4/include -DSNT4_HOST \
+        -Werror=frame-larger-than=3072 \
+        scripts/snt4_test.c \
+        components/snt4/snt4_codec.c components/snt4/snt4_gzip.c \
+        components/snt4/snt4_writer.c components/snt4/snt4_reader.c \
+        $CJ_SRC $CJ_LIB -lz
     run_check mqtt_live_contract_test python3 scripts/mqtt_live_contract_test.py
     run_test somno_worker_test $CJ_INC -I"$SHIM" -I"$MAIN_DIR" -I"$SOMNO_DIR" \
-        -I"$SOMNO_DIR/include" -ffunction-sections -fdata-sections \
+        -I"$SOMNO_DIR/include" -Icomponents/snt4/include -DSNT4_HOST -ffunction-sections -fdata-sections \
         scripts/somno_worker_test.c "$SOMNO_DIR/somno_ml_features.c" \
         "$SOMNO_DIR/somno_stage_csv.c" \
+        components/snt4/snt4_codec.c components/snt4/snt4_gzip.c \
+        components/snt4/snt4_writer.c components/snt4/snt4_reader.c \
         -Wl,--gc-sections -Wl,--wrap=somno_feat_create -Wl,--wrap=somno_feat_destroy \
-        $CJ_SRC $CJ_LIB -lm
+        $CJ_SRC $CJ_LIB -lz -lm
     # EDF→SNT import engine (Phase 1 of IMPORT-EDFs.md): synthetic EDF
     # fixtures → native streams/manifests/spools.  -DEDF_IMPORT_HOST keeps
     # the FreeRTOS worker + edf_gen/uploader hooks out; SD_MOUNT_POINT is
     # redirected to scratch space under /tmp.
-    run_test edf_import_test $CJ_INC -I"$SHIM" -I"$MAIN_DIR" \
-        -DEDF_IMPORT_HOST -DSOURCE_STORE_HOST '-DSD_MOUNT_POINT="/tmp/somnotrace_imp/sd"' \
+    run_test edf_import_test $CJ_INC -I"$SHIM" -I"$MAIN_DIR" -Icomponents/snt4/include \
+        -DEDF_IMPORT_HOST -DSOURCE_STORE_HOST -DSNT4_HOST '-DSD_MOUNT_POINT="/tmp/somnotrace_imp/sd"' \
         scripts/edf_import_test.c "$MAIN_DIR/edf_import.c" "$MAIN_DIR/source_store.c" \
-        "$MAIN_DIR/as11_time.c" "$MAIN_DIR/settings_provenance.c" $CJ_SRC $CJ_LIB -Wl,--wrap=fopen -lm
+        "$MAIN_DIR/as11_time.c" "$MAIN_DIR/settings_provenance.c" \
+        components/snt4/snt4_codec.c components/snt4/snt4_gzip.c \
+        components/snt4/snt4_writer.c components/snt4/snt4_reader.c \
+        $CJ_SRC $CJ_LIB -Wl,--wrap=fopen -lz -lm
     # Round trip: a live night exported by edf_gen, staged as an IMPORT/ card
     # image, imported, and exported again must be byte-identical.  edf_gen's
     # output is the real-card reference, so this catches layout assumptions
     # (e.g. EVE/CSL 0.00 s records) that hand-written fixtures cannot.
-    run_test edf_roundtrip_test $CJ_INC -I"$SHIM" -I"$MAIN_DIR" \
-        -DEDF_IMPORT_HOST -DSOURCE_STORE_HOST '-DSD_MOUNT_POINT="/tmp/somnotrace_rt/sd"' \
+    run_test edf_roundtrip_test $CJ_INC -I"$SHIM" -I"$MAIN_DIR" -Icomponents/snt4/include \
+        -DEDF_IMPORT_HOST -DSOURCE_STORE_HOST -DSNT4_HOST '-DSD_MOUNT_POINT="/tmp/somnotrace_rt/sd"' \
         scripts/edf_roundtrip_test.c "$MAIN_DIR/edf_import.c" "$MAIN_DIR/source_store.c" \
-        "$MAIN_DIR/as11_time.c" "$MAIN_DIR/settings_provenance.c" "$MAIN_DIR/settings_resolver.c" $CJ_SRC $CJ_LIB -lm
+        "$MAIN_DIR/as11_time.c" "$MAIN_DIR/settings_provenance.c" "$MAIN_DIR/settings_resolver.c" \
+        components/snt4/snt4_codec.c components/snt4/snt4_gzip.c \
+        components/snt4/snt4_writer.c components/snt4/snt4_reader.c \
+        $CJ_SRC $CJ_LIB -lz -lm
 fi
 
 # The mutation harness's TEXTUAL layer has nothing else to catch a mistake in it. Every

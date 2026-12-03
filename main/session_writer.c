@@ -72,6 +72,9 @@
 #include "mqtt_manager.h"
 #include "crash_diag.h"
 #include "snt_format.h"
+#include "snt4_writer.h"
+#include "snt4_reader.h"
+#include "snt4_gzip.h"
 #include "as11_events.h"
 #include "somno_ml.h"
 
@@ -219,8 +222,13 @@ typedef struct {
 /* ── Per-stream file state (storage worker only) ──────────────────── */
 
 typedef struct {
-    FILE    *f_l0;
-    FILE    *f_l1;
+    int16_t flow_min[BRP_CAP / 25];
+    int16_t flow_max[BRP_CAP / 25];
+    int16_t pld_ch[12][PLD_CAP];
+} sw_planar_scratch_t;
+
+typedef struct {
+    snt4_writer_t *w4;
     uint32_t sample_count;   /* durable records written (per channel) */
 } stream_files_t;
 
@@ -275,7 +283,8 @@ struct session_writer {
     stream_files_t press;
     stream_files_t sa2;
     stream_files_t pld_f;
-    FILE    *f_events;
+    snt4_writer_t *w_overview;
+    sw_planar_scratch_t *scratch;
     FILE    *f_ckpt;
     uint32_t flow_mm_count;
     uint32_t ckpt_seq;
@@ -454,42 +463,82 @@ static bool write_exact(session_writer_t *s, FILE *f, const void *data,
     return true;
 }
 
-/* ── Header write / repair ────────────────────────────────────────── */
+/* ── SNTv4 schema emitters ────────────────────────────────────────── */
 
-static bool write_snt_header(session_writer_t *s, FILE *f, uint8_t tier,
-                             uint16_t hz_x10, uint8_t n_ch,
-                             int64_t start_epoch_ms)
+static const snt4_channel_desc_t k_sw_ch_flow[1] = {
+    { .name = "flow", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+};
+static const snt4_channel_desc_t k_sw_ch_press[1] = {
+    { .name = "press", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+};
+static const snt4_channel_desc_t k_sw_ch_mm[2] = {
+    { .name = "flow_min", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    { .name = "flow_max", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+};
+static const snt4_channel_desc_t k_sw_ch_sa2[2] = {
+    { .name = "pulse", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    { .name = "spo2",  .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+};
+static const snt4_channel_desc_t k_sw_ch_pld[12] = {
+    { .name = "mask_press",    .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    { .name = "therapy_press", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    { .name = "epr_press",     .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    { .name = "leak",          .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    { .name = "resp_rate",     .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    { .name = "tid_vol",       .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    { .name = "min_vent",      .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    { .name = "tgt_vent",      .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    { .name = "ie_ratio",      .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    { .name = "snore",         .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    { .name = "flow_lim",      .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    { .name = "insp_time",     .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+};
+
+static bool write_cpap_flow_schema(snt4_writer_t *w, bool is_press)
 {
-    snt_header_t hdr = {
-        .magic = SNT_MAGIC,
-        .version = SNT_VERSION,
-        .tier = tier,
-        .n_channels = n_ch,
-        .sample_bytes = 2,
-        .sample_hz_x10 = hz_x10,
-        .reserved = 0,
-        .start_epoch_ms = start_epoch_ms,
-        .sample_count = 0,
-        .reserved2 = 0,
-    };
-    return write_exact(s, f, &hdr, SNT_HEADER_SIZE, "header write");
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "{\"stream_type\":\"%s\",\"source\":\"resmed_as11\",\"kind\":\"periodic\","
+             "\"period_us\":[40000,1],\"default_encoding\":1,"
+             "\"channels\":[{\"name\":\"%s\",\"unit\":\"%s\",\"dtype\":\"i16\",\"scale\":%s,\"missing\":-32768}]}",
+             is_press ? "cpap.press" : "cpap.flow",
+             is_press ? "press" : "flow",
+             is_press ? "cmH2O" : "L/min",
+             is_press ? "0.01" : "0.6");
+    return w && snt4_writer_write_schema(w, 1u, 0u, buf) == 0;
 }
 
-static bool update_snt_header_sample_count(session_writer_t *s, FILE *f,
-                                           uint32_t count)
+static bool write_cpap_overview_schemas(snt4_writer_t *w)
 {
-    if (!f) return true;
-    int64_t th = lat_begin();
-    long pos = ftell(f);
-    if (fseek(f, offsetof(snt_header_t, sample_count), SEEK_SET) != 0) {
-        io_fail(s, "header seek");
-        return false;
-    }
-    bool ok = write_exact(s, f, &count, sizeof(uint32_t), "header update");
-    if (fflush(f) != 0) { io_fail(s, "header flush"); ok = false; }
-    lat_end(SW_OP_HEADER, th);
-    if (fseek(f, pos, SEEK_SET) != 0) { io_fail(s, "header restore"); ok = false; }
-    return ok;
+    if (!w) return false;
+    static const char *const s_mm =
+        "{\"stream_type\":\"cpap.flow_mm\",\"source\":\"resmed_as11\",\"kind\":\"periodic\","
+        "\"period_us\":[1000000,1],\"default_encoding\":1,\"channels\":["
+        "{\"name\":\"flow_min\",\"unit\":\"L/min\",\"dtype\":\"i16\",\"scale\":0.6,\"missing\":-32768},"
+        "{\"name\":\"flow_max\",\"unit\":\"L/min\",\"dtype\":\"i16\",\"scale\":0.6,\"missing\":-32768}]}";
+    static const char *const s_sa2 =
+        "{\"stream_type\":\"cpap.sa2\",\"source\":\"resmed_as11\",\"kind\":\"periodic\","
+        "\"period_us\":[1000000,1],\"default_encoding\":1,\"channels\":["
+        "{\"name\":\"pulse\",\"unit\":\"bpm\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"spo2\",\"unit\":\"%\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768}]}";
+    static const char *const s_pld =
+        "{\"stream_type\":\"cpap.pld\",\"source\":\"resmed_as11\",\"kind\":\"periodic\","
+        "\"period_us\":[2000000,1],\"default_encoding\":1,\"channels\":["
+        "{\"name\":\"mask_press\",\"unit\":\"cmH2O\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"therapy_press\",\"unit\":\"cmH2O\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"epr_press\",\"unit\":\"cmH2O\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"leak\",\"unit\":\"L/min\",\"dtype\":\"i16\",\"scale\":0.6,\"missing\":-32768},"
+        "{\"name\":\"resp_rate\",\"unit\":\"bpm\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"tid_vol\",\"unit\":\"L\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"min_vent\",\"unit\":\"L/min\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"tgt_vent\",\"unit\":\"L/min\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"ie_ratio\",\"unit\":\"%\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"snore\",\"unit\":\"index\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"flow_lim\",\"unit\":\"index\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"insp_time\",\"unit\":\"s\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768}]}";
+    return snt4_writer_write_schema(w, 1u, 0u, s_mm) == 0 &&
+           snt4_writer_write_schema(w, 2u, 0u, s_pld) == 0 &&
+           snt4_writer_write_schema(w, 3u, 0u, s_sa2) == 0;
 }
 
 /* ── Batch pool ───────────────────────────────────────────────────── */
@@ -658,16 +707,19 @@ static void storage_open(session_writer_t *s)
      * path, then keep the resolved id — sw_post reads it only after this
      * command has run. */
     {
-        struct stat st;
+        struct stat st, st_ov;
+        char ov_path[MAX_SESSION_DIR_LEN + 64];
         snprintf(path, sizeof(path), "%s/%s_flow.snt", s->dir, s->session_id);
-        if (stat(path, &st) == 0) {
+        snprintf(ov_path, sizeof(ov_path), "%s/%s_overview.snt", s->dir, s->session_id);
+        if (stat(path, &st) == 0 || stat(ov_path, &st_ov) == 0) {
             /* Bounded so "<base>_<n>" always fits in session_id. */
             char base[32];
             strlcpy(base, s->session_id, sizeof(base));
             bool resolved = false;
             for (int n = 2; n < 100; n++) {
                 snprintf(path, sizeof(path), "%s/%s_%d_flow.snt", s->dir, base, n);
-                if (stat(path, &st) != 0) {
+                snprintf(ov_path, sizeof(ov_path), "%s/%s_%d_overview.snt", s->dir, base, n);
+                if (stat(path, &st) != 0 && stat(ov_path, &st_ov) != 0) {
                     snprintf(s->session_id, sizeof(s->session_id), "%s_%d", base, n);
                     resolved = true;
                     break;
@@ -681,53 +733,46 @@ static void storage_open(session_writer_t *s)
         }
     }
 
+    s->scratch = heap_caps_calloc(1, sizeof(sw_planar_scratch_t),
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s->scratch) s->scratch = calloc(1, sizeof(sw_planar_scratch_t));
+
     int64_t start_ms = s->start_epoch_ms;
-    bool ok = true;
+    bool ok = (s->scratch != NULL);
 
     snprintf(path, sizeof(path), "%s/%s_flow.snt", s->dir, s->session_id);
-    s->flow.f_l0 = fopen(path, "wb");
-    ok = ok && s->flow.f_l0 && write_snt_header(s, s->flow.f_l0, 0, 250, 1, start_ms);
+    s->flow.w4 = ok ? snt4_writer_open(path, false) : NULL;
+    ok = ok && write_cpap_flow_schema(s->flow.w4, false);
 
     snprintf(path, sizeof(path), "%s/%s_press.snt", s->dir, s->session_id);
-    s->press.f_l0 = fopen(path, "wb");
-    ok = ok && s->press.f_l0 && write_snt_header(s, s->press.f_l0, 0, 250, 1, start_ms);
+    s->press.w4 = ok ? snt4_writer_open(path, false) : NULL;
+    ok = ok && write_cpap_flow_schema(s->press.w4, true);
 
-    snprintf(path, sizeof(path), "%s/%s_flow_mm.snt", s->dir, s->session_id);
-    s->flow.f_l1 = fopen(path, "wb");
-    ok = ok && s->flow.f_l1 && write_snt_header(s, s->flow.f_l1, 1, 10, 2, start_ms);
-
-    snprintf(path, sizeof(path), "%s/%s_sa2.snt", s->dir, s->session_id);
-    s->sa2.f_l0 = fopen(path, "wb");
-    ok = ok && s->sa2.f_l0 && write_snt_header(s, s->sa2.f_l0, 0, 10, 2, start_ms);
-
-    snprintf(path, sizeof(path), "%s/%s_pld.snt", s->dir, s->session_id);
-    s->pld_f.f_l0 = fopen(path, "wb");
-    ok = ok && s->pld_f.f_l0 && write_snt_header(s, s->pld_f.f_l0, 0, 5, 12, start_ms);
-
-    snprintf(path, sizeof(path), "%s/%s_events.snt", s->dir, s->session_id);
-    s->f_events = fopen(path, "w");
-    if (!s->f_events) ESP_LOGW(TAG, "failed to open events file (non-fatal)");
+    snprintf(path, sizeof(path), "%s/%s_overview.snt", s->dir, s->session_id);
+    s->w_overview = ok ? snt4_writer_open(path, false) : NULL;
+    ok = ok && write_cpap_overview_schemas(s->w_overview);
+    if (ok) {
+        char meta[192];
+        snprintf(meta, sizeof(meta),
+                 "{\"session_id\":\"%s\",\"start_epoch_ms\":%lld,\"fmt\":4}",
+                 s->session_id, (long long)start_ms);
+        ok = (snt4_writer_write_meta(s->w_overview, meta) == 0);
+    }
 
     snprintf(path, sizeof(path), "%s/%s.ckpt", s->dir, s->session_id);
     s->f_ckpt = fopen(path, "wb+");
     if (!s->f_ckpt) ESP_LOGW(TAG, "failed to open checkpoint file (non-fatal)");
 
     if (!ok) {
-        ESP_LOGE(TAG, "failed to open/initialise .snt files for %s", s->session_id);
+        ESP_LOGE(TAG, "failed to open/initialise SNTv4 files for %s", s->session_id);
         io_fail(s, "session open");
         return;
     }
 
-    /* Make the session identity durable NOW.  fflush() only pushes stdio
-     * into FATFS RAM; without fsync() the directory entry still reports 0
-     * bytes, which is how a reset inside the first commit interval used to
-     * leave an unrecoverable session. */
-    FILE *all[] = { s->flow.f_l0, s->press.f_l0, s->flow.f_l1,
-                    s->sa2.f_l0, s->pld_f.f_l0, s->f_events };
-    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
-        if (!all[i]) continue;
-        if (fflush(all[i]) != 0) io_fail(s, "open flush");
-        if (fsync(fileno(all[i])) != 0) io_fail(s, "open fsync");
+    if (snt4_writer_flush(s->flow.w4, true) != 0 ||
+        snt4_writer_flush(s->press.w4, true) != 0 ||
+        snt4_writer_flush(s->w_overview, true) != 0) {
+        io_fail(s, "open flush");
     }
 
     s->files_open = true;
@@ -740,54 +785,101 @@ static void storage_open(session_writer_t *s)
     ESP_LOGI(TAG, "dir: %s", s->dir);
 }
 
-/* Write one detached batch.  No locks held: the batch is immutable. */
+/* Write one detached batch into SNTv4 streams. No locks held: the batch is immutable. */
 static void storage_write_batch(session_writer_t *s, stream_batch_t *b)
 {
-    if (!s->files_open) return;
+    if (!s->files_open || !s->scratch) return;
+    int64_t t0 = lat_begin();
 
-    /* flow (L0) + 1 Hz MinMax sidecar (L1) */
-    for (uint32_t i = 0; i < b->n_brp; i++) {
-        if (!write_exact(s, s->flow.f_l0, &b->brp_flow[i], sizeof(int16_t),
-                         "flow write")) return;
-    }
-    if (s->flow.f_l1) {
-        uint32_t n_sec = b->n_brp / 25;
-        for (uint32_t sec = 0; sec < n_sec; sec++) {
-            uint32_t base = sec * 25;
-            int16_t fmn = INT16_MAX, fmx = INT16_MIN;
-            for (int j = 0; j < 25; j++) {
-                int16_t fv = b->brp_flow[base + j];
-                if (fv != SNT_MISSING) {
-                    if (fv < fmn) fmn = fv;
-                    if (fv > fmx) fmx = fv;
-                }
-            }
-            if (fmn == INT16_MAX) { fmn = fmx = SNT_MISSING; }
-            int16_t mm[2] = { fmn, fmx };
-            if (!write_exact(s, s->flow.f_l1, mm, sizeof(mm), "flow_mm write"))
-                return;
-            s->flow_mm_count++;
+    int64_t base_us = s->start_epoch_ms * 1000LL;
+
+    if (b->n_brp > 0) {
+        int64_t f_t0 = base_us + (int64_t)s->flow.sample_count * 40000LL;
+        uint64_t f_dur = (uint64_t)b->n_brp * 40000ULL;
+        const void *f_ptrs[1] = { b->brp_flow };
+        const void *p_ptrs[1] = { b->brp_press };
+        if (snt4_writer_write_block(s->flow.w4, 1u, f_t0, f_dur, b->n_brp,
+                                    0u, SNT4_ENC_PLANAR_DELTA_VARINT,
+                                    k_sw_ch_flow, f_ptrs, 1) != 0) {
+            io_fail(s, "flow write");
+            lat_end(SW_OP_WRITE, t0);
+            return;
         }
-    }
-    /* pressure — same count as flow, by construction */
-    for (uint32_t i = 0; i < b->n_brp; i++) {
-        if (!write_exact(s, s->press.f_l0, &b->brp_press[i], sizeof(int16_t),
-                         "press write")) return;
-    }
-    s->flow.sample_count += b->n_brp;
-    s->press.sample_count += b->n_brp;
+        if (snt4_writer_write_block(s->press.w4, 1u, f_t0, f_dur, b->n_brp,
+                                    0u, SNT4_ENC_PLANAR_DELTA_VARINT,
+                                    k_sw_ch_press, p_ptrs, 1) != 0) {
+            io_fail(s, "press write");
+            lat_end(SW_OP_WRITE, t0);
+            return;
+        }
 
-    for (uint32_t i = 0; i < b->n_sa2; i++) {
-        int16_t pair[2] = { b->sa2_hr[i], b->sa2_spo2[i] };
-        if (!write_exact(s, s->sa2.f_l0, pair, sizeof(pair), "sa2 write")) return;
+        uint32_t n_sec = b->n_brp / 25u;
+        if (n_sec > 0) {
+            for (uint32_t sec = 0; sec < n_sec; sec++) {
+                uint32_t base = sec * 25u;
+                int16_t fmn = INT16_MAX, fmx = INT16_MIN;
+                for (int j = 0; j < 25; j++) {
+                    int16_t fv = b->brp_flow[base + j];
+                    if (fv != SNT_MISSING) {
+                        if (fv < fmn) fmn = fv;
+                        if (fv > fmx) fmx = fv;
+                    }
+                }
+                if (fmn == INT16_MAX) { fmn = fmx = SNT_MISSING; }
+                s->scratch->flow_min[sec] = fmn;
+                s->scratch->flow_max[sec] = fmx;
+            }
+            int64_t mm_t0 = base_us + (int64_t)s->flow_mm_count * 1000000LL;
+            uint64_t mm_dur = (uint64_t)n_sec * 1000000ULL;
+            const void *mm_ptrs[2] = { s->scratch->flow_min, s->scratch->flow_max };
+            if (snt4_writer_write_block(s->w_overview, 1u, mm_t0, mm_dur, n_sec,
+                                        0u, SNT4_ENC_PLANAR_DELTA_VARINT,
+                                        k_sw_ch_mm, mm_ptrs, 2) != 0) {
+                io_fail(s, "flow_mm write");
+                lat_end(SW_OP_WRITE, t0);
+                return;
+            }
+            s->flow_mm_count += n_sec;
+        }
+        s->flow.sample_count += b->n_brp;
+        s->press.sample_count += b->n_brp;
     }
-    s->sa2.sample_count += b->n_sa2;
 
-    for (uint32_t i = 0; i < b->n_pld; i++) {
-        if (!write_exact(s, s->pld_f.f_l0, b->pld[i], sizeof(int16_t) * 12,
-                         "pld write")) return;
+    if (b->n_sa2 > 0) {
+        int64_t s_t0 = base_us + (int64_t)s->sa2.sample_count * 1000000LL;
+        uint64_t s_dur = (uint64_t)b->n_sa2 * 1000000ULL;
+        const void *sa2_ptrs[2] = { b->sa2_hr, b->sa2_spo2 };
+        if (snt4_writer_write_block(s->w_overview, 3u, s_t0, s_dur, b->n_sa2,
+                                    0u, SNT4_ENC_PLANAR_DELTA_VARINT,
+                                    k_sw_ch_sa2, sa2_ptrs, 2) != 0) {
+            io_fail(s, "sa2 write");
+            lat_end(SW_OP_WRITE, t0);
+            return;
+        }
+        s->sa2.sample_count += b->n_sa2;
     }
-    s->pld_f.sample_count += b->n_pld;
+
+    if (b->n_pld > 0) {
+        for (uint32_t i = 0; i < b->n_pld; i++) {
+            for (int c = 0; c < 12; c++)
+                s->scratch->pld_ch[c][i] = b->pld[i][c];
+        }
+        const void *pld_ptrs[12];
+        for (int c = 0; c < 12; c++)
+            pld_ptrs[c] = s->scratch->pld_ch[c];
+        int64_t p_t0 = base_us + (int64_t)s->pld_f.sample_count * 2000000LL;
+        uint64_t p_dur = (uint64_t)b->n_pld * 2000000ULL;
+        if (snt4_writer_write_block(s->w_overview, 2u, p_t0, p_dur, b->n_pld,
+                                    0u, SNT4_ENC_PLANAR_DELTA_VARINT,
+                                    k_sw_ch_pld, pld_ptrs, 12) != 0) {
+            io_fail(s, "pld write");
+            lat_end(SW_OP_WRITE, t0);
+            return;
+        }
+        s->pld_f.sample_count += b->n_pld;
+    }
+
+    lat_end(SW_OP_WRITE, t0);
 
     if (b->elapsed_us > s->committed_elapsed_us)
         s->committed_elapsed_us = b->elapsed_us;
@@ -797,38 +889,18 @@ static void storage_write_batch(session_writer_t *s, stream_batch_t *b)
     s->have_uncommitted = true;
 }
 
-/* Ordered durability commit: data → headers → fsync → checkpoint → fsync. */
+/* Ordered durability commit: flush compressed gzip members → fsync → checkpoint. */
 static void storage_commit(session_writer_t *s)
 {
     if (!s->files_open || !s->have_uncommitted) return;
 
-    struct { FILE *f; uint32_t count; } items[] = {
-        { s->flow.f_l0,  s->flow.sample_count  },
-        { s->flow.f_l1,  s->flow_mm_count      },
-        { s->press.f_l0, s->press.sample_count },
-        { s->sa2.f_l0,   s->sa2.sample_count   },
-        { s->pld_f.f_l0, s->pld_f.sample_count },
-    };
-
-    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
-        if (!items[i].f) continue;
+    snt4_writer_t *writers[3] = { s->flow.w4, s->press.w4, s->w_overview };
+    for (int i = 0; i < 3; i++) {
+        if (!writers[i]) continue;
         int64_t t0 = lat_begin();
-        if (fflush(items[i].f) != 0) io_fail(s, "data flush");
-        lat_end(SW_OP_FLUSH, t0);
-    }
-    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
-        if (!items[i].f) continue;
-        update_snt_header_sample_count(s, items[i].f, items[i].count);
-    }
-    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
-        if (!items[i].f) continue;
-        int64_t t0 = lat_begin();
-        if (fsync(fileno(items[i].f)) != 0) io_fail(s, "data fsync");
+        if (snt4_writer_flush(writers[i], true) != 0)
+            io_fail(s, "snt4 flush");
         lat_end(SW_OP_FSYNC, t0);
-    }
-    if (s->f_events) {
-        if (fflush(s->f_events) != 0) io_fail(s, "events flush");
-        if (fsync(fileno(s->f_events)) != 0) io_fail(s, "events fsync");
     }
 
     /* Only now may the checkpoint claim these counts are durable. */
@@ -840,9 +912,6 @@ static void storage_commit(session_writer_t *s)
              (unsigned)s->sa2.sample_count, (unsigned)s->pld_f.sample_count,
              (unsigned)s->ckpt_seq);
 
-    /* Every 10th commit (~5 min at the default interval), summarise SD
-     * latency so a degrading card shows up in the log before it costs a
-     * night of data. */
     if ((s->ckpt_seq % 10) == 0) lat_report();
 }
 
@@ -875,7 +944,7 @@ static void write_manifest(session_writer_t *s, const char *state)
     }
 
     cJSON_AddStringToObject(root, "state", state);
-    cJSON_AddNumberToObject(root, "fmt", 2);
+    cJSON_AddNumberToObject(root, "fmt", 4);
 
     cJSON_AddNumberToObject(root, "brp_samples", (double)s->flow.sample_count);
     cJSON_AddNumberToObject(root, "brp_mm_samples", (double)s->flow_mm_count);
@@ -974,6 +1043,105 @@ static void write_manifest(session_writer_t *s, const char *state)
     free(json_str);
 }
 
+static int64_t parse_iso8601_utc_ms(const char *iso_str);
+
+static void storage_write_event(session_writer_t *s, const char *raw_json)
+{
+    if (!s || !s->w_overview || !raw_json) return;
+
+    cJSON *msg = cJSON_Parse(raw_json);
+    if (!msg) return;
+
+    cJSON *params = cJSON_GetObjectItem(msg, "params");
+    cJSON *did = params ? cJSON_GetObjectItem(params, "dataId") : NULL;
+    const char *data_id = cJSON_IsString(did) ? did->valuestring : "Event";
+    cJSON *events = params ? cJSON_GetObjectItem(params, "events") : NULL;
+
+    if (events && cJSON_IsArray(events)) {
+        cJSON *ev = NULL;
+        cJSON_ArrayForEach(ev, events) {
+            cJSON *evt = cJSON_GetObjectItem(ev, "event");
+            cJSON *rt = cJSON_GetObjectItem(ev, "reportTime");
+            cJSON *ntp = cJSON_GetObjectItem(ev, "ntpTimeMs");
+            cJSON *dur_s = cJSON_GetObjectItem(ev, "durationSeconds");
+            const char *ev_name = cJSON_IsString(evt) ? evt->valuestring : data_id;
+
+            double d_sec = cJSON_IsNumber(dur_s) ? dur_s->valuedouble : 0.0;
+            int64_t dur_us = (d_sec > 0.0) ? (int64_t)(d_sec * 1000000.0 + 0.5) : 0;
+            int64_t t_ms = -1;
+            if (cJSON_IsNumber(ntp) && ntp->valuedouble > 0) {
+                t_ms = (int64_t)ntp->valuedouble;
+            } else if (cJSON_IsString(rt)) {
+                int64_t raw_ms = parse_iso8601_utc_ms(rt->valuestring);
+                if (raw_ms > 0) {
+                    time_drift_snapshot_t snap;
+                    int64_t est_drift = 0;
+                    if (time_sync_get_drift_snapshot(&snap) && snap.available)
+                        est_drift = snap.drift_ms;
+                    t_ms = raw_ms + est_drift;
+                }
+            }
+            if (t_ms < 0) t_ms = s->start_epoch_ms;
+            int64_t t_us = t_ms * 1000LL;
+            if (dur_us > 0 && strstr(ev_name, "End")) t_us -= dur_us;
+
+            cJSON *out = cJSON_CreateObject();
+            cJSON *data = cJSON_Duplicate(ev, true);
+            if (out && data) {
+                if (data_id[0]) cJSON_AddStringToObject(data, "dataId", data_id);
+                cJSON_AddNumberToObject(out, "t_us", (double)t_us);
+                cJSON_AddNumberToObject(out, "dur_us", (double)dur_us);
+                cJSON_AddStringToObject(out, "type", ev_name);
+                cJSON_AddStringToObject(out, "source", "resmed_as11");
+                cJSON_AddItemToObject(out, "data", data);
+                char *line = cJSON_PrintUnformatted(out);
+                if (line) {
+                    size_t ll = strlen(line);
+                    char *buf = malloc(ll + 2u);
+                    if (buf) {
+                        memcpy(buf, line, ll);
+                        buf[ll] = '\n';
+                        if (snt4_writer_write_events(s->w_overview, 4u, buf, ll + 1u) != 0)
+                            io_fail(s, "event write");
+                        free(buf);
+                    }
+                    cJSON_free(line);
+                }
+            } else {
+                cJSON_Delete(data);
+            }
+            cJSON_Delete(out);
+        }
+    } else {
+        cJSON *out = cJSON_CreateObject();
+        cJSON *data = cJSON_Duplicate(msg, true);
+        if (out && data) {
+            cJSON_AddNumberToObject(out, "t_us", (double)(s->start_epoch_ms * 1000LL));
+            cJSON_AddNumberToObject(out, "dur_us", 0);
+            cJSON_AddStringToObject(out, "type", data_id);
+            cJSON_AddStringToObject(out, "source", "resmed_as11");
+            cJSON_AddItemToObject(out, "data", data);
+            char *line = cJSON_PrintUnformatted(out);
+            if (line) {
+                size_t ll = strlen(line);
+                char *buf = malloc(ll + 2u);
+                if (buf) {
+                    memcpy(buf, line, ll);
+                    buf[ll] = '\n';
+                    if (snt4_writer_write_events(s->w_overview, 4u, buf, ll + 1u) != 0)
+                        io_fail(s, "event write");
+                    free(buf);
+                }
+                cJSON_free(line);
+            }
+        } else {
+            cJSON_Delete(data);
+        }
+        cJSON_Delete(out);
+    }
+    cJSON_Delete(msg);
+}
+
 static void storage_finalize(session_writer_t *s, const sw_cmd_t *cmd)
 {
     s->end_epoch_ms = cmd->end_epoch_ms;
@@ -983,15 +1151,35 @@ static void storage_finalize(session_writer_t *s, const sw_cmd_t *cmd)
     s->clock_drift_source = cmd->drift_source;
     s->clock_drift_measured_at_ms = cmd->drift_measured_at_ms;
 
+    if (s->w_overview && s->files_open) {
+        cJSON *meta = cJSON_CreateObject();
+        if (meta) {
+            cJSON_AddNumberToObject(meta, "clock_drift_ms", (double)s->clock_drift_ms);
+            cJSON_AddBoolToObject(meta, "clock_drift_valid", s->clock_drift_valid);
+            if (s->end_epoch_ms > 0)
+                cJSON_AddNumberToObject(meta, "end_epoch_ms", (double)s->end_epoch_ms);
+            if (s_device_addr[0]) cJSON_AddStringToObject(meta, "as11_device", s_device_addr);
+            if (s_client_id[0]) cJSON_AddStringToObject(meta, "as11_client_id", s_client_id);
+            cJSON_AddBoolToObject(meta, "clean_close", !s->storage_failed);
+            char *mstr = cJSON_PrintUnformatted(meta);
+            if (mstr) {
+                if (snt4_writer_write_meta(s->w_overview, mstr) != 0)
+                    io_fail(s, "final meta write");
+                cJSON_free(mstr);
+            }
+            cJSON_Delete(meta);
+        }
+        s->have_uncommitted = true;
+    }
+
     storage_commit(s);
 
-    if (s->flow.f_l0)  { fclose(s->flow.f_l0);  s->flow.f_l0 = NULL; }
-    if (s->flow.f_l1)  { fclose(s->flow.f_l1);  s->flow.f_l1 = NULL; }
-    if (s->press.f_l0) { fclose(s->press.f_l0); s->press.f_l0 = NULL; }
-    if (s->sa2.f_l0)   { fclose(s->sa2.f_l0);   s->sa2.f_l0 = NULL; }
-    if (s->pld_f.f_l0) { fclose(s->pld_f.f_l0); s->pld_f.f_l0 = NULL; }
-    if (s->f_events)   { fclose(s->f_events);   s->f_events = NULL; }
-    if (s->f_ckpt)     { fclose(s->f_ckpt);     s->f_ckpt = NULL; }
+    if (s->flow.w4)    { snt4_writer_close(s->flow.w4);    s->flow.w4 = NULL; }
+    if (s->press.w4)   { snt4_writer_close(s->press.w4);   s->press.w4 = NULL; }
+    if (s->w_overview) { snt4_writer_close(s->w_overview); s->w_overview = NULL; }
+    if (s->f_ckpt)     { fclose(s->f_ckpt);                s->f_ckpt = NULL; }
+    free(s->scratch);
+    s->scratch = NULL;
     s->files_open = false;
 
     /* Never claim "completed" when storage failed — that is the difference
@@ -1059,11 +1247,8 @@ static void sw_storage_task(void *arg)
                 break;
 
             case SW_CMD_EVENT:
-                if (cmd.s->f_events && cmd.event_json) {
-                    if (fputs(cmd.event_json, cmd.s->f_events) < 0 ||
-                        fputc('\n', cmd.s->f_events) < 0) {
-                        io_fail(cmd.s, "event write");
-                    }
+                if (cmd.s && cmd.event_json) {
+                    storage_write_event(cmd.s, cmd.event_json);
                 }
                 free(cmd.event_json);
                 break;
@@ -2820,6 +3005,77 @@ typedef struct {
     snt_ckpt_t ck;
 } recover_ctx_t;
 
+static void scan_snt4_file_counts(const char *path,
+                                  uint32_t *flow_cnt, uint32_t *press_cnt,
+                                  uint32_t *mm_cnt, uint32_t *pld_cnt, uint32_t *sa2_cnt,
+                                  int64_t *earliest_ms, bool *has_any_block,
+                                  bool *drift_found, int64_t *out_drift, int64_t *out_at)
+{
+    uint64_t trimmed = 0;
+    if (snt4_truncate_torn_tail(path, &trimmed) == 0 && trimmed > 0) {
+        ESP_LOGW(TAG, "recover: truncated %llu torn bytes from %s",
+                 (unsigned long long)trimmed, path);
+    }
+
+    snt4_reader_t *r = snt4_reader_open(path);
+    if (!r) return;
+
+    snt4_record_t rec;
+    while (snt4_reader_next(r, &rec) > 0) {
+        if (rec.type == SNT4_REC_DATA_BLOCK && rec.stream) {
+            if (has_any_block) *has_any_block = true;
+            if (earliest_ms && *earliest_ms <= 0 && rec.block.start_epoch_us > 0) {
+                *earliest_ms = rec.block.start_epoch_us / 1000LL;
+            }
+            const char *st = rec.stream->stream_type;
+            if (flow_cnt  && strcmp(st, "cpap.flow") == 0)    *flow_cnt  += rec.block.n_samples;
+            if (press_cnt && strcmp(st, "cpap.press") == 0)   *press_cnt += rec.block.n_samples;
+            if (mm_cnt    && strcmp(st, "cpap.flow_mm") == 0) *mm_cnt    += rec.block.n_samples;
+            if (pld_cnt   && strcmp(st, "cpap.pld") == 0)     *pld_cnt   += rec.block.n_samples;
+            if (sa2_cnt   && strcmp(st, "cpap.sa2") == 0)     *sa2_cnt   += rec.block.n_samples;
+        } else if (rec.type == SNT4_REC_EVENT_BLOCK && drift_found && !*drift_found && rec.payload && rec.payload_len > 0) {
+            const char *p = (const char *)rec.payload;
+            const char *end = p + rec.payload_len;
+            while (p < end && !*drift_found) {
+                const char *nl = memchr(p, '\n', (size_t)(end - p));
+                size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+                if (llen > 0) {
+                    char *line = psram_or_heap_malloc(llen + 1u);
+                    if (line) {
+                        memcpy(line, p, llen);
+                        line[llen] = '\0';
+                        if (strstr(line, "ntpTimeMs")) {
+                            cJSON *root = cJSON_Parse(line);
+                            if (root) {
+                                cJSON *data = cJSON_GetObjectItem(root, "data");
+                                cJSON *obj = (data && cJSON_IsObject(data)) ? data : root;
+                                cJSON *ntp = cJSON_GetObjectItem(obj, "ntpTimeMs");
+                                cJSON *rt  = cJSON_GetObjectItem(obj, "reportTime");
+                                if (cJSON_IsNumber(ntp) && cJSON_IsString(rt)) {
+                                    int64_t as11_ms = parse_iso8601_utc_ms(rt->valuestring);
+                                    if (as11_ms > 0) {
+                                        int64_t ntp_ms = (int64_t)ntp->valuedouble;
+                                        int64_t drift = ntp_ms - as11_ms;
+                                        if (drift > -86400000LL && drift < 86400000LL) {
+                                            *out_drift = drift;
+                                            *out_at = ntp_ms;
+                                            *drift_found = true;
+                                        }
+                                    }
+                                }
+                                cJSON_Delete(root);
+                            }
+                        }
+                        free(line);
+                    }
+                }
+                p = nl ? (nl + 1) : end;
+            }
+        }
+    }
+    snt4_reader_close(r);
+}
+
 void session_writer_recover(void)
 {
     if (!sd_storage_is_ready()) return;
@@ -2904,30 +3160,67 @@ void session_writer_recover(void)
             memset(&ctx->sa2_s, 0, sizeof(ctx->sa2_s));
             memset(&ctx->pld_s, 0, sizeof(ctx->pld_s));
 
-            if (is_v2) {
+            snprintf(ctx->tmp_path, sizeof(ctx->tmp_path), "%s/%s_overview.snt",
+                     ctx->day_path, ctx->prefix);
+            snprintf(ctx->path, sizeof(ctx->path), "%s/%s_flow.snt",
+                     ctx->day_path, ctx->prefix);
+            struct stat ov_st;
+            bool is_v4 = is_v2 && (snt4_file_is_gzip(ctx->path) || stat(ctx->tmp_path, &ov_st) == 0);
+
+            int64_t v4_drift_ms = 0, v4_drift_at = 0;
+            bool v4_drift_found = false;
+
+            if (is_v4) {
+                int64_t flow_start_ms = 0;
+                bool flow_any = false, press_any = false, ov_any = false;
+                scan_snt4_file_counts(ctx->path, &ctx->flow_s.records, NULL, NULL, NULL, NULL,
+                                      &flow_start_ms, &flow_any, NULL, NULL, NULL);
+                ctx->flow_s.valid = flow_any;
+                ctx->flow_s.start_epoch_ms = flow_start_ms;
+
+                snprintf(ctx->path, sizeof(ctx->path), "%s/%s_press.snt", ctx->day_path, ctx->prefix);
+                scan_snt4_file_counts(ctx->path, NULL, &ctx->press_s.records, NULL, NULL, NULL,
+                                      &flow_start_ms, &press_any, NULL, NULL, NULL);
+                ctx->press_s.valid = press_any;
+
+                snprintf(ctx->path, sizeof(ctx->path), "%s/%s_overview.snt", ctx->day_path, ctx->prefix);
+                scan_snt4_file_counts(ctx->path, NULL, NULL,
+                                      &ctx->mm_s.records, &ctx->pld_s.records, &ctx->sa2_s.records,
+                                      &flow_start_ms, &ov_any,
+                                      &v4_drift_found, &v4_drift_ms, &v4_drift_at);
+                if (!ctx->flow_s.valid && flow_start_ms > 0) {
+                    ctx->flow_s.start_epoch_ms = flow_start_ms;
+                    ctx->flow_s.valid = true;
+                }
+                if (ctx->flow_s.start_epoch_ms > 0) start_epoch_ms = ctx->flow_s.start_epoch_ms;
+            } else if (is_v2) {
                 snprintf(ctx->path, sizeof(ctx->path), "%s/%s_flow.snt", ctx->day_path, ctx->prefix);
                 ctx->flow_s = scan_and_repair_snt(ctx->path, 1, 250);
                 snprintf(ctx->path, sizeof(ctx->path), "%s/%s_press.snt", ctx->day_path, ctx->prefix);
                 ctx->press_s = scan_and_repair_snt(ctx->path, 1, 250);
                 snprintf(ctx->path, sizeof(ctx->path), "%s/%s_flow_mm.snt", ctx->day_path, ctx->prefix);
                 ctx->mm_s = scan_and_repair_snt(ctx->path, 2, 10);
+                snprintf(ctx->path, sizeof(ctx->path), "%s/%s_sa2.snt", ctx->day_path, ctx->prefix);
+                ctx->sa2_s = scan_and_repair_snt(ctx->path, 2, 10);
+                snprintf(ctx->path, sizeof(ctx->path), "%s/%s_pld.snt", ctx->day_path, ctx->prefix);
+                ctx->pld_s = scan_and_repair_snt(ctx->path, 12, 5);
+                if (ctx->flow_s.valid) start_epoch_ms = ctx->flow_s.start_epoch_ms;
             } else {
                 snprintf(ctx->path, sizeof(ctx->path), "%s/%s_brp.snt", ctx->day_path, ctx->prefix);
                 ctx->flow_s = scan_and_repair_snt(ctx->path, 0, 0);
                 snprintf(ctx->path, sizeof(ctx->path), "%s/%s_brp_mm.snt", ctx->day_path, ctx->prefix);
                 ctx->mm_s = scan_and_repair_snt(ctx->path, 0, 0);
+                snprintf(ctx->path, sizeof(ctx->path), "%s/%s_sa2.snt", ctx->day_path, ctx->prefix);
+                ctx->sa2_s = scan_and_repair_snt(ctx->path, 2, 10);
+                snprintf(ctx->path, sizeof(ctx->path), "%s/%s_pld.snt", ctx->day_path, ctx->prefix);
+                ctx->pld_s = scan_and_repair_snt(ctx->path, 12, 5);
+                if (ctx->flow_s.valid) start_epoch_ms = ctx->flow_s.start_epoch_ms;
             }
-            snprintf(ctx->path, sizeof(ctx->path), "%s/%s_sa2.snt", ctx->day_path, ctx->prefix);
-            ctx->sa2_s = scan_and_repair_snt(ctx->path, 2, 10);
-            snprintf(ctx->path, sizeof(ctx->path), "%s/%s_pld.snt", ctx->day_path, ctx->prefix);
-            ctx->pld_s = scan_and_repair_snt(ctx->path, 12, 5);
 
-            if (ctx->flow_s.valid) start_epoch_ms = ctx->flow_s.start_epoch_ms;
-
-            /* v2 pair: the exported lockstep length is the shorter of the
+            /* v2/v4 pair: the exported lockstep length is the shorter of the
              * two, and a mismatch is worth saying out loud. */
             uint32_t brp_records = ctx->flow_s.records;
-            if (is_v2 && ctx->press_s.valid) {
+            if ((is_v2 || is_v4) && ctx->press_s.valid) {
                 if (ctx->press_s.records != ctx->flow_s.records) {
                     ESP_LOGW(TAG, "recover: flow/press count mismatch "
                              "(%u vs %u) — using the smaller",
@@ -2995,7 +3288,14 @@ void session_writer_recover(void)
             const char *drift_source = "none";
             bool drift_usable = false;
             snprintf(ctx->path, sizeof(ctx->path), "%s/%s_events.snt", ctx->day_path, ctx->prefix);
-            if (drift_from_events(ctx->path, &drift_ms, &drift_at)) {
+            if (is_v4 && v4_drift_found) {
+                drift_ms = v4_drift_ms;
+                drift_at = v4_drift_at;
+                drift_source = "session_events";
+                drift_usable = true;
+                ESP_LOGI(TAG, "recover: drift %lld ms from v4 session events",
+                         (long long)drift_ms);
+            } else if (!is_v4 && drift_from_events(ctx->path, &drift_ms, &drift_at)) {
                 drift_source = "session_events";
                 drift_usable = true;
                 ESP_LOGI(TAG, "recover: drift %lld ms from session events",
@@ -3050,7 +3350,10 @@ void session_writer_recover(void)
                        "\"sa2_samples\":%u,\"pld_samples\":%u",
                     (unsigned)brp_records, (unsigned)ctx->mm_s.records,
                     (unsigned)ctx->sa2_s.records, (unsigned)ctx->pld_s.records);
-            if (is_v2)
+            if (is_v4)
+                fprintf(f, ",\"fmt\":4,\"press_samples\":%u",
+                        (unsigned)ctx->press_s.records);
+            else if (is_v2)
                 fprintf(f, ",\"fmt\":2,\"press_samples\":%u",
                         (unsigned)ctx->press_s.records);
             if (have_ckpt)

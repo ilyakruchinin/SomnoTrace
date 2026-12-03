@@ -34,6 +34,9 @@
 #include "somno_ml_features.h"
 #include "somno_ml_model.h"
 #include "somno_stage_csv.h"
+#include "snt4_writer.h"
+#include "snt4_reader.h"
+#include "snt4_gzip.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -323,9 +326,15 @@ static int ring_paths(const char *recording_id, char *vitals, size_t vs,
 static int as11_paths(const somno_ml_job_t *j, char *sa2, size_t a,
                       char *stages, size_t s)
 {
-    int n = snprintf(sa2, a, "%s/%s_sa2.snt", j->dir, j->id);
     int m = snprintf(stages, s, "%s/%s_stages.sst", j->dir, j->id);
-    return (n > 0 && n < (int)a && m > 0 && m < (int)s) ? 0 : -1;
+    if (m <= 0 || m >= (int)s) return -1;
+    int n = snprintf(sa2, a, "%s/%s_overview.snt", j->dir, j->id);
+    if (n > 0 && n < (int)a) {
+        struct stat st;
+        if (stat(sa2, &st) == 0) return 0;
+    }
+    n = snprintf(sa2, a, "%s/%s_sa2.snt", j->dir, j->id);
+    return (n > 0 && n < (int)a) ? 0 : -1;
 }
 
 /* ---------------- .sst sidecar ---------------- */
@@ -503,11 +512,164 @@ static int write_sst(const char *path, const somno_sst_header_t *hdr,
     return 0;
 }
 
-/* Write a 64-byte header-only INSUFFICIENT stub for a source that can never
- * be scored (deterministic parse failure).  Without it the file stays stale
- * forever and every reconcile re-enqueues it — enough of those poison the
- * job queue.  Environmental failures (fopen, alloc) deliberately do NOT
- * mark so they can succeed on retry. */
+static int write_stages_snt4(const char *sst_path, const somno_sst_header_t *hdr,
+                             const uint8_t *stages, const uint8_t *conf,
+                             const double *post, uint32_t post_lo)
+{
+    size_t sl = strlen(sst_path);
+    if (sl < 5 || strcmp(sst_path + sl - 4, ".sst") != 0) return -1;
+    char *snt_path = heap_caps_malloc(sl + 1u, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    char *tmp = heap_caps_malloc(sl + 6u, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    char *backup = heap_caps_malloc(sl + 6u, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!snt_path || !tmp || !backup) {
+        free(snt_path); free(tmp); free(backup);
+        return -1;
+    }
+    memcpy(snt_path, sst_path, sl + 1u);
+    memcpy(snt_path + sl - 4, ".snt", 5u);
+    snprintf(tmp, sl + 6u, "%s.tmp", snt_path);
+    snprintf(backup, sl + 6u, "%s.bak", snt_path);
+
+    struct stat st;
+    if (stat(backup, &st) == 0) {
+        struct stat current;
+        if (stat(snt_path, &current) == 0 || errno != ENOENT ||
+            rename(backup, snt_path) != 0) {
+            free(snt_path); free(tmp); free(backup);
+            return -1;
+        }
+    } else if (errno != ENOENT) {
+        free(snt_path); free(tmp); free(backup);
+        return -1;
+    }
+
+    snt4_writer_t *w = snt4_writer_open(tmp, false);
+    if (!w) {
+        free(snt_path); free(tmp); free(backup);
+        return -1;
+    }
+
+    bool insufficient = (hdr->flags & SOMNO_SST_FLAG_INSUFFICIENT) != 0;
+    bool partial = (hdr->flags & SOMNO_SST_FLAG_PARTIAL) != 0;
+    bool motion_used = (hdr->flags & SOMNO_SST_FLAG_MOTION_USED) != 0;
+    bool with_post = (!insufficient && post != NULL && hdr->n_epochs > 0);
+    uint64_t period_us = (uint64_t)(hdr->epoch_sec ? hdr->epoch_sec : 30u) * 1000000ULL;
+    const char *src_name = (hdr->source_type == SOMNO_SST_SOURCE_RING) ? "ring" : "as11";
+
+    int rc = -1;
+    char *schema = heap_caps_malloc(1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (schema) {
+        int pos = snprintf(schema, 1024,
+            "{\"stream_type\":\"ml.sleep_stage\",\"source\":\"%s\",\"kind\":\"periodic\","
+            "\"period_us\":[%llu,1],\"default_encoding\":0,\"channels\":["
+            "{\"name\":\"stage\",\"unit\":\"enum\",\"dtype\":\"u8\",\"scale\":1,\"missing\":255},"
+            "{\"name\":\"confidence\",\"unit\":\"u8\",\"dtype\":\"u8\",\"scale\":1,\"missing\":0}%s]}",
+            src_name, (unsigned long long)period_us,
+            with_post ?
+            ",{\"name\":\"p_wake\",\"unit\":\"prob\",\"dtype\":\"f32\",\"scale\":1},"
+            "{\"name\":\"p_rem\",\"unit\":\"prob\",\"dtype\":\"f32\",\"scale\":1},"
+            "{\"name\":\"p_n12\",\"unit\":\"prob\",\"dtype\":\"f32\",\"scale\":1},"
+            "{\"name\":\"p_deep\",\"unit\":\"prob\",\"dtype\":\"f32\",\"scale\":1}" : "");
+        if (pos > 0 && pos < 1024 &&
+            snt4_writer_write_schema(w, 1u, SNT4_SCHEMA_FLAG_REPLACE, schema) == 0) {
+            rc = 0;
+        }
+        free(schema);
+    }
+
+    if (rc == 0 && hdr->n_epochs > 0 && stages && conf) {
+        static const snt4_channel_desc_t k_ch[6] = {
+            { .name = "stage",      .dtype = SNT4_DTYPE_U8,  .encoding_override = SNT4_ENC_RAW },
+            { .name = "confidence", .dtype = SNT4_DTYPE_U8,  .encoding_override = SNT4_ENC_RAW },
+            { .name = "p_wake",     .dtype = SNT4_DTYPE_F32, .encoding_override = SNT4_ENC_RAW },
+            { .name = "p_rem",      .dtype = SNT4_DTYPE_F32, .encoding_override = SNT4_ENC_RAW },
+            { .name = "p_n12",      .dtype = SNT4_DTYPE_F32, .encoding_override = SNT4_ENC_RAW },
+            { .name = "p_deep",     .dtype = SNT4_DTYPE_F32, .encoding_override = SNT4_ENC_RAW },
+        };
+        uint32_t n = hdr->n_epochs;
+        float *pbuf = NULL;
+        if (with_post) {
+            pbuf = heap_caps_malloc((size_t)n * 4u * sizeof(float),
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!pbuf) rc = -1;
+            else {
+                for (uint32_t i = 0; i < n; i++) {
+                    const double *src = &post[((size_t)post_lo + i) * 4u];
+                    for (int c = 0; c < 4; c++) {
+                        pbuf[(size_t)c * n + i] = (float)src[c];
+                    }
+                }
+            }
+        }
+        if (rc == 0) {
+            const void *ptrs[6] = {
+                stages, conf,
+                pbuf ? pbuf : NULL,
+                pbuf ? (pbuf + (size_t)n) : NULL,
+                pbuf ? (pbuf + (size_t)n * 2u) : NULL,
+                pbuf ? (pbuf + (size_t)n * 3u) : NULL,
+            };
+            if (snt4_writer_write_block(w, 1u, hdr->start_ms * 1000LL,
+                                        (uint64_t)n * period_us, n, 0u,
+                                        SNT4_ENC_RAW, k_ch, ptrs,
+                                        with_post ? 6 : 2) != 0) {
+                rc = -1;
+            }
+        }
+        free(pbuf);
+    }
+
+    if (rc == 0) {
+        char *meta = heap_caps_malloc(512, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (meta) {
+            char sv[25];
+            memcpy(sv, hdr->model_semver, 24);
+            sv[24] = '\0';
+            int mn = snprintf(meta, 512,
+                "{\"model_semver\":\"%s\",\"source_type\":\"%s\","
+                "\"start_epoch_ms\":%lld,\"epoch_sec\":%u,\"n_epochs\":%u,"
+                "\"insufficient\":%s,\"partial\":%s,\"motion_used\":%s,"
+                "\"decode_mode\":\"forward_backward\"}",
+                sv, src_name, (long long)hdr->start_ms, (unsigned)hdr->epoch_sec,
+                (unsigned)hdr->n_epochs,
+                insufficient ? "true" : "false",
+                partial ? "true" : "false",
+                motion_used ? "true" : "false");
+            if (mn <= 0 || mn >= 512 || snt4_writer_write_meta(w, meta) != 0)
+                rc = -1;
+            free(meta);
+        } else {
+            rc = -1;
+        }
+    }
+
+    if (snt4_writer_close(w) != 0) rc = -1;
+    if (rc != 0) {
+        unlink(tmp);
+        free(snt_path); free(tmp); free(backup);
+        return -1;
+    }
+
+    if (rename(tmp, snt_path) != 0) {
+        if (errno != EEXIST || rename(snt_path, backup) != 0) {
+            unlink(tmp);
+            free(snt_path); free(tmp); free(backup);
+            return -1;
+        }
+        if (rename(tmp, snt_path) != 0) {
+            if (rename(backup, snt_path) != 0)
+                ESP_LOGE(TAG, "previous stages.snt retained at %s", backup);
+            unlink(tmp);
+            free(snt_path); free(tmp); free(backup);
+            return -1;
+        }
+        unlink(backup);
+    }
+
+    free(snt_path); free(tmp); free(backup);
+    return 0;
+}
+
 static int mark_unscorable(const char *sst_path, uint8_t source_type,
                            const char *job_id)
 {
@@ -519,8 +681,10 @@ static int mark_unscorable(const char *sst_path, uint8_t source_type,
     strlcpy((char *)hdr.model_semver, somno_ml_model_semver(),
             sizeof(hdr.model_semver));
     int rc = write_sst(sst_path, &hdr, NULL, NULL);
-    if (rc == 0)
+    if (rc == 0) {
+        write_stages_snt4(sst_path, &hdr, NULL, NULL, NULL, 0);
         ESP_LOGW(TAG, "%s: unscorable source — marked %s", job_id, sst_path);
+    }
     return rc;
 }
 
@@ -592,18 +756,12 @@ static int finish_and_write(score_ctx_t *ctx, const char *sst_path,
     if (!stages || !conf) { free(stages); free(conf); return -1; }
 
     if (ctx->valid_epochs < MIN_VALID_EPOCHS) {
-        /* Write a marked stub so reconcile does not re-enqueue this source
-         * forever and the UI knows to hide the band.  The stub deliberately
-         * does NOT carry PARTIAL even when the source looked still-growing:
-         * sst_fresh() rejects PARTIAL files, so one would poison the queue
-         * every bit as much as writing nothing at all.  If the source keeps
-         * growing after the stub lands, its mtime overtakes the stub's and
-         * freshness fails on its own — the file gets re-scored anyway. */
         hdr.flags &= ~SOMNO_SST_FLAG_PARTIAL;
         hdr.flags |= SOMNO_SST_FLAG_INSUFFICIENT;
         memset(stages, 0xFF, n);
         memset(conf, 0, n);
         int rc = write_sst(sst_path, &hdr, stages, conf);
+        if (rc == 0) write_stages_snt4(sst_path, &hdr, stages, conf, NULL, 0);
         free(stages);
         free(conf);
         if (rc == 0)
@@ -629,8 +787,9 @@ static int finish_and_write(score_ctx_t *ctx, const char *sst_path,
             if (post[i * 4 + c] > mx) mx = post[i * 4 + c];
         conf[i] = (uint8_t)lrint(fmin(fmax(mx, 0.0), 1.0) * 255.0);
     }
-    free(post);
     int rc = write_sst(sst_path, &hdr, stages, conf);
+    if (rc == 0) write_stages_snt4(sst_path, &hdr, stages, conf, post, 0);
+    free(post);
     free(stages);
     free(conf);
     if (rc == 0)
@@ -640,8 +799,7 @@ static int finish_and_write(score_ctx_t *ctx, const char *sst_path,
     return rc;
 }
 
-/* canonical vitals.snt: 64-byte SNT3 header + n_channels x int16 records
- *   ch0 spo2 x0.01, ch1 pulse x0.01, ch2 motion, ch3 status, ch4 source */
+/* canonical vitals.snt: SNTv4 ("ox.vitals") or legacy SNT3 header + records */
 typedef struct {
     int64_t  start_ms;
     uint32_t sample_count;
@@ -650,14 +808,82 @@ typedef struct {
     double   dt;
 } vitals_meta_t;
 
-/* Open + validate a vitals.snt, positioned at the first record.
- * Returns NULL on any failure; *bad_header (when given) is set for
- * content/truncation problems (short header, bad magic/fields), not for
- * fopen errors which may be transient. */
-static FILE *vitals_open(const char *vitals_path, vitals_meta_t *m,
-                         int *bad_header)
+typedef struct {
+    bool  is_v4;
+    FILE *f3;
+    char  path[340];
+} vitals_reader_t;
+
+static void vitals_close(vitals_reader_t *vr)
+{
+    if (!vr) return;
+    if (vr->f3) fclose(vr->f3);
+    free(vr);
+}
+
+/* Open + validate vitals.snt (SNTv4 ox.vitals or legacy SNT3).
+ * Returns NULL on failure; sets *bad_header for deterministic parse/truncation failures. */
+static vitals_reader_t *vitals_open(const char *vitals_path, vitals_meta_t *m,
+                                    int *bad_header)
 {
     if (bad_header) *bad_header = 0;
+    memset(m, 0, sizeof(*m));
+
+    if (snt4_file_is_gzip(vitals_path)) {
+        snt4_reader_t *r4 = snt4_reader_open(vitals_path);
+        if (!r4) {
+            struct stat st;
+            if (stat(vitals_path, &st) == 0 && bad_header) *bad_header = 1;
+            return NULL;
+        }
+        bool found_schema = false;
+        int64_t start_ms = 0;
+        uint32_t total = 0;
+        double dt = 0.0;
+        uint8_t n_ch = 0;
+        snt4_record_t rec;
+        while (snt4_reader_next(r4, &rec) > 0) {
+            if (rec.type == SNT4_REC_SCHEMA && rec.stream &&
+                strcmp(rec.stream->stream_type, "ox.vitals") == 0) {
+                if (rec.stream->period_num_us > 0 && rec.stream->period_den > 0) {
+                    dt = (double)rec.stream->period_num_us /
+                         (double)rec.stream->period_den / 1e6;
+                }
+                n_ch = (uint8_t)rec.stream->n_channels;
+                found_schema = true;
+            } else if (rec.type == SNT4_REC_DATA_BLOCK && rec.stream &&
+                       strcmp(rec.stream->stream_type, "ox.vitals") == 0) {
+                if (start_ms == 0 && rec.block.start_epoch_us > 0)
+                    start_ms = rec.block.start_epoch_us / 1000LL;
+                total += rec.block.n_samples;
+            } else if (rec.type == SNT4_REC_META && rec.payload && start_ms == 0) {
+                cJSON *mj = cJSON_Parse((const char *)rec.payload);
+                if (mj) {
+                    cJSON *sm = cJSON_GetObjectItem(mj, "start_epoch_ms");
+                    if (cJSON_IsNumber(sm)) start_ms = (int64_t)sm->valuedouble;
+                    cJSON_Delete(mj);
+                }
+            }
+        }
+        bool err = snt4_reader_had_error(r4);
+        snt4_reader_close(r4);
+        if (err || !found_schema || n_ch < 4 || dt <= 0.0) {
+            if (bad_header) *bad_header = 1;
+            return NULL;
+        }
+        vitals_reader_t *vr = heap_caps_malloc(sizeof(*vr), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!vr) return NULL;
+        memset(vr, 0, sizeof(*vr));
+        vr->is_v4 = true;
+        strlcpy(vr->path, vitals_path, sizeof(vr->path));
+        m->start_ms = start_ms;
+        m->sample_count = total;
+        m->n_ch = n_ch;
+        m->dt = dt;
+        m->read_n = 0;
+        return vr;
+    }
+
     FILE *f = fopen(vitals_path, "rb");
     if (!f) return NULL;
     uint8_t hdr[64];
@@ -687,14 +913,71 @@ static FILE *vitals_open(const char *vitals_path, vitals_meta_t *m,
     }
     m->dt = (double)period_us / (double)period_den / 1e6;
     m->read_n = 0;
-    return f;
+    vitals_reader_t *vr = heap_caps_malloc(sizeof(*vr), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!vr) { fclose(f); return NULL; }
+    memset(vr, 0, sizeof(*vr));
+    vr->is_v4 = false;
+    vr->f3 = f;
+    return vr;
 }
 
 /* Feed every record of an open vitals.snt into the shared score context. */
-static bool vitals_feed(score_ctx_t *ctx, FILE *f, vitals_meta_t *m)
+static bool vitals_feed(score_ctx_t *ctx, vitals_reader_t *vr, vitals_meta_t *m)
 {
+    if (vr->is_v4) {
+        static const char *const k_want[4] = { "spo2", "pulse", "motion", "status" };
+        snt4_reader_t *r4 = snt4_reader_open(vr->path);
+        if (!r4) return false;
+        uint32_t cap = 512;
+        int16_t *buf = heap_caps_malloc(4u * cap * sizeof(int16_t),
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!buf) { snt4_reader_close(r4); return false; }
+        bool ok = true;
+        snt4_record_t rec;
+        while (snt4_reader_next(r4, &rec) > 0 && ok) {
+            if (rec.type != SNT4_REC_DATA_BLOCK || !rec.stream ||
+                strcmp(rec.stream->stream_type, "ox.vitals") != 0 ||
+                rec.block.n_samples == 0)
+                continue;
+            uint32_t ns = rec.block.n_samples;
+            if (ns > cap) {
+                int16_t *nb = heap_caps_realloc(buf, 4u * ns * sizeof(int16_t),
+                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (!nb) { ok = false; break; }
+                buf = nb;
+                cap = ns;
+            }
+            int16_t *sp = buf;
+            int16_t *pu = buf + cap;
+            int16_t *mo = buf + cap * 2u;
+            int16_t *sa = buf + cap * 3u;
+            void *ptrs[4] = { sp, pu, mo, sa };
+            if (snt4_reader_decode_channels(&rec, k_want, ptrs, 4) != 0) {
+                ok = false;
+                break;
+            }
+            for (uint32_t i = 0; i < ns; i++) {
+                m->read_n++;
+                uint16_t status = (uint16_t)sa[i];
+                double spo2 = (sp[i] == SNT_MISSING) ? NAN : sp[i] / 100.0;
+                double pr   = (pu[i] == SNT_MISSING) ? NAN : pu[i] / 100.0;
+                double mot  = (mo[i] == SNT_MISSING) ? NAN : (double)mo[i];
+                int sv = !(status & 1) && sp[i] != SNT_MISSING;
+                int pv = !(status & 2) && pu[i] != SNT_MISSING;
+                if (!score_sample(ctx, spo2, pr, mot, sv, pv, mo[i] != SNT_MISSING)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (snt4_reader_had_error(r4)) ok = false;
+        free(buf);
+        snt4_reader_close(r4);
+        return ok;
+    }
+
     int16_t rec[16];
-    while (fread(rec, sizeof(int16_t), m->n_ch, f) == m->n_ch) {
+    while (fread(rec, sizeof(int16_t), m->n_ch, vr->f3) == m->n_ch) {
         m->read_n++;
         uint16_t status = (uint16_t)rec[3];
         double spo2 = (rec[0] == SNT_MISSING) ? NAN : rec[0] / 100.0;
@@ -762,6 +1045,7 @@ static int write_member_sst(const char *sst_path, uint8_t source_type,
         conf[i] = (uint8_t)lrint(fmin(fmax(mx, 0.0), 1.0) * 255.0);
     }
     int rc = write_sst(sst_path, &hdr, sl, conf);
+    if (rc == 0) write_stages_snt4(sst_path, &hdr, sl, conf, insufficient ? NULL : post, lo);
     free(conf);
     free(sl);
     if (rc == 0)
@@ -776,8 +1060,8 @@ static int score_vitals(const char *vitals_path, const char *sst_path,
 {
     vitals_meta_t m;
     int bad_header = 0;
-    FILE *f = vitals_open(vitals_path, &m, &bad_header);
-    if (!f) {
+    vitals_reader_t *vr = vitals_open(vitals_path, &m, &bad_header);
+    if (!vr) {
         /* Deterministic corruption can never become scorable — mark it so
          * reconcile stops re-enqueueing it.  Transient opens stay stale. */
         if (bad_header)
@@ -787,14 +1071,14 @@ static int score_vitals(const char *vitals_path, const char *sst_path,
 
     score_ctx_t ctx = {0};
     ctx.fe = somno_feat_create(m.dt, 1);
-    if (!ctx.fe) { fclose(f); return -1; }
+    if (!ctx.fe) { vitals_close(vr); return -1; }
     ctx.cap_epochs = m.sample_count / (uint32_t)lrint(30.0 / m.dt) + 2;
     ctx.fused = heap_caps_malloc(ctx.cap_epochs * 4 * sizeof(double),
                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!ctx.fused) { somno_feat_destroy(ctx.fe); fclose(f); return -1; }
+    if (!ctx.fused) { somno_feat_destroy(ctx.fe); vitals_close(vr); return -1; }
 
-    bool fed = vitals_feed(&ctx, f, &m);
-    fclose(f);
+    bool fed = vitals_feed(&ctx, vr, &m);
+    vitals_close(vr);
     if (!fed) {
         somno_feat_destroy(ctx.fe);
         free(ctx.fused);
@@ -834,9 +1118,9 @@ static int ring_span(const char *rec_dir, ring_rec_t *r)
                        sst, sizeof(sst)) != 0)
         return -1;
     vitals_meta_t m;
-    FILE *f = vitals_open(vitals, &m, NULL);
-    if (!f) return -1;
-    fclose(f);
+    vitals_reader_t *vr = vitals_open(vitals, &m, NULL);
+    if (!vr) return -1;
+    vitals_close(vr);
     r->start_ms = m.start_ms;
     r->end_ms = m.start_ms + (int64_t)(m.sample_count * m.dt * 1000.0);
     return 0;
@@ -891,7 +1175,7 @@ static int score_ring_group(const ring_rec_t *grp, int nmem, const char *job_id)
     if (!grp || nmem < 1 || nmem > MAX_FRAG_GROUP) return -1;
     vitals_meta_t metas[MAX_FRAG_GROUP];
     char ssts[MAX_FRAG_GROUP][340];
-    FILE *fs[MAX_FRAG_GROUP] = {0};
+    vitals_reader_t *vrs[MAX_FRAG_GROUP] = {0};
     score_ctx_t ctx = {0};
     int rc = -1;
     bool allow_solo = true;
@@ -900,7 +1184,7 @@ static int score_ring_group(const ring_rec_t *grp, int nmem, const char *job_id)
         char vitals[340];
         if (ring_paths_dir(grp[k].dir, vitals, sizeof(vitals),
                            ssts[k], sizeof(ssts[k])) != 0 ||
-            !(fs[k] = vitals_open(vitals, &metas[k], NULL))) {
+            !(vrs[k] = vitals_open(vitals, &metas[k], NULL))) {
             ESP_LOGW(TAG, "%s: unreadable fragment %s — scoring solo",
                      job_id, grp[k].id);
             goto solo;
@@ -925,12 +1209,12 @@ static int score_ring_group(const ring_rec_t *grp, int nmem, const char *job_id)
     uint32_t bounds[MAX_FRAG_GROUP + 1];
     bounds[0] = 0;
     for (int k = 0; k < nmem; k++) {
-        if (!vitals_feed(&ctx, fs[k], &metas[k])) {
+        if (!vitals_feed(&ctx, vrs[k], &metas[k])) {
             allow_solo = false;
             goto done;
         }
-        fclose(fs[k]);
-        fs[k] = NULL;
+        vitals_close(vrs[k]);
+        vrs[k] = NULL;
         bounds[k + 1] = ctx.n_epochs;
     }
 
@@ -979,7 +1263,7 @@ done:
     free(ctx.fused);
 solo:
     for (int k = 0; k < nmem; k++)
-        if (fs[k]) fclose(fs[k]);
+        if (vrs[k]) vitals_close(vrs[k]);
     if (rc != 0 && allow_solo) {  /* incompatible fragments: score independently */
         for (int k = 0; k < nmem; k++) {
             char vitals[340], sst[340];
@@ -1020,10 +1304,107 @@ static int ring_fragment_group(const char *recording_id, ring_rec_t *grp,
     return cnt;
 }
 
-/* AS11 *_sa2.snt: 28-byte SNTB header + 2x int16 records {hr, spo2} */
+/* AS11 *_overview.snt (SNTv4 cpap.sa2) or legacy *_sa2.snt (SNTB) */
 static int score_sa2(const char *sa2_path, const char *sst_path,
                      const char *job_id)
 {
+    if (snt4_file_is_gzip(sa2_path)) {
+        snt4_reader_t *r4 = snt4_reader_open(sa2_path);
+        if (!r4) return -1;
+        bool found_schema = false;
+        double dt = 1.0;
+        int64_t start_ms = 0;
+        uint32_t sample_count = 0;
+        snt4_record_t rec;
+        while (snt4_reader_next(r4, &rec) > 0) {
+            if (rec.type == SNT4_REC_SCHEMA && rec.stream &&
+                strcmp(rec.stream->stream_type, "cpap.sa2") == 0) {
+                found_schema = true;
+                if (rec.stream->period_num_us > 0 && rec.stream->period_den > 0)
+                    dt = (double)rec.stream->period_num_us / (double)rec.stream->period_den / 1e6;
+            } else if (rec.type == SNT4_REC_DATA_BLOCK && rec.stream &&
+                       strcmp(rec.stream->stream_type, "cpap.sa2") == 0) {
+                if (start_ms == 0 && rec.block.start_epoch_us > 0)
+                    start_ms = rec.block.start_epoch_us / 1000LL;
+                sample_count += rec.block.n_samples;
+            } else if (rec.type == SNT4_REC_META && rec.payload && start_ms == 0) {
+                cJSON *mj = cJSON_Parse((const char *)rec.payload);
+                if (mj) {
+                    cJSON *sm = cJSON_GetObjectItem(mj, "start_epoch_ms");
+                    if (cJSON_IsNumber(sm)) start_ms = (int64_t)sm->valuedouble;
+                    cJSON_Delete(mj);
+                }
+            }
+        }
+        bool err = snt4_reader_had_error(r4);
+        snt4_reader_close(r4);
+        if (err || !found_schema || dt <= 0.0)
+            return mark_unscorable(sst_path, SOMNO_SST_SOURCE_AS11, job_id);
+
+        score_ctx_t ctx = {0};
+        ctx.fe = somno_feat_create(dt, 0);
+        if (!ctx.fe) return -1;
+        ctx.cap_epochs = sample_count / (uint32_t)lrint(30.0 / dt) + 2;
+        ctx.fused = heap_caps_malloc(ctx.cap_epochs * 4 * sizeof(double),
+                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!ctx.fused) { somno_feat_destroy(ctx.fe); return -1; }
+
+        r4 = snt4_reader_open(sa2_path);
+        if (!r4) { somno_feat_destroy(ctx.fe); free(ctx.fused); return -1; }
+        static const char *const k_want[2] = { "pulse", "spo2" };
+        uint32_t cap = 256, read_n = 0;
+        int16_t *buf = heap_caps_malloc(2u * cap * sizeof(int16_t),
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        bool fed = (buf != NULL);
+        while (fed && snt4_reader_next(r4, &rec) > 0) {
+            if (rec.type != SNT4_REC_DATA_BLOCK || !rec.stream ||
+                strcmp(rec.stream->stream_type, "cpap.sa2") != 0 ||
+                rec.block.n_samples == 0)
+                continue;
+            uint32_t ns = rec.block.n_samples;
+            if (ns > cap) {
+                int16_t *nb = heap_caps_realloc(buf, 2u * ns * sizeof(int16_t),
+                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (!nb) { fed = false; break; }
+                buf = nb;
+                cap = ns;
+            }
+            int16_t *pu = buf;
+            int16_t *sp = buf + cap;
+            void *ptrs[2] = { pu, sp };
+            if (snt4_reader_decode_channels(&rec, k_want, ptrs, 2) != 0) {
+                fed = false;
+                break;
+            }
+            for (uint32_t i = 0; i < ns; i++) {
+                read_n++;
+                int pv = pu[i] != SNT_MISSING && pu[i] > 0;
+                int sv = sp[i] != SNT_MISSING && sp[i] > 0;
+                double pr = pv ? pu[i] / 100.0 : NAN;
+                double spo2 = sv ? sp[i] / 100.0 : NAN;
+                if (!score_sample(&ctx, spo2, pr, 0.0, sv, pv, 0)) {
+                    fed = false;
+                    break;
+                }
+            }
+        }
+        if (snt4_reader_had_error(r4)) fed = false;
+        free(buf);
+        snt4_reader_close(r4);
+        if (!fed) {
+            somno_feat_destroy(ctx.fe);
+            free(ctx.fused);
+            return -1;
+        }
+        uint32_t ep_sec = (uint32_t)lrint(dt * lrint(30.0 / dt));
+        int rc = finish_and_write(&ctx, sst_path, SOMNO_SST_SOURCE_AS11,
+                                  start_ms, 0, ep_sec,
+                                  sample_count && read_n < sample_count, job_id);
+        somno_feat_destroy(ctx.fe);
+        free(ctx.fused);
+        return rc;
+    }
+
     FILE *f = fopen(sa2_path, "rb");
     if (!f) return -1;
     uint8_t hdr[28];
@@ -1219,14 +1600,23 @@ static void reconcile_as11(const char *cutoff)
         if (!dd) continue;
         struct dirent *fe;
         while ((fe = readdir(dd))) {
-            const char *suf = "_sa2.snt";
-            size_t fl = strlen(fe->d_name), sl = strlen(suf);
-            if (fl <= sl || strcmp(fe->d_name + fl - sl, suf) != 0) continue;
+            size_t fl = strlen(fe->d_name);
+            bool is_ov = (fl > 13 && strcmp(fe->d_name + fl - 13, "_overview.snt") == 0);
+            bool is_sa2 = (fl > 8 && strcmp(fe->d_name + fl - 8, "_sa2.snt") == 0);
+            if (!is_ov && !is_sa2) continue;
+            size_t sl = is_ov ? 13u : 8u;
             char prefix[64];
             size_t pl = fl - sl;
             if (pl >= sizeof(prefix)) continue;
             memcpy(prefix, fe->d_name, pl);
             prefix[pl] = '\0';
+            if (is_sa2) {
+                char ovp[400];
+                struct stat ost;
+                if (snprintf(ovp, sizeof(ovp), "%s/%s_overview.snt", day, prefix) < (int)sizeof(ovp) &&
+                    stat(ovp, &ost) == 0)
+                    continue;
+            }
             if (as11_is_recording(day, prefix)) continue;
             char sst[400], sa2[400];
             if (snprintf(sst, sizeof(sst), "%s/%s_stages.sst", day, prefix) >=

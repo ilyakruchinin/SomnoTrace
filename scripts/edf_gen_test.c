@@ -93,6 +93,7 @@ static void *test_cjson_alloc_failure(size_t size)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "snt4_writer.h"
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -3715,6 +3716,174 @@ static void test_str_asvauto_min_epap_and_pruning(void)
     cJSON_Delete(ident);
 }
 
+static void test_snt4_v2_differential(void)
+{
+    char d2[360], d4[360], edf2[400], edf4[400], p[420];
+    snprintf(d2, sizeof(d2), "%s/diff_v2", g_root);
+    snprintf(d4, sizeof(d4), "%s/diff_v4", g_root);
+    mkdir(d2, 0755); mkdir(d4, 0755);
+
+    const int n_brp = 3000;
+    const int n_sa2 = 120;
+    const int n_pld = 60;
+    const int64_t t0_ms = 1783548000000LL;
+    const int64_t t0_us = t0_ms * 1000LL;
+
+    int16_t *flow = malloc((size_t)n_brp * sizeof(int16_t));
+    int16_t *press = malloc((size_t)n_brp * sizeof(int16_t));
+    int16_t *sa2_pu = malloc((size_t)n_sa2 * sizeof(int16_t));
+    int16_t *sa2_sp = malloc((size_t)n_sa2 * sizeof(int16_t));
+    int16_t *sa2_inter = malloc((size_t)n_sa2 * 2u * sizeof(int16_t));
+    int16_t *pld_pl = malloc((size_t)n_pld * 12u * sizeof(int16_t));
+    int16_t *pld_inter = malloc((size_t)n_pld * 12u * sizeof(int16_t));
+    CHECK(flow && press && sa2_pu && sa2_sp && sa2_inter && pld_pl && pld_inter, "diff alloc");
+
+    for (int i = 0; i < n_brp; i++) {
+        flow[i] = (int16_t)((i % 200) - 50);
+        press[i] = (int16_t)(800 + (i % 100));
+    }
+    for (int i = 0; i < n_sa2; i++) {
+        sa2_pu[i] = (i == 5) ? SNT_MISSING_V2 : (int16_t)(6500 + i);
+        sa2_sp[i] = (i == 6) ? SNT_MISSING_V2 : (int16_t)(9700 - (i % 5));
+        sa2_inter[i * 2] = sa2_pu[i];
+        sa2_inter[i * 2 + 1] = sa2_sp[i];
+    }
+    for (int i = 0; i < n_pld; i++) {
+        for (int c = 0; c < 12; c++) {
+            int16_t v = (c == 7 || c == 8 || c == 11) ? 0 : (int16_t)(500 + c * 10 + i);
+            if (c == 3) v = 40; /* leak */
+            pld_pl[(size_t)c * n_pld + i] = v;
+            pld_inter[(size_t)i * 12 + c] = v;
+        }
+    }
+
+    /* Write SNTv2 files */
+    FILE *f;
+    snt_header_t h = { .magic = SNT_MAGIC, .version = 2, .tier = SNT_TIER_RAW,
+                       .sample_bytes = 2, .start_epoch_ms = t0_ms };
+    snprintf(p, sizeof(p), "%s/s_flow.snt", d2);
+    f = fopen(p, "wb"); CHECK(f != NULL, "v2 flow open");
+    h.n_channels = 1; h.sample_hz_x10 = 250; h.sample_count = n_brp;
+    fwrite(&h, 1, sizeof(h), f); fwrite(flow, 2, n_brp, f); fclose(f);
+
+    snprintf(p, sizeof(p), "%s/s_press.snt", d2);
+    f = fopen(p, "wb"); CHECK(f != NULL, "v2 press open");
+    fwrite(&h, 1, sizeof(h), f); fwrite(press, 2, n_brp, f); fclose(f);
+
+    snprintf(p, sizeof(p), "%s/s_sa2.snt", d2);
+    f = fopen(p, "wb"); CHECK(f != NULL, "v2 sa2 open");
+    h.n_channels = 2; h.sample_hz_x10 = 10; h.sample_count = n_sa2;
+    fwrite(&h, 1, sizeof(h), f); fwrite(sa2_inter, 2, n_sa2 * 2, f); fclose(f);
+
+    snprintf(p, sizeof(p), "%s/s_pld.snt", d2);
+    f = fopen(p, "wb"); CHECK(f != NULL, "v2 pld open");
+    h.n_channels = 12; h.sample_hz_x10 = 5; h.sample_count = n_pld;
+    fwrite(&h, 1, sizeof(h), f); fwrite(pld_inter, 2, n_pld * 12, f); fclose(f);
+
+    /* Write matching SNTv4 files */
+    static const snt4_channel_desc_t cf[1] = {{ .name = "flow", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 }};
+    static const snt4_channel_desc_t cp[1] = {{ .name = "press", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 }};
+    static const snt4_channel_desc_t cs[2] = {
+        { .name = "pulse", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+        { .name = "spo2",  .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    };
+    static const char *const k_pn[12] = {
+        "mask_press", "therapy_press", "epr_press", "leak", "resp_rate", "tid_vol",
+        "min_vent", "tgt_vent", "ie_ratio", "snore", "flow_lim", "insp_time"
+    };
+    snt4_channel_desc_t cpld[12] = {0};
+    for (int c = 0; c < 12; c++) {
+        snprintf(cpld[c].name, sizeof(cpld[c].name), "%s", k_pn[c]);
+        cpld[c].dtype = SNT4_DTYPE_I16;
+        cpld[c].encoding_override = -1;
+    }
+
+    snprintf(p, sizeof(p), "%s/s_flow.snt", d4);
+    snt4_writer_t *w = snt4_writer_open(p, false);
+    CHECK(w && snt4_writer_write_schema(w, 1u, 0u,
+        "{\"stream_type\":\"cpap.flow\",\"kind\":\"periodic\",\"period_us\":[40000,1],"
+        "\"default_encoding\":1,\"channels\":[{\"name\":\"flow\",\"dtype\":\"i16\",\"scale\":0.6}]}") == 0, "v4 flow schema");
+    const void *pf[1] = { flow };
+    CHECK(snt4_writer_write_block(w, 1u, t0_us, (uint64_t)n_brp * 40000ULL, n_brp, 0u, 1u, cf, pf, 1) == 0, "v4 flow blk");
+    CHECK(snt4_writer_close(w) == 0, "v4 flow close");
+
+    snprintf(p, sizeof(p), "%s/s_press.snt", d4);
+    w = snt4_writer_open(p, false);
+    CHECK(w && snt4_writer_write_schema(w, 1u, 0u,
+        "{\"stream_type\":\"cpap.press\",\"kind\":\"periodic\",\"period_us\":[40000,1],"
+        "\"default_encoding\":1,\"channels\":[{\"name\":\"press\",\"dtype\":\"i16\",\"scale\":0.01}]}") == 0, "v4 press schema");
+    const void *pp[1] = { press };
+    CHECK(snt4_writer_write_block(w, 1u, t0_us, (uint64_t)n_brp * 40000ULL, n_brp, 0u, 1u, cp, pp, 1) == 0, "v4 press blk");
+    CHECK(snt4_writer_close(w) == 0, "v4 press close");
+
+    snprintf(p, sizeof(p), "%s/s_overview.snt", d4);
+    w = snt4_writer_open(p, false);
+    CHECK(w != NULL, "v4 ov open");
+    CHECK(snt4_writer_write_schema(w, 2u, 0u,
+        "{\"stream_type\":\"cpap.pld\",\"kind\":\"periodic\",\"period_us\":[2000000,1],"
+        "\"default_encoding\":1,\"channels\":["
+        "{\"name\":\"mask_press\",\"dtype\":\"i16\",\"scale\":0.01},"
+        "{\"name\":\"therapy_press\",\"dtype\":\"i16\",\"scale\":0.01},"
+        "{\"name\":\"epr_press\",\"dtype\":\"i16\",\"scale\":0.01},"
+        "{\"name\":\"leak\",\"dtype\":\"i16\",\"scale\":0.6},"
+        "{\"name\":\"resp_rate\",\"dtype\":\"i16\",\"scale\":0.01},"
+        "{\"name\":\"tid_vol\",\"dtype\":\"i16\",\"scale\":0.01},"
+        "{\"name\":\"min_vent\",\"dtype\":\"i16\",\"scale\":0.01},"
+        "{\"name\":\"tgt_vent\",\"dtype\":\"i16\",\"scale\":0.01},"
+        "{\"name\":\"ie_ratio\",\"dtype\":\"i16\",\"scale\":0.01},"
+        "{\"name\":\"snore\",\"dtype\":\"i16\",\"scale\":0.01},"
+        "{\"name\":\"flow_lim\",\"dtype\":\"i16\",\"scale\":0.01},"
+        "{\"name\":\"insp_time\",\"dtype\":\"i16\",\"scale\":0.01}]}") == 0, "v4 pld schema");
+    CHECK(snt4_writer_write_schema(w, 3u, 0u,
+        "{\"stream_type\":\"cpap.sa2\",\"kind\":\"periodic\",\"period_us\":[1000000,1],"
+        "\"default_encoding\":1,\"channels\":["
+        "{\"name\":\"pulse\",\"dtype\":\"i16\",\"scale\":0.01},"
+        "{\"name\":\"spo2\",\"dtype\":\"i16\",\"scale\":0.01}]}") == 0, "v4 sa2 schema");
+    const void *ppld[12], *psa2[2] = { sa2_pu, sa2_sp };
+    for (int c = 0; c < 12; c++) ppld[c] = pld_pl + (size_t)c * n_pld;
+    CHECK(snt4_writer_write_block(w, 2u, t0_us, (uint64_t)n_pld * 2000000ULL, n_pld, 0u, 1u, cpld, ppld, 12) == 0, "v4 pld blk");
+    CHECK(snt4_writer_write_block(w, 3u, t0_us, (uint64_t)n_sa2 * 1000000ULL, n_sa2, 0u, 1u, cs, psa2, 2) == 0, "v4 sa2 blk");
+    CHECK(snt4_writer_close(w) == 0, "v4 ov close");
+
+    /* Differential BRP, SA2, PLD EDF byte comparison */
+    static const edf_signal_def_t brp_sigs[2] = {
+        { .label = "Flow.40ms", .unit = "L/s", .phys_min = -2.0, .phys_max = 3.0, .dig_min = -1000, .dig_max = 1500 },
+        { .label = "Press.40ms", .unit = "cmH2O", .phys_min = 0.0, .phys_max = 40.0, .dig_min = 0, .dig_max = 2000 },
+    };
+    char f2p[420], p2p[420], f4p[420], p4p[420];
+    snprintf(f2p, sizeof(f2p), "%s/s_flow.snt", d2); snprintf(p2p, sizeof(p2p), "%s/s_press.snt", d2);
+    snprintf(f4p, sizeof(f4p), "%s/s_flow.snt", d4); snprintf(p4p, sizeof(p4p), "%s/s_press.snt", d4);
+    snprintf(edf2, sizeof(edf2), "%s/brp2.edf", d2); snprintf(edf4, sizeof(edf4), "%s/brp4.edf", d4);
+    CHECK(edf_convert_snt_to_edf(f2p, edf2, "P", "R", "08.07.26", "22.00.00", brp_sigs, 2, "60.00", NULL, 0, 0, p2p) == ESP_OK, "v2 brp");
+    CHECK(edf_convert_snt_to_edf(f4p, edf4, "P", "R", "08.07.26", "22.00.00", brp_sigs, 2, "60.00", NULL, 0, 0, p4p) == ESP_OK, "v4 brp");
+    size_t l2 = 0, l4 = 0;
+    uint8_t *b2 = read_file(edf2, &l2), *b4 = read_file(edf4, &l4);
+    CHECK(b2 && b4 && l2 == l4 && memcmp(b2, b4, l2) == 0, "BRP SNTv4 vs SNTv2 byte-identical");
+    free(b2); free(b4);
+
+    static const edf_signal_def_t sa2_sigs[2] = {
+        { .label = "Pulse.1s", .unit = "bpm", .phys_min = 0.0, .phys_max = 300.0, .dig_min = 0, .dig_max = 300, .invalid_passthrough = true },
+        { .label = "SpO2.1s",  .unit = "%",   .phys_min = 0.0, .phys_max = 100.0, .dig_min = 0, .dig_max = 100, .invalid_passthrough = true },
+    };
+    snprintf(f2p, sizeof(f2p), "%s/s_sa2.snt", d2); snprintf(f4p, sizeof(f4p), "%s/s_overview.snt", d4);
+    snprintf(edf2, sizeof(edf2), "%s/sa22.edf", d2); snprintf(edf4, sizeof(edf4), "%s/sa24.edf", d4);
+    CHECK(edf_convert_snt_to_edf(f2p, edf2, "P", "R", "08.07.26", "22.00.00", sa2_sigs, 2, "60.00", NULL, 0, 0, NULL) == ESP_OK, "v2 sa2");
+    CHECK(edf_convert_snt_to_edf(f4p, edf4, "P", "R", "08.07.26", "22.00.00", sa2_sigs, 2, "60.00", NULL, 0, 0, NULL) == ESP_OK, "v4 sa2");
+    b2 = read_file(edf2, &l2); b4 = read_file(edf4, &l4);
+    CHECK(b2 && b4 && l2 == l4 && memcmp(b2, b4, l2) == 0, "SA2 SNTv4 vs SNTv2 byte-identical");
+    free(b2); free(b4);
+
+    CHECK(generate_pld_edf(d2, "s", d2, "p2", "P", "R", "08.07.26", "22.00.00", 0, 0) == ESP_OK, "v2 pld");
+    CHECK(generate_pld_edf(d4, "s", d4, "p4", "P", "R", "08.07.26", "22.00.00", 0, 0) == ESP_OK, "v4 pld");
+    snprintf(edf2, sizeof(edf2), "%s/p2_PLD.edf", d2); snprintf(edf4, sizeof(edf4), "%s/p4_PLD.edf", d4);
+    b2 = read_file(edf2, &l2); b4 = read_file(edf4, &l4);
+    CHECK(b2 && b4 && l2 == l4 && memcmp(b2, b4, l2) == 0, "PLD SNTv4 vs SNTv2 byte-identical");
+    free(b2); free(b4);
+
+    free(flow); free(press); free(sa2_pu); free(sa2_sp);
+    free(sa2_inter); free(pld_pl); free(pld_inter);
+}
+
 int main(void)
 {
     snprintf(g_root, sizeof(g_root), "%s/snt_edf_test_XXXXXX",
@@ -3844,6 +4013,8 @@ int main(void)
         test_pld_optional_channels, NULL);
     run("STR prunes unused mode blocks and mirrors ASV/ASVAuto MinEPAP",
         test_str_asvauto_min_epap_and_pruning, NULL);
+    run("SNTv4 produces byte-identical BRP/SA2/PLD EDFs to SNTv2",
+        test_snt4_v2_differential, NULL);
 
     if (!getenv("KEEP_TEST_TREE")) rmtree(g_root);
     else printf("test tree kept at %s\n", g_root);

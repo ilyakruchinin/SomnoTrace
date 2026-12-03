@@ -23,38 +23,28 @@
  */
 
 #include "ppg_writer.h"
+#include "snt4_writer.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#ifdef PPG_WRITER_HOST
-#include <zlib.h>
-#else
+#ifndef PPG_WRITER_HOST
 #include "esp_heap_caps.h"
-#include "esp_rom_crc.h"
-#include "miniz.h"
 #endif
-
-/* Worst-case uncompressed PPG1 chunk: 24B hdr + 2*(4B seed + 749*5B) + 750B. */
-#define PPG_RAW_BUF_CAP   8400u
-#define PPG_COMP_BUF_CAP 16384u
 
 /* Time gap > 1.5 s or backwards jump starts a new discontinuous chunk. */
 #define PPG_GAP_THRESHOLD_US 1500000LL
 
 struct ppg_writer {
-    FILE    *f;
-#ifndef PPG_WRITER_HOST
-    tdefl_compressor comp;
-#endif
+    snt4_writer_t *w4;
     uint8_t  codec;
     uint16_t base_flags;
     uint16_t nominal_hz_x10;
     uint32_t chunks_written;
 
-    /* Staging buffer for the currently accumulating PPG1 chunk */
+    /* Staging buffer for the currently accumulating ppg.raw block */
     uint32_t ch1[PPG_CHUNK_MAX_SAMPLES];
     uint32_t ch2[PPG_CHUNK_MAX_SAMPLES];
     uint8_t  sflags[PPG_CHUNK_MAX_SAMPLES];
@@ -64,7 +54,7 @@ struct ppg_writer {
     int64_t  chunk_start_us;
     int64_t  last_batch_end_us;
 
-    /* Staging buffer for currently accumulating ACC1 chunk */
+    /* Staging buffer for currently accumulating imu.acc block */
     int16_t  acc_x[PPG_ACC_MAX_SAMPLES];
     int16_t  acc_y[PPG_ACC_MAX_SAMPLES];
     int16_t  acc_z[PPG_ACC_MAX_SAMPLES];
@@ -73,9 +63,6 @@ struct ppg_writer {
     bool     acc_next_discont;
     int64_t  acc_chunk_start_us;
     int64_t  acc_last_batch_end_us;
-
-    uint8_t  raw_buf[PPG_RAW_BUF_CAP];
-    uint8_t  comp_buf[PPG_COMP_BUF_CAP];
 };
 
 static void *ppg_alloc(size_t sz)
@@ -413,95 +400,22 @@ int ppg_decode_acc_chunk(const uint8_t *in, size_t in_len,
     return (int)pos;
 }
 
-/* ── RFC 1952 single-member gzip emitter ───────────────────────────── */
+/* ── SNTv4 streaming writer lifecycle ──────────────────────────────── */
 
-#ifndef PPG_WRITER_HOST
-typedef struct {
-    uint8_t *buf;
-    size_t   cap;
-    size_t   len;
-    bool     overflow;
-} tdefl_sink_t;
-
-static mz_bool tdefl_sink_cb(const void *pBuf, int len, void *pUser)
+static uint16_t map_snt4_block_flags(uint16_t ppg_flags)
 {
-    tdefl_sink_t *s = (tdefl_sink_t *)pUser;
-    if (len <= 0) return MZ_TRUE;
-    if (s->len + (size_t)len > s->cap) {
-        s->overflow = true;
-        return MZ_FALSE;
-    }
-    memcpy(s->buf + s->len, pBuf, (size_t)len);
-    s->len += (size_t)len;
-    return MZ_TRUE;
+    uint16_t f = 0;
+    if (ppg_flags & PPG_FLAG_DISCONTINUITY)  f |= SNT4_BLOCK_DISCONTINUITY;
+    if (ppg_flags & PPG_FLAG_FIFO_OVERFLOW)  f |= SNT4_BLOCK_FIFO_OVERFLOW;
+    if (ppg_flags & PPG_FLAG_CLOCK_UNSYNCED) f |= SNT4_BLOCK_CLOCK_UNSYNCED;
+    return f;
 }
-#endif
-
-static int write_gzip_member(ppg_writer_t *w, const uint8_t *raw, size_t raw_len)
-{
-    if (!w || !w->f || !raw || raw_len == 0 || raw_len > UINT32_MAX)
-        return -1;
-
-    /* RFC 1952 header: ID1 ID2 CM FLG MTIME(4) XFL(4=fastest) OS(255=unknown) */
-    static const uint8_t gz_hdr[10] = {
-        0x1Fu, 0x8Bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x04u, 0xFFu
-    };
-
-    size_t deflate_len = 0;
-    uint32_t crc = 0;
-
-#ifdef PPG_WRITER_HOST
-    crc = (uint32_t)crc32(0L, raw, (uInt)raw_len);
-    z_stream zs;
-    memset(&zs, 0, sizeof(zs));
-    if (deflateInit2(&zs, 1, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK)
-        return -1;
-    zs.next_in = (Bytef *)raw;
-    zs.avail_in = (uInt)raw_len;
-    zs.next_out = (Bytef *)w->comp_buf;
-    zs.avail_out = (uInt)PPG_COMP_BUF_CAP;
-    int rc = deflate(&zs, Z_FINISH);
-    deflate_len = zs.total_out;
-    deflateEnd(&zs);
-    if (rc != Z_STREAM_END)
-        return -1;
-#else
-    crc = esp_rom_crc32_le(0, raw, (uint32_t)raw_len);
-    tdefl_sink_t sink = {
-        .buf = w->comp_buf,
-        .cap = PPG_COMP_BUF_CAP,
-        .len = 0,
-        .overflow = false,
-    };
-    /* Raw DEFLATE (no TDEFL_WRITE_ZLIB_HEADER), fast greedy mode. */
-    if (tdefl_init(&w->comp, tdefl_sink_cb, &sink,
-                   TDEFL_GREEDY_PARSING_FLAG | 4) != TDEFL_STATUS_OKAY)
-        return -1;
-    if (tdefl_compress_buffer(&w->comp, raw, raw_len, TDEFL_FINISH) != TDEFL_STATUS_DONE ||
-        sink.overflow)
-        return -1;
-    deflate_len = sink.len;
-#endif
-
-    uint8_t trailer[8];
-    put_u32_le(trailer + 0, crc);
-    put_u32_le(trailer + 4, (uint32_t)raw_len);
-
-    if (fwrite(gz_hdr, 1, sizeof(gz_hdr), w->f) != sizeof(gz_hdr) ||
-        fwrite(w->comp_buf, 1, deflate_len, w->f) != deflate_len ||
-        fwrite(trailer, 1, sizeof(trailer), w->f) != sizeof(trailer))
-        return -1;
-
-    return 0;
-}
-
-/* ── Streaming writer lifecycle ────────────────────────────────────── */
 
 ppg_writer_t *ppg_writer_create(void)
 {
     ppg_writer_t *w = (ppg_writer_t *)ppg_alloc(sizeof(*w));
     if (!w) return NULL;
-    w->codec = PPG_CODEC_DELTA2;
+    w->codec = SNT4_ENC_PLANAR_DELTA2_VARINT;
     return w;
 }
 
@@ -516,15 +430,49 @@ int ppg_writer_open(ppg_writer_t *w, const char *path, bool append,
                     uint16_t base_flags, uint16_t nominal_hz_x10)
 {
     if (!w || !path || !path[0]) return -1;
-    if (w->f) ppg_writer_close(w);
+    if (w->w4) ppg_writer_close(w);
 
-    FILE *f = fopen(path, append ? "ab" : "wb");
-    if (!f) return -1;
+    snt4_writer_t *w4 = snt4_writer_open(path, append);
+    if (!w4) return -1;
 
-    w->f = f;
-    w->codec = PPG_CODEC_DELTA2;
+    uint16_t hz10 = nominal_hz_x10 ? nominal_hz_x10 : 1500u;
+    if (snt4_writer_is_fresh(w4)) {
+        const char *src = (base_flags & PPG_FLAG_GEN1_OXY) ? "wellue_gen1" : "wellue_oxyii";
+        int64_t p_num = (hz10 == 1500u) ? 20000LL : 10000000LL;
+        int64_t p_den = (hz10 == 1500u) ? 3LL : (int64_t)hz10;
+
+        char schema_ppg[420];
+        snprintf(schema_ppg, sizeof(schema_ppg),
+                 "{\"stream_type\":\"ppg.raw\",\"source\":\"%s\",\"kind\":\"periodic\","
+                 "\"period_us\":[%lld,%lld],\"default_encoding\":%u,"
+                 "\"channels\":["
+                 "{\"name\":\"ir_raw\",\"unit\":\"adc\",\"dtype\":\"u32\",\"scale\":1},"
+                 "{\"name\":\"red_raw\",\"unit\":\"adc\",\"dtype\":\"u32\",\"scale\":1},"
+                 "{\"name\":\"sample_flags\",\"unit\":\"mask\",\"dtype\":\"u8\",\"encoding\":0}"
+                 "]}",
+                 src, (long long)p_num, (long long)p_den,
+                 (unsigned)SNT4_ENC_PLANAR_DELTA2_VARINT);
+        char schema_acc[360];
+        snprintf(schema_acc, sizeof(schema_acc),
+                 "{\"stream_type\":\"imu.acc\",\"source\":\"%s\",\"kind\":\"periodic\","
+                 "\"period_us\":[100000,1],\"default_encoding\":%u,"
+                 "\"channels\":["
+                 "{\"name\":\"ax\",\"unit\":\"lsb\",\"dtype\":\"i16\",\"scale\":1},"
+                 "{\"name\":\"ay\",\"unit\":\"lsb\",\"dtype\":\"i16\",\"scale\":1},"
+                 "{\"name\":\"az\",\"unit\":\"lsb\",\"dtype\":\"i16\",\"scale\":1}"
+                 "]}",
+                 src, (unsigned)SNT4_ENC_PLANAR_DELTA_VARINT);
+        if (snt4_writer_write_schema(w4, 1u, 0u, schema_ppg) != 0 ||
+            snt4_writer_write_schema(w4, 2u, 0u, schema_acc) != 0) {
+            snt4_writer_close(w4);
+            return -1;
+        }
+    }
+
+    w->w4 = w4;
+    w->codec = SNT4_ENC_PLANAR_DELTA2_VARINT;
     w->base_flags = base_flags;
-    w->nominal_hz_x10 = nominal_hz_x10 ? nominal_hz_x10 : 1500u;
+    w->nominal_hz_x10 = hz10;
     w->chunks_written = 0;
     w->count = 0;
     w->chunk_flags = 0;
@@ -552,74 +500,69 @@ static uint32_t compute_chunk_dur_us(int64_t start_us, int64_t end_us,
                : (uint32_t)UINT32_MAX;
 }
 
-static int finish_member_io(ppg_writer_t *w, bool do_fsync)
-{
-    if (fflush(w->f) != 0) return -1;
-    if ((do_fsync || (w->chunks_written % 2u) == 0u) &&
-        fsync(fileno(w->f)) != 0)
-        return -1;
-    return 0;
-}
-
 static int flush_ppg_chunk(ppg_writer_t *w, bool do_io)
 {
     if (w->count == 0) return 0;
 
+    static const snt4_channel_desc_t k_ppg_chs[3] = {
+        { .name = "ir_raw",       .dtype = SNT4_DTYPE_U32, .encoding_override = -1 },
+        { .name = "red_raw",      .dtype = SNT4_DTYPE_U32, .encoding_override = -1 },
+        { .name = "sample_flags", .dtype = SNT4_DTYPE_U8,  .encoding_override = SNT4_ENC_RAW },
+    };
+    const void *ptrs[3] = { w->ch1, w->ch2, w->sflags };
     uint32_t dur_us = compute_chunk_dur_us(w->chunk_start_us,
                                            w->last_batch_end_us,
                                            w->count, w->nominal_hz_x10);
-    uint16_t flags = (uint16_t)(w->base_flags | w->chunk_flags);
-    size_t raw_len = ppg_encode_chunk(w->raw_buf, PPG_RAW_BUF_CAP,
-                                      w->codec, flags,
-                                      w->chunk_start_us, dur_us,
-                                      w->nominal_hz_x10,
-                                      w->ch1, w->ch2, w->sflags, w->count);
-    if (raw_len == 0) return -1;
-    if (write_gzip_member(w, w->raw_buf, raw_len) != 0) return -1;
+    uint16_t bflags = map_snt4_block_flags((uint16_t)(w->base_flags | w->chunk_flags));
+    if (snt4_writer_write_block(w->w4, 1u, w->chunk_start_us, (uint64_t)dur_us,
+                                w->count, bflags, w->codec, k_ppg_chs, ptrs, 3) != 0)
+        return -1;
 
     w->chunks_written++;
     w->count = 0;
     w->chunk_flags = 0;
-    return do_io ? finish_member_io(w, false) : 0;
+    if (do_io) {
+        if (snt4_writer_flush(w->w4, (w->chunks_written % 2u) == 0u) != 0)
+            return -1;
+    }
+    return 0;
 }
 
 static int flush_acc_chunk(ppg_writer_t *w, bool do_io)
 {
     if (w->acc_count == 0) return 0;
 
+    static const snt4_channel_desc_t k_acc_chs[3] = {
+        { .name = "ax", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+        { .name = "ay", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+        { .name = "az", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    };
+    const void *ptrs[3] = { w->acc_x, w->acc_y, w->acc_z };
     uint32_t dur_us = compute_chunk_dur_us(w->acc_chunk_start_us,
                                            w->acc_last_batch_end_us,
                                            w->acc_count, 100u);
-    uint16_t flags = (uint16_t)(w->base_flags | w->acc_chunk_flags);
-    size_t raw_len = ppg_encode_acc_chunk(w->raw_buf, PPG_RAW_BUF_CAP,
-                                          flags,
-                                          w->acc_chunk_start_us, dur_us,
-                                          100u,
-                                          w->acc_x, w->acc_y, w->acc_z,
-                                          w->acc_count);
-    if (raw_len == 0) return -1;
-    if (write_gzip_member(w, w->raw_buf, raw_len) != 0) return -1;
+    uint16_t bflags = map_snt4_block_flags((uint16_t)(w->base_flags | w->acc_chunk_flags));
+    if (snt4_writer_write_block(w->w4, 2u, w->acc_chunk_start_us, (uint64_t)dur_us,
+                                w->acc_count, bflags, SNT4_ENC_PLANAR_DELTA_VARINT,
+                                k_acc_chs, ptrs, 3) != 0)
+        return -1;
 
     w->chunks_written++;
     w->acc_count = 0;
     w->acc_chunk_flags = 0;
-    return do_io ? finish_member_io(w, false) : 0;
+    if (do_io) {
+        if (snt4_writer_flush(w->w4, (w->chunks_written % 2u) == 0u) != 0)
+            return -1;
+    }
+    return 0;
 }
 
 int ppg_writer_flush(ppg_writer_t *w, bool do_fsync)
 {
-    if (!w || !w->f) return -1;
-    if (w->count == 0 && w->acc_count == 0) {
-        if (do_fsync) {
-            if (fflush(w->f) != 0 || fsync(fileno(w->f)) != 0)
-                return -1;
-        }
-        return 0;
-    }
-
+    if (!w || !w->w4) return -1;
     if (flush_ppg_chunk(w, false) != 0) return -1;
     if (flush_acc_chunk(w, false) != 0) return -1;
-    return finish_member_io(w, do_fsync);
+    return snt4_writer_flush(w->w4, do_fsync);
 }
 
 int ppg_writer_push_batch(ppg_writer_t *w,
@@ -628,7 +571,7 @@ int ppg_writer_push_batch(ppg_writer_t *w,
                           const uint8_t *sample_flags, uint16_t count,
                           uint16_t extra_flags)
 {
-    if (!w || !w->f || !ch1 || !ch2 || !sample_flags) return -1;
+    if (!w || !w->w4 || !ch1 || !ch2 || !sample_flags) return -1;
     if (count == 0) return 0;
 
     int64_t dur = (int64_t)batch_duration_us;
@@ -691,7 +634,7 @@ int ppg_writer_push_acc(ppg_writer_t *w,
                         const int16_t *ax, const int16_t *ay, const int16_t *az,
                         uint16_t count, uint16_t extra_flags)
 {
-    if (!w || !w->f || !ax || !ay || !az) return -1;
+    if (!w || !w->w4 || !ax || !ay || !az) return -1;
     if (count == 0) return 0;
 
     int64_t dur = (int64_t)batch_duration_us;
@@ -750,11 +693,11 @@ int ppg_writer_push_acc(ppg_writer_t *w,
 int ppg_writer_close(ppg_writer_t *w)
 {
     if (!w) return -1;
-    if (!w->f) return 0;
+    if (!w->w4) return 0;
 
     int rc = ppg_writer_flush(w, true);
-    if (fclose(w->f) != 0) rc = -1;
-    w->f = NULL;
+    if (snt4_writer_close(w->w4) != 0) rc = -1;
+    w->w4 = NULL;
     w->count = 0;
     w->chunk_flags = 0;
     w->next_discont = true;
@@ -766,7 +709,7 @@ int ppg_writer_close(ppg_writer_t *w)
 
 bool ppg_writer_is_open(const ppg_writer_t *w)
 {
-    return w && w->f != NULL;
+    return w && w->w4 != NULL;
 }
 
 uint32_t ppg_writer_chunks_written(const ppg_writer_t *w)
