@@ -22,6 +22,7 @@
  */
 
 #include "oximetry_canonical.h"
+#include "oximetry_http.h"
 #include "oxyii_trailer.h"
 #include "oximetry_vld3.h"
 #include "oximetry_time.h"
@@ -1039,6 +1040,7 @@ esp_err_t oximetry_canonical_convert_vld3(const char *device_id,
         return ESP_FAIL;
     }
     ret = ESP_OK;
+    oximetry_http_invalidate_days_cache();
     /* Recording published: queue post-session sleep staging (no-op on stub
      * builds or when the queue is full). */
     somno_ml_enqueue_ring(recording_id);
@@ -1225,6 +1227,7 @@ static esp_err_t publish_format_a_package(convert_ctx_t *p,
         rm_tree(p->replaced_path, 5);
         ESP_LOGI(TAG, "real ring recording %s replaced live fallback", recording_id);
     }
+    oximetry_http_invalidate_days_cache();
     /* Recording published: queue post-session sleep staging (no-op on stub
      * builds or when the queue is full). */
     somno_ml_enqueue_ring(recording_id);
@@ -1936,6 +1939,7 @@ esp_err_t oximetry_canonical_reconcile(void)
         closedir(records);
     }
     closedir(days);
+    oximetry_http_invalidate_days_cache();
     return ESP_OK;
 }
 
@@ -1983,6 +1987,11 @@ esp_err_t oximetry_canonical_list_ready_for_day(const char *day, cJSON **out)
     return ESP_OK;
 }
 
+static int cmp_ox_day(const void *a, const void *b)
+{
+    return strcmp((const char *)a, (const char *)b);
+}
+
 esp_err_t oximetry_canonical_list_days(cJSON **out)
 {
     if (!out) return ESP_ERR_INVALID_ARG;
@@ -1996,12 +2005,37 @@ esp_err_t oximetry_canonical_list_days(cJSON **out)
         *out = arr;
         return ESP_OK;
     }
+    int cap = 64, n = 0;
+    char (*list)[9] = heap_caps_malloc((size_t)cap * sizeof(*list), MALLOC_CAP_SPIRAM);
+    if (!list) list = malloc((size_t)cap * sizeof(*list));
+    if (!list) {
+        closedir(days);
+        cJSON_Delete(arr);
+        return ESP_ERR_NO_MEM;
+    }
     struct dirent *de;
     while ((de = readdir(days)) != NULL) {
+        if (de->d_type != DT_UNKNOWN && de->d_type != DT_DIR) continue;
         if (!valid_day_name(de->d_name)) continue;
-        cJSON_AddItemToArray(arr, cJSON_CreateString(de->d_name));
+        if (n >= cap) {
+            int next_cap = cap * 2;
+            char (*tmp)[9] = heap_caps_malloc((size_t)next_cap * sizeof(*tmp), MALLOC_CAP_SPIRAM);
+            if (!tmp) tmp = malloc((size_t)next_cap * sizeof(*tmp));
+            if (!tmp) break;
+            memcpy(tmp, list, (size_t)n * sizeof(*list));
+            free(list);
+            list = tmp;
+            cap = next_cap;
+        }
+        memcpy(list[n], de->d_name, 9);
+        n++;
     }
     closedir(days);
+    if (n > 1) qsort(list, n, sizeof(*list), cmp_ox_day);
+    for (int i = 0; i < n; i++) {
+        cJSON_AddItemToArray(arr, cJSON_CreateString(list[i]));
+    }
+    free(list);
     *out = arr;
     return ESP_OK;
 }

@@ -39,6 +39,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "bsp_display.h"
+#include "session_graph.h"
+#include "oximetry_http.h"
 
 static const char *TAG = "sd_storage";
 
@@ -456,6 +458,8 @@ esp_err_t sd_storage_format(void)
     mkdir(SD_SDCARD_SETTINGS, 0775);
     mkdir(SD_IMPORT_DIR, 0775);
 
+    session_graph_invalidate_days_cache();
+    oximetry_http_invalidate_days_cache();
     ESP_LOGI(TAG, "format: SD card formatted and directory tree recreated");
     return ESP_OK;
 }

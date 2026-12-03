@@ -3800,6 +3800,10 @@ static esp_err_t start_webserver(void)
     session_graph_init();
     httpd_defer_init();
     oximetry_http_register_handlers(s_httpd);
+    if (!s_portal_mode) {
+        session_graph_warm_days_cache();
+        oximetry_http_warm_days_cache();
+    }
     sdcard_api_register_handlers(s_httpd);
 
     httpd_uri_t root = { .uri = "/", .method = HTTP_GET, .handler = root_get_handler };

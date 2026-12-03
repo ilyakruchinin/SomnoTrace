@@ -35,6 +35,8 @@ static const char *TAG = "httpd_defer";
 typedef struct {
     httpd_req_t *req;
     httpd_defer_fn_t fn;
+    httpd_defer_bg_fn_t bg_fn;
+    void *bg_arg;
 } defer_job_t;
 
 #define DEFER_QUEUE_DEPTH  12     /* pending jobs before we answer 503 */
@@ -48,10 +50,14 @@ static void defer_worker(void *arg)
         defer_job_t *job = NULL;
         if (xQueueReceive(s_defer_queue, &job, portMAX_DELAY) != pdTRUE || !job)
             continue;
-        esp_err_t err = job->fn(job->req);
-        if (err != ESP_OK)
-            ESP_LOGW(TAG, "deferred handler failed (err=%d)", err);
-        httpd_req_async_handler_complete(job->req);
+        if (job->req) {
+            esp_err_t err = job->fn(job->req);
+            if (err != ESP_OK)
+                ESP_LOGW(TAG, "deferred handler failed (err=%d)", err);
+            httpd_req_async_handler_complete(job->req);
+        } else if (job->bg_fn) {
+            job->bg_fn(job->bg_arg);
+        }
         free(job);
     }
 }
@@ -112,4 +118,22 @@ esp_err_t httpd_defer_dispatch(httpd_req_t *req, httpd_defer_fn_t fn)
         free(job);
     }
     return ESP_OK;
+}
+
+bool httpd_defer_post(httpd_defer_bg_fn_t fn, void *arg)
+{
+    if (!s_defer_queue || !fn) return false;
+
+    defer_job_t *job = heap_caps_calloc(1, sizeof(*job), MALLOC_CAP_SPIRAM);
+    if (!job) job = calloc(1, sizeof(*job));
+    if (!job) return false;
+
+    job->bg_fn = fn;
+    job->bg_arg = arg;
+
+    if (xQueueSend(s_defer_queue, &job, 0) != pdTRUE) {
+        free(job);
+        return false;
+    }
+    return true;
 }

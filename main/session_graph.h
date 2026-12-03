@@ -46,6 +46,11 @@ esp_err_t session_file_handler(httpd_req_t *req);
  * [{"day":"20260719","sessions":2}, ...] sorted ascending. */
 esp_err_t days_list_handler(httpd_req_t *req);
 
+/* Cache invalidation & startup warm-up for /api/days. */
+void session_graph_invalidate_days_cache(void);
+void session_graph_invalidate_day(const char *day);
+void session_graph_warm_days_cache(void);
+
 /* GET /api/summary?date=YYYYMMDD
  * Returns the day's summary metrics (AHI/indices, usage, leak/pressure/EPAP/
  * resp-rate percentiles) parsed from the AS11 Summary spool. 404 if none. */

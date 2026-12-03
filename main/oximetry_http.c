@@ -33,6 +33,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "sd_storage.h"
 
 #include "esp_log.h"
 
@@ -80,21 +84,154 @@ static esp_err_t oximetry_recordings_handler(httpd_req_t *req)
     return httpd_defer_dispatch(req, oximetry_recordings_impl);
 }
 
+#define OX_DAYS_REVALIDATE_US (60LL * 1000000LL)
+
+static SemaphoreHandle_t s_ox_days_mux = NULL;
+static char             *s_ox_days_json = NULL;
+static size_t            s_ox_days_len = 0;
+static int64_t           s_ox_days_built_us = 0;
+static uint32_t          s_ox_days_gen = 0;
+static bool              s_ox_days_valid = false;
+static bool              s_ox_days_dirty = false;
+static bool              s_ox_days_refresh_queued = false;
+
+static void *ox_alloc_psram(size_t sz)
+{
+    void *p = heap_caps_malloc(sz, MALLOC_CAP_SPIRAM);
+    return p ? p : malloc(sz);
+}
+
+static bool ox_days_refresh_now(void)
+{
+    if (!sd_storage_is_ready()) return false;
+
+    uint32_t snap_gen = 0;
+    if (s_ox_days_mux) {
+        xSemaphoreTake(s_ox_days_mux, portMAX_DELAY);
+        snap_gen = s_ox_days_gen;
+        xSemaphoreGive(s_ox_days_mux);
+    }
+
+    cJSON *arr = NULL;
+    char *s = NULL;
+    if (oximetry_canonical_list_days(&arr) == ESP_OK && arr) {
+        s = cJSON_PrintUnformatted(arr);
+        cJSON_Delete(arr);
+    }
+    if (!s) {
+        s = ox_alloc_psram(3);
+        if (!s) return false;
+        strcpy(s, "[]");
+    }
+    size_t slen = strlen(s);
+    char *psram_json = ox_alloc_psram(slen + 1);
+    if (!psram_json) {
+        cJSON_free(s);
+        return false;
+    }
+    memcpy(psram_json, s, slen + 1);
+    cJSON_free(s);
+
+    if (s_ox_days_mux) xSemaphoreTake(s_ox_days_mux, portMAX_DELAY);
+    free(s_ox_days_json);
+    s_ox_days_json = psram_json;
+    s_ox_days_len = slen;
+    s_ox_days_built_us = esp_timer_get_time();
+    s_ox_days_valid = true;
+    if (s_ox_days_gen == snap_gen) s_ox_days_dirty = false;
+    if (s_ox_days_mux) xSemaphoreGive(s_ox_days_mux);
+    return true;
+}
+
+static void ox_days_bg_refresh_cb(void *arg)
+{
+    (void)arg;
+    ox_days_refresh_now();
+    if (s_ox_days_mux) {
+        xSemaphoreTake(s_ox_days_mux, portMAX_DELAY);
+        s_ox_days_refresh_queued = false;
+        xSemaphoreGive(s_ox_days_mux);
+    }
+}
+
 static esp_err_t oximetry_days_impl(httpd_req_t *req)
 {
-    (void)req;
-    cJSON *arr = NULL;
-    if (oximetry_canonical_list_days(&arr) == ESP_OK && arr) {
-        char *s = cJSON_PrintUnformatted(arr);
-        cJSON_Delete(arr);
-        return json_send(req, s);
+    ox_days_refresh_now();
+    char *copy = NULL;
+    size_t len = 0;
+    if (s_ox_days_mux) xSemaphoreTake(s_ox_days_mux, portMAX_DELAY);
+    if (s_ox_days_json && s_ox_days_len > 0) {
+        copy = ox_alloc_psram(s_ox_days_len + 1);
+        if (copy) {
+            memcpy(copy, s_ox_days_json, s_ox_days_len + 1);
+            len = s_ox_days_len;
+        }
     }
-    return json_send(req, strdup("[]"));
+    if (s_ox_days_mux) xSemaphoreGive(s_ox_days_mux);
+
+    httpd_resp_set_type(req, "application/json");
+    if (!copy) {
+        httpd_resp_send(req, "[]", 2);
+        return ESP_OK;
+    }
+    httpd_resp_send(req, copy, len);
+    free(copy);
+    return ESP_OK;
 }
 
 static esp_err_t oximetry_days_handler(httpd_req_t *req)
 {
+    if (s_ox_days_mux) {
+        char *copy = NULL;
+        size_t len = 0;
+        xSemaphoreTake(s_ox_days_mux, portMAX_DELAY);
+        bool hit = s_ox_days_valid && !s_ox_days_dirty && s_ox_days_json != NULL;
+        if (hit) {
+            copy = ox_alloc_psram(s_ox_days_len + 1);
+            if (copy) {
+                memcpy(copy, s_ox_days_json, s_ox_days_len + 1);
+                len = s_ox_days_len;
+                int64_t age = esp_timer_get_time() - s_ox_days_built_us;
+                if (age >= OX_DAYS_REVALIDATE_US && !s_ox_days_refresh_queued) {
+                    s_ox_days_refresh_queued = true;
+                    if (!httpd_defer_post(ox_days_bg_refresh_cb, NULL)) {
+                        s_ox_days_refresh_queued = false;
+                    }
+                }
+            }
+        }
+        xSemaphoreGive(s_ox_days_mux);
+        if (copy) {
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_send(req, copy, len);
+            free(copy);
+            return ESP_OK;
+        }
+    }
     return httpd_defer_dispatch(req, oximetry_days_impl);
+}
+
+void oximetry_http_invalidate_days_cache(void)
+{
+    if (!s_ox_days_mux) return;
+    xSemaphoreTake(s_ox_days_mux, portMAX_DELAY);
+    s_ox_days_dirty = true;
+    s_ox_days_gen++;
+    xSemaphoreGive(s_ox_days_mux);
+}
+
+void oximetry_http_warm_days_cache(void)
+{
+    if (!s_ox_days_mux) return;
+    xSemaphoreTake(s_ox_days_mux, portMAX_DELAY);
+    bool need = !s_ox_days_valid && !s_ox_days_refresh_queued;
+    if (need) s_ox_days_refresh_queued = true;
+    xSemaphoreGive(s_ox_days_mux);
+    if (need && !httpd_defer_post(ox_days_bg_refresh_cb, NULL)) {
+        xSemaphoreTake(s_ox_days_mux, portMAX_DELAY);
+        s_ox_days_refresh_queued = false;
+        xSemaphoreGive(s_ox_days_mux);
+    }
 }
 
 static esp_err_t oximetry_recording_impl(httpd_req_t *req)
@@ -160,8 +297,6 @@ static esp_err_t oximetry_file_handler(httpd_req_t *req)
                     gz_magic[0] == 0x1Fu && gz_magic[1] == 0x8Bu);
     fseek(f, 0, SEEK_SET);
 
-    httpd_resp_set_type(req, strcmp(track, "events") == 0 ? "application/jsonl" :
-                        "application/octet-stream");
     httpd_resp_set_type(req, strcmp(track, "events") == 0 ? "application/jsonl" :
                         "application/octet-stream");
     httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=3600");
@@ -237,6 +372,10 @@ static esp_err_t somnostage_state_handler(httpd_req_t *req)
 
 void oximetry_http_register_handlers(httpd_handle_t server)
 {
+    if (!s_ox_days_mux) {
+        s_ox_days_mux = xSemaphoreCreateMutex();
+        if (!s_ox_days_mux) ESP_LOGE(TAG, "failed to create ox days cache mutex");
+    }
     httpd_uri_t list = {
         .uri = "/api/oximetry/recordings", .method = HTTP_GET,
         .handler = oximetry_recordings_handler,

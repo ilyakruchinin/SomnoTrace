@@ -22,11 +22,15 @@
  */
 
 #pragma once
+#include <stdbool.h>
 #include "esp_http_server.h"
 
 /* Handler body signature — identical to a normal URI handler, but it runs
  * on the deferred worker instead of the httpd task. */
 typedef esp_err_t (*httpd_defer_fn_t)(httpd_req_t *req);
+
+/* Non-HTTP background callback signature run on the same worker queue. */
+typedef void (*httpd_defer_bg_fn_t)(void *arg);
 
 /* Must be called once at startup (before registering URI handlers) to start
  * the deferred-handler worker task. */
@@ -50,3 +54,8 @@ void httpd_defer_init(void);
  * Must be called from a URI handler on the httpd task. Always returns
  * ESP_OK unless the request could not be converted to async at all. */
 esp_err_t httpd_defer_dispatch(httpd_req_t *req, httpd_defer_fn_t fn);
+
+/* Enqueue a non-HTTP background job (for example cache warm-up or
+ * stale-while-revalidate refresh) onto the deferred worker queue without
+ * blocking. Returns false if the queue is uninitialized or full. */
+bool httpd_defer_post(httpd_defer_bg_fn_t fn, void *arg);

@@ -488,88 +488,418 @@ static void resolve_day_dir(httpd_req_t *req, const char *session_id,
                             char *day_dir, size_t day_dir_len);
 
 /* GET /api/days — list noon-days that have session data, with a session count.
- * Cheap: reads the streams/ directory and counts *_session.json per day. */
+ * Backed by a PSRAM cache with per-day dirty invalidation and 60s background
+ * stale-while-revalidate refresh so HTTP responses return in <2 ms without
+ * scanning 150+ FATFS folders per request. */
+#define DAYS_CACHE_REVALIDATE_US (60LL * 1000000LL)
+#define DAYS_CACHE_DIRTY_MAX     8
+
+typedef struct {
+    char     day[9];
+    uint16_t sessions;
+} day_entry_t;
+
+static SemaphoreHandle_t s_days_mux = NULL;
+static day_entry_t      *s_days_entries = NULL;
+static int               s_days_count = 0;
+static int               s_days_cap = 0;
+static char             *s_days_json = NULL;
+static size_t            s_days_json_len = 0;
+static int64_t           s_days_built_us = 0;
+static uint32_t          s_days_gen = 0;
+static bool              s_days_valid = false;
+static bool              s_days_full_dirty = false;
+static bool              s_days_refresh_queued = false;
+static char              s_dirty_days[DAYS_CACHE_DIRTY_MAX][9];
+static int               s_dirty_day_count = 0;
+
+static void *sg_alloc_psram(size_t sz)
+{
+    void *p = heap_caps_malloc(sz, MALLOC_CAP_SPIRAM);
+    return p ? p : malloc(sz);
+}
+
+static bool is_valid_day8(const char *s)
+{
+    if (!s || strlen(s) != 8) return false;
+    for (int i = 0; i < 8; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+    }
+    return true;
+}
+
 static int cmp_str(const void *a, const void *b)
 {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
-static esp_err_t days_list_impl(httpd_req_t *req)
+static int count_day_sessions(const char *day)
 {
-    DIR *dd = opendir(SD_STREAMS_DIR);
-    if (!dd) {
-        httpd_resp_set_type(req, "application/json");
-        httpd_resp_send(req, "[]", 2);
-        return ESP_OK;
+    char day_path[300];
+    snprintf(day_path, sizeof(day_path), "%s/%s", SD_STREAMS_DIR, day);
+    int sessions = 0;
+    DIR *d2 = opendir(day_path);
+    if (!d2) return 0;
+    struct dirent *e2;
+    const char *suffix = "_session.json";
+    int slen = (int)strlen(suffix);
+    while ((e2 = readdir(d2)) != NULL) {
+        if (e2->d_type != DT_UNKNOWN && e2->d_type != DT_REG) continue;
+        int fl = (int)strlen(e2->d_name);
+        if (fl > slen && strcmp(e2->d_name + fl - slen, suffix) == 0) sessions++;
+    }
+    closedir(d2);
+    return sessions;
+}
+
+static char *serialize_day_entries(const day_entry_t *entries, int count, size_t *out_len)
+{
+    size_t cap = (size_t)count * 48u + 64u;
+    char *json = sg_alloc_psram(cap);
+    if (!json) return NULL;
+    size_t pos = 0;
+    pos += (size_t)snprintf(json + pos, cap - pos, "[");
+    for (int i = 0; i < count; i++) {
+        pos += (size_t)snprintf(json + pos, cap - pos,
+                                "%s{\"day\":\"%s\",\"sessions\":%u}",
+                                (pos > 1 ? "," : ""),
+                                entries[i].day,
+                                (unsigned)entries[i].sessions);
+    }
+    pos += (size_t)snprintf(json + pos, cap - pos, "]");
+    if (out_len) *out_len = pos;
+    return json;
+}
+
+static bool apply_day_update_locked(const char *day, int sessions)
+{
+    int idx = -1;
+    int insert_at = s_days_count;
+    for (int i = 0; i < s_days_count; i++) {
+        int c = strcmp(s_days_entries[i].day, day);
+        if (c == 0) {
+            idx = i;
+            break;
+        }
+        if (c > 0) {
+            insert_at = i;
+            break;
+        }
     }
 
-    /* Collect day-folder names (exactly 8 digits) first, then close before
-     * re-opening each for counting (keep one dir handle open at a time). */
+    if (sessions <= 0) {
+        if (idx >= 0) {
+            if (idx + 1 < s_days_count) {
+                memmove(&s_days_entries[idx], &s_days_entries[idx + 1],
+                        (size_t)(s_days_count - idx - 1) * sizeof(day_entry_t));
+            }
+            s_days_count--;
+        }
+        return true;
+    }
+
+    uint16_t clamped = (sessions > 65535) ? 65535u : (uint16_t)sessions;
+    if (idx >= 0) {
+        s_days_entries[idx].sessions = clamped;
+        return true;
+    }
+
+    if (s_days_count >= s_days_cap) {
+        int new_cap = s_days_cap ? s_days_cap * 2 : 64;
+        day_entry_t *grown = sg_alloc_psram((size_t)new_cap * sizeof(day_entry_t));
+        if (!grown) return false;
+        if (s_days_entries && s_days_count > 0) {
+            memcpy(grown, s_days_entries, (size_t)s_days_count * sizeof(day_entry_t));
+        }
+        free(s_days_entries);
+        s_days_entries = grown;
+        s_days_cap = new_cap;
+    }
+    if (insert_at < s_days_count) {
+        memmove(&s_days_entries[insert_at + 1], &s_days_entries[insert_at],
+                (size_t)(s_days_count - insert_at) * sizeof(day_entry_t));
+    }
+    memcpy(s_days_entries[insert_at].day, day, 9);
+    s_days_entries[insert_at].sessions = clamped;
+    s_days_count++;
+    return true;
+}
+
+static bool days_cache_refresh_now(bool force_full)
+{
+    if (!sd_storage_is_ready()) return false;
+
+    uint32_t snap_gen = 0;
+    bool incremental = false;
+    char dirty_copy[DAYS_CACHE_DIRTY_MAX][9];
+    int dirty_n = 0;
+
+    if (s_days_mux) xSemaphoreTake(s_days_mux, portMAX_DELAY);
+    snap_gen = s_days_gen;
+    if (!force_full && s_days_valid && !s_days_full_dirty && s_dirty_day_count > 0) {
+        incremental = true;
+        dirty_n = s_dirty_day_count;
+        memcpy(dirty_copy, s_dirty_days, (size_t)dirty_n * sizeof(dirty_copy[0]));
+    }
+    if (s_days_mux) xSemaphoreGive(s_days_mux);
+
+    if (incremental) {
+        int counts[DAYS_CACHE_DIRTY_MAX];
+        for (int i = 0; i < dirty_n; i++) {
+            counts[i] = count_day_sessions(dirty_copy[i]);
+        }
+        if (s_days_mux) xSemaphoreTake(s_days_mux, portMAX_DELAY);
+        bool ok = true;
+        for (int i = 0; i < dirty_n; i++) {
+            if (!apply_day_update_locked(dirty_copy[i], counts[i])) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            size_t new_len = 0;
+            char *new_json = serialize_day_entries(s_days_entries, s_days_count, &new_len);
+            if (new_json) {
+                free(s_days_json);
+                s_days_json = new_json;
+                s_days_json_len = new_len;
+                s_days_built_us = esp_timer_get_time();
+                s_days_valid = true;
+                if (s_days_gen == snap_gen) {
+                    s_days_full_dirty = false;
+                    s_dirty_day_count = 0;
+                }
+                if (s_days_mux) xSemaphoreGive(s_days_mux);
+                return true;
+            }
+        }
+        if (s_days_mux) xSemaphoreGive(s_days_mux);
+        /* Allocation failure or growth error: fall through to full rebuild. */
+    }
+
+    DIR *dd = opendir(SD_STREAMS_DIR);
+    if (!dd) {
+        size_t new_len = 2;
+        char *empty = sg_alloc_psram(3);
+        if (!empty) return false;
+        strcpy(empty, "[]");
+        if (s_days_mux) xSemaphoreTake(s_days_mux, portMAX_DELAY);
+        free(s_days_entries);
+        s_days_entries = NULL;
+        s_days_count = 0;
+        s_days_cap = 0;
+        free(s_days_json);
+        s_days_json = empty;
+        s_days_json_len = new_len;
+        s_days_built_us = esp_timer_get_time();
+        s_days_valid = true;
+        if (s_days_gen == snap_gen) {
+            s_days_full_dirty = false;
+            s_dirty_day_count = 0;
+        }
+        if (s_days_mux) xSemaphoreGive(s_days_mux);
+        return true;
+    }
+
     int cap = 64, n = 0;
-    char **days = heap_caps_calloc(cap, sizeof(char *), MALLOC_CAP_SPIRAM);
-    if (!days) days = calloc(cap, sizeof(char *));
-    if (!days) { closedir(dd); httpd_resp_send_500(req); return ESP_FAIL; }
+    char **days = sg_alloc_psram((size_t)cap * sizeof(char *));
+    if (!days) {
+        closedir(dd);
+        return false;
+    }
     struct dirent *ent;
     while ((ent = readdir(dd)) != NULL) {
-        if (strlen(ent->d_name) != 8) continue;
-        bool alldig = true;
-        for (int i = 0; i < 8; i++) if (ent->d_name[i] < '0' || ent->d_name[i] > '9') { alldig = false; break; }
-        if (!alldig) continue;
+        if (ent->d_type != DT_UNKNOWN && ent->d_type != DT_DIR) continue;
+        if (!is_valid_day8(ent->d_name)) continue;
         if (n >= cap) {
-            cap *= 2;
-            char **tmp = realloc(days, cap * sizeof(char *));
+            int next_cap = cap * 2;
+            char **tmp = sg_alloc_psram((size_t)next_cap * sizeof(char *));
             if (!tmp) break;
+            memcpy(tmp, days, (size_t)n * sizeof(char *));
+            free(days);
             days = tmp;
+            cap = next_cap;
         }
-        days[n] = strdup(ent->d_name);
-        if (days[n]) n++;
+        char *copy = sg_alloc_psram(9);
+        if (copy) {
+            memcpy(copy, ent->d_name, 9);
+            days[n++] = copy;
+        }
     }
     closedir(dd);
 
     qsort(days, n, sizeof(char *), cmp_str);
 
-    int json_cap = n * 48 + 64;
-    char *json = heap_caps_malloc(json_cap, MALLOC_CAP_SPIRAM);
-    if (!json) { for (int i = 0; i < n; i++) free(days[i]); free(days); httpd_resp_send_500(req); return ESP_FAIL; }
-    int pos = 0;
-    pos += snprintf(json + pos, json_cap - pos, "[");
+    int entry_cap = n > 0 ? n : 1;
+    day_entry_t *entries = sg_alloc_psram((size_t)entry_cap * sizeof(day_entry_t));
+    if (!entries) {
+        for (int i = 0; i < n; i++) free(days[i]);
+        free(days);
+        return false;
+    }
+    int entry_count = 0;
     for (int i = 0; i < n; i++) {
-        /* Count *_session.json entries in this day folder. */
-        char day_path[300];
-        snprintf(day_path, sizeof(day_path), "%s/%s", SD_STREAMS_DIR, days[i]);
-        int sessions = 0;
-        DIR *d2 = opendir(day_path);
-        if (d2) {
-            struct dirent *e2;
-            const char *suffix = "_session.json";
-            int slen = strlen(suffix);
-            while ((e2 = readdir(d2)) != NULL) {
-                int fl = strlen(e2->d_name);
-                if (fl > slen && strcmp(e2->d_name + fl - slen, suffix) == 0) sessions++;
-            }
-            closedir(d2);
+        int sessions = count_day_sessions(days[i]);
+        if (sessions > 0) {
+            memcpy(entries[entry_count].day, days[i], 9);
+            entries[entry_count].sessions = (sessions > 65535) ? 65535u : (uint16_t)sessions;
+            entry_count++;
         }
-        if (sessions == 0) continue;   /* skip empty/partial day folders */
-        pos += snprintf(json + pos, json_cap - pos, "%s{\"day\":\"%s\",\"sessions\":%d}",
-                        (pos > 1 ? "," : ""), days[i], sessions);
         free(days[i]);
         days[i] = NULL;
     }
-    pos += snprintf(json + pos, json_cap - pos, "]");
-    for (int i = 0; i < n; i++) free(days[i]);
     free(days);
 
+    size_t new_len = 0;
+    char *json = serialize_day_entries(entries, entry_count, &new_len);
+    if (!json) {
+        free(entries);
+        return false;
+    }
+
+    if (s_days_mux) xSemaphoreTake(s_days_mux, portMAX_DELAY);
+    free(s_days_entries);
+    s_days_entries = entries;
+    s_days_count = entry_count;
+    s_days_cap = entry_cap;
+    free(s_days_json);
+    s_days_json = json;
+    s_days_json_len = new_len;
+    s_days_built_us = esp_timer_get_time();
+    s_days_valid = true;
+    if (s_days_gen == snap_gen) {
+        s_days_full_dirty = false;
+        s_dirty_day_count = 0;
+    }
+    if (s_days_mux) xSemaphoreGive(s_days_mux);
+    return true;
+}
+
+static void days_bg_refresh_cb(void *arg)
+{
+    bool force_full = (arg != NULL);
+    days_cache_refresh_now(force_full);
+    if (s_days_mux) xSemaphoreTake(s_days_mux, portMAX_DELAY);
+    s_days_refresh_queued = false;
+    if (s_days_mux) xSemaphoreGive(s_days_mux);
+}
+
+static esp_err_t send_days_json_from_cache(httpd_req_t *req)
+{
+    char *copy = NULL;
+    size_t len = 0;
+    if (s_days_mux) xSemaphoreTake(s_days_mux, portMAX_DELAY);
+    if (s_days_json && s_days_json_len > 0) {
+        copy = sg_alloc_psram(s_days_json_len + 1);
+        if (copy) {
+            memcpy(copy, s_days_json, s_days_json_len + 1);
+            len = s_days_json_len;
+        }
+    }
+    if (s_days_mux) xSemaphoreGive(s_days_mux);
+
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_send(req, json, pos);
-    free(json);
+    if (!copy) {
+        httpd_resp_send(req, "[]", 2);
+        return ESP_OK;
+    }
+    httpd_resp_send(req, copy, len);
+    free(copy);
     return ESP_OK;
 }
 
-/* Opens ~140 day folders to count sessions — O(history) SD I/O that stalls
- * the httpd task for seconds while the importer churns; deferred. */
+static esp_err_t days_list_impl(httpd_req_t *req)
+{
+    days_cache_refresh_now(false);
+    return send_days_json_from_cache(req);
+}
+
+/* Fast path serves cached PSRAM JSON directly on httpd (<2 ms); cold start or
+ * dirty state dispatches a scan onto httpd_defer. */
 esp_err_t days_list_handler(httpd_req_t *req)
 {
+    if (s_days_mux) {
+        char *copy = NULL;
+        size_t len = 0;
+        xSemaphoreTake(s_days_mux, portMAX_DELAY);
+        bool hit = s_days_valid && !s_days_full_dirty &&
+                   s_dirty_day_count == 0 && s_days_json != NULL;
+        if (hit) {
+            copy = sg_alloc_psram(s_days_json_len + 1);
+            if (copy) {
+                memcpy(copy, s_days_json, s_days_json_len + 1);
+                len = s_days_json_len;
+                int64_t age = esp_timer_get_time() - s_days_built_us;
+                if (age >= DAYS_CACHE_REVALIDATE_US && !s_days_refresh_queued) {
+                    s_days_refresh_queued = true;
+                    if (!httpd_defer_post(days_bg_refresh_cb, (void *)1)) {
+                        s_days_refresh_queued = false;
+                    }
+                }
+            }
+        }
+        xSemaphoreGive(s_days_mux);
+        if (copy) {
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_send(req, copy, len);
+            free(copy);
+            return ESP_OK;
+        }
+    }
     return httpd_defer_dispatch(req, days_list_impl);
+}
+
+void session_graph_invalidate_days_cache(void)
+{
+    if (!s_days_mux) return;
+    xSemaphoreTake(s_days_mux, portMAX_DELAY);
+    s_days_full_dirty = true;
+    s_dirty_day_count = 0;
+    s_days_gen++;
+    xSemaphoreGive(s_days_mux);
+}
+
+void session_graph_invalidate_day(const char *day)
+{
+    if (!is_valid_day8(day)) {
+        session_graph_invalidate_days_cache();
+        return;
+    }
+    if (!s_days_mux) return;
+    xSemaphoreTake(s_days_mux, portMAX_DELAY);
+    if (!s_days_full_dirty) {
+        bool exists = false;
+        for (int i = 0; i < s_dirty_day_count; i++) {
+            if (strcmp(s_dirty_days[i], day) == 0) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) {
+            if (s_dirty_day_count < DAYS_CACHE_DIRTY_MAX) {
+                memcpy(s_dirty_days[s_dirty_day_count++], day, 9);
+            } else {
+                s_days_full_dirty = true;
+                s_dirty_day_count = 0;
+            }
+        }
+    }
+    s_days_gen++;
+    xSemaphoreGive(s_days_mux);
+}
+
+void session_graph_warm_days_cache(void)
+{
+    if (!s_days_mux) return;
+    xSemaphoreTake(s_days_mux, portMAX_DELAY);
+    bool need = !s_days_valid && !s_days_refresh_queued;
+    if (need) s_days_refresh_queued = true;
+    xSemaphoreGive(s_days_mux);
+    if (need && !httpd_defer_post(days_bg_refresh_cb, NULL)) {
+        xSemaphoreTake(s_days_mux, portMAX_DELAY);
+        s_days_refresh_queued = false;
+        xSemaphoreGive(s_days_mux);
+    }
 }
 
 /* GET /api/summary?date=YYYYMMDD — per-day summary metrics from the spool. */
@@ -1272,6 +1602,10 @@ static void snt_download_worker(void *arg)
  * CONFIG_SPI_FLASH_AUTO_SUSPEND). No large internal-stack fallback. */
 void session_graph_init(void)
 {
+    if (!s_days_mux) {
+        s_days_mux = xSemaphoreCreateMutex();
+        if (!s_days_mux) ESP_LOGE(TAG, "failed to create days cache mutex");
+    }
     if (s_download_queue) return;
     s_download_queue = xQueueCreate(SNT_QUEUE_DEPTH, sizeof(session_file_async_t *));
     if (!s_download_queue) {

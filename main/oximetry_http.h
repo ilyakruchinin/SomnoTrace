@@ -26,3 +26,5 @@
 #include "esp_http_server.h"
 
 void oximetry_http_register_handlers(httpd_handle_t server);
+void oximetry_http_invalidate_days_cache(void);
+void oximetry_http_warm_days_cache(void);

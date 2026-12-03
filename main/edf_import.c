@@ -76,6 +76,7 @@
 #include "psram_task.h"
 #include "esp_timer.h"
 #include "edf_gen.h"
+#include "session_graph.h"
 #include "somno_ml.h"
 #include "uploader.h"
 #include "ftp.h"
@@ -5069,6 +5070,9 @@ static esp_err_t commit_session(imp_work_t *w, const imp_cluster_t *cl,
         esp_err_t wr = write_json_atomic(mp, r);
         cJSON_Delete(r);
         if (wr != ESP_OK) goto out;
+#ifndef EDF_IMPORT_HOST
+        session_graph_invalidate_day(w->day);
+#endif
     }
     delete_import_marker(dir, w->id);
 

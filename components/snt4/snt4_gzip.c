@@ -255,6 +255,7 @@ static uint64_t gz_cursor(const snt4_gz_stream_t *gz)
          - (uint64_t)(gz->pb_len - gz->pb_pos);
 }
 
+#ifndef SNT4_HOST
 static void gz_reclaim_bitbuf_bytes(snt4_gz_stream_t *gz, uint64_t bit_buf, uint32_t num_bits)
 {
     uint32_t pad_bits = num_bits & 7u;
@@ -267,6 +268,7 @@ static void gz_reclaim_bitbuf_bytes(snt4_gz_stream_t *gz, uint64_t bit_buf, uint
         gz->pb_buf[gz->pb_len++] = (uint8_t)((rem >> (8u * i)) & 0xFFu);
     }
 }
+#endif
 
 static bool gz_fill(snt4_gz_stream_t *gz)
 {

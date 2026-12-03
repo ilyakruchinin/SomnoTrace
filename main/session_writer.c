@@ -58,6 +58,7 @@
  * ──────────────────────────────────────────────────────────────────── */
 
 #include "session_writer.h"
+#include "session_graph.h"
 #include "session_gap.h"
 #include "session_detect.h"
 #include "sd_storage.h"
@@ -1038,6 +1039,12 @@ static void write_manifest(session_writer_t *s, const char *state)
         io_fail(s, "manifest write");
         ESP_LOGE(TAG, "failed to write %s", path);
     } else {
+        const char *slash = strrchr(s->dir, '/');
+        if (slash && strlen(slash + 1) == 8) {
+            session_graph_invalidate_day(slash + 1);
+        } else {
+            session_graph_invalidate_days_cache();
+        }
         ESP_LOGI(TAG, "wrote %s (state=%s)", path, state);
     }
     free(json_str);
