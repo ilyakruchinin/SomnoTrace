@@ -119,6 +119,23 @@ static void test_resolution(void)
     CHECK(a != 0 && b - a == 1000, "names one second apart are 1000 ms apart");
 }
 
+static void test_wall_epoch_s(void)
+{
+    use_tz("EST5EDT,M3.2.0,M11.1.0");
+    CHECK(oximetry_filename_wall_epoch_s("20261128005455") == 1795827295u,
+          "2026-11-28 00:54:55 matches real ring trailer timestamp");
+    CHECK(oximetry_filename_wall_epoch_s("20261201163444") == 1796142884u,
+          "2026-12-01 16:34:44 matches real ring trailer timestamp");
+    CHECK(oximetry_filename_wall_epoch_s("20240229120000") == 1709208000u,
+          "leap day 2024-02-29 civil wall epoch s");
+    CHECK(oximetry_filename_wall_epoch_s("20260230120000") == 0u,
+          "invalid 30 Feb rejected");
+    CHECK(oximetry_filename_wall_epoch_s("20141231235959") == 0u,
+          "pre-2015 rejected");
+    CHECK(oximetry_filename_wall_epoch_s("bad") == 0u,
+          "short string rejected");
+}
+
 int main(void)
 {
     test_known_answers();
@@ -127,6 +144,7 @@ int main(void)
     test_field_ranges();
     test_malformed_names();
     test_resolution();
+    test_wall_epoch_s();
 
     if (g_failures) {
         printf("oximetry_time tests FAILED (%d)\n", g_failures);

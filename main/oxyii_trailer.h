@@ -33,10 +33,11 @@ extern "C" {
 #endif
 
 /* Byte layout of the 48-byte Format-A trailer, counted from its first byte. */
-#define OXYII_TRAILER_BYTES            48
-#define OXYII_TRAILER_MAGIC_OFFSET      4   /* 48 12 5A DA - finalisation mark          */
-#define OXYII_TRAILER_COUNT_OFFSET     12   /* u32 LE: the recording's own sample count */
-#define OXYII_TRAILER_INTERVAL_OFFSET  16   /* u8: seconds per sample                   */
+#define OXYII_TRAILER_BYTES             48
+#define OXYII_TRAILER_MAGIC_OFFSET       4   /* 48 12 5A DA - finalisation mark          */
+#define OXYII_TRAILER_TIMESTAMP_OFFSET   8   /* u32 LE: local wall-clock start time (s)  */
+#define OXYII_TRAILER_COUNT_OFFSET      12   /* u32 LE: the recording's own sample count */
+#define OXYII_TRAILER_INTERVAL_OFFSET   16   /* u8: seconds per sample                   */
 
 /* Cadences above this are rejected as implausible rather than trusted. The
  * interval is a one-byte field, so a corrupted trailer can present any value;
@@ -44,11 +45,19 @@ extern "C" {
 #define OXYII_TRAILER_MAX_INTERVAL_S   60
 
 typedef struct {
+    uint32_t start_wall_s;   /* local wall-clock epoch s, as stated by trailer   */
     uint32_t sample_count;   /* as STATED by the file, not derived from its size */
     uint8_t  interval_s;     /* seconds per sample, as stated                    */
     uint32_t period_us;      /* interval_s scaled, after validation              */
     bool     interval_valid; /* false => period_us fell back to 1 Hz             */
 } oxyii_trailer_t;
+
+/* Build a 48-byte Format-A trailer with finalisation magic, local wall-clock
+ * start timestamp (seconds), sample count, interval, and trailing type marker. */
+void oxyii_trailer_build(uint8_t trailer[OXYII_TRAILER_BYTES],
+                         uint32_t start_wall_s,
+                         uint32_t sample_count,
+                         uint8_t interval_s);
 
 /* Parse a Format-A trailer from the LAST OXYII_TRAILER_BYTES bytes of a file.
  * Returns false when the finalisation magic is absent, which is the reliable

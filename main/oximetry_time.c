@@ -68,3 +68,26 @@ int64_t oximetry_filename_epoch_ms(const char *name)
                &hour, &min, &sec) != 6) return 0;
     return oximetry_civil_epoch_ms(year, mon, day, hour, min, sec);
 }
+
+uint32_t oximetry_filename_wall_epoch_s(const char *name)
+{
+    if (!name || strlen(name) < 14) return 0;
+    for (int i = 0; i < 14; i++) if (name[i] < '0' || name[i] > '9') return 0;
+    int year, mon, day, hour, min, sec;
+    if (sscanf(name, "%4d%2d%2d%2d%2d%2d", &year, &mon, &day,
+               &hour, &min, &sec) != 6) return 0;
+    if (year < 2015 || year > 2099 || mon < 1 || mon > 12 || day < 1 || day > 31 ||
+        hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59 ||
+        day > days_in_month(year, mon))
+        return 0;
+
+    int64_t y = year - (mon <= 2 ? 1 : 0);
+    int64_t era = y / 400;
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * (mon + (mon > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + doe - 719468;
+    int64_t total = days * 86400 + (int64_t)hour * 3600 + (int64_t)min * 60 + sec;
+    if (total <= 0 || total > (int64_t)UINT32_MAX) return 0;
+    return (uint32_t)total;
+}

@@ -153,6 +153,23 @@ static void test_one_hz_is_unchanged(void)
     CHECK(out.interval_valid, "1 s is a valid interval");
 }
 
+static void test_builder_roundtrip_and_wall_timestamp(void)
+{
+    uint8_t t[OXYII_TRAILER_BYTES];
+    oxyii_trailer_t out;
+    const uint32_t ts = 1795827295u; /* 2026-11-28 00:54:55 */
+    const uint32_t cnt = 26738u;
+    oxyii_trailer_build(t, ts, cnt, 1u);
+
+    CHECK(oxyii_trailer_parse(t, sizeof(t), &out), "built trailer must parse");
+    CHECK(out.start_wall_s == ts, "start_wall_s must round-trip");
+    CHECK(out.sample_count == cnt, "sample_count must round-trip");
+    CHECK(out.interval_s == 1u && out.interval_valid, "interval_s must round-trip");
+    CHECK(t[OXYII_TRAILER_INTERVAL_OFFSET + 1] == 0x01 &&
+          t[OXYII_TRAILER_INTERVAL_OFFSET + 2] == 0x03,
+          "built trailer sets OxyII type bytes");
+}
+
 int main(void)
 {
     test_rejects_without_magic();
@@ -161,6 +178,7 @@ int main(void)
     test_interval_scales_exactly();
     test_implausible_interval_degrades_to_1hz();
     test_one_hz_is_unchanged();
+    test_builder_roundtrip_and_wall_timestamp();
 
     if (g_failures) {
         printf("oxyii_trailer tests FAILED (%d)\n", g_failures);

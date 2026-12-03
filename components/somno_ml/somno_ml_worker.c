@@ -339,7 +339,7 @@ static int as11_paths(const somno_ml_job_t *j, char *sa2, size_t a,
 
 /* ---------------- .sst sidecar ---------------- */
 
-int somno_ml_sst_validate(const char *path, char *semver_out, size_t semver_len)
+static int read_sst_header(const char *path, somno_sst_header_t *out)
 {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
@@ -350,9 +350,18 @@ int somno_ml_sst_validate(const char *path, char *semver_out, size_t semver_len)
         h.version != SOMNO_SST_VERSION)
         return -1;
     h.model_semver[23] = '\0';
+    if (out) *out = h;
+    return (int)h.flags;
+}
+
+int somno_ml_sst_validate(const char *path, char *semver_out, size_t semver_len)
+{
+    somno_sst_header_t h;
+    int flags = read_sst_header(path, &h);
+    if (flags < 0) return -1;
     if (semver_out && semver_len)
         strlcpy(semver_out, (const char *)h.model_semver, semver_len);
-    return (int)h.flags;
+    return flags;
 }
 
 /* Freshness = valid header + current semver + written strictly after the
@@ -364,10 +373,17 @@ int somno_ml_sst_validate(const char *path, char *semver_out, size_t semver_len)
 static bool sst_fresh_ex(const char *sst_path, const char *src_path,
                          int *flags_out)
 {
-    char sv[33];
-    int flags = somno_ml_sst_validate(sst_path, sv, sizeof(sv));
+    somno_sst_header_t h;
+    int flags = read_sst_header(sst_path, &h);
     if (flags < 0 || (flags & SOMNO_SST_FLAG_PARTIAL) ||
-        strcmp(sv, somno_ml_model_semver()) != 0)
+        strcmp((const char *)h.model_semver, somno_ml_model_semver()) != 0)
+        return false;
+    /* Recover SNTv4 sources poisoned by an unverified INSUFFICIENT stub (e.g.
+     * before the ROM miniz gzip trailer fix); confirmed unscorable SNTv4 files
+     * set reserved0[0] = 1 via mark_unscorable(). */
+    if ((flags & SOMNO_SST_FLAG_INSUFFICIENT) &&
+        h.n_epochs == 0 && h.start_ms == 0 && h.reserved0[0] == 0 &&
+        snt4_file_is_gzip(src_path))
         return false;
     struct stat ss, sr;
     if (stat(sst_path, &ss) != 0 || stat(src_path, &sr) != 0)
@@ -678,6 +694,7 @@ static int mark_unscorable(const char *sst_path, uint8_t source_type,
     hdr.version = SOMNO_SST_VERSION;
     hdr.flags = SOMNO_SST_FLAG_INSUFFICIENT;
     hdr.source_type = source_type;
+    hdr.reserved0[0] = 1;
     strlcpy((char *)hdr.model_semver, somno_ml_model_semver(),
             sizeof(hdr.model_semver));
     int rc = write_sst(sst_path, &hdr, NULL, NULL);

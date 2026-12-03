@@ -24,6 +24,40 @@
 
 #include "oxyii_trailer.h"
 
+#include <string.h>
+
+static uint32_t rd_u32_le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void wr_u32_le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+void oxyii_trailer_build(uint8_t trailer[OXYII_TRAILER_BYTES],
+                         uint32_t start_wall_s,
+                         uint32_t sample_count,
+                         uint8_t interval_s)
+{
+    if (!trailer) return;
+    memset(trailer, 0, OXYII_TRAILER_BYTES);
+    trailer[OXYII_TRAILER_MAGIC_OFFSET + 0] = 0x48;
+    trailer[OXYII_TRAILER_MAGIC_OFFSET + 1] = 0x12;
+    trailer[OXYII_TRAILER_MAGIC_OFFSET + 2] = 0x5a;
+    trailer[OXYII_TRAILER_MAGIC_OFFSET + 3] = 0xda;
+    wr_u32_le(trailer + OXYII_TRAILER_TIMESTAMP_OFFSET, start_wall_s);
+    wr_u32_le(trailer + OXYII_TRAILER_COUNT_OFFSET, sample_count);
+    trailer[OXYII_TRAILER_INTERVAL_OFFSET] = interval_s;
+    trailer[OXYII_TRAILER_INTERVAL_OFFSET + 1] = 0x01;
+    trailer[OXYII_TRAILER_INTERVAL_OFFSET + 2] = 0x03;
+}
+
 bool oxyii_trailer_parse(const uint8_t *trailer, size_t len, oxyii_trailer_t *out)
 {
     if (!trailer || !out || len < OXYII_TRAILER_BYTES) return false;
@@ -33,9 +67,8 @@ bool oxyii_trailer_parse(const uint8_t *trailer, size_t len, oxyii_trailer_t *ou
         return false;
 
     oxyii_trailer_t t;
-    const uint8_t *c = trailer + OXYII_TRAILER_COUNT_OFFSET;
-    t.sample_count = (uint32_t)c[0] | ((uint32_t)c[1] << 8) |
-                     ((uint32_t)c[2] << 16) | ((uint32_t)c[3] << 24);
+    t.start_wall_s = rd_u32_le(trailer + OXYII_TRAILER_TIMESTAMP_OFFSET);
+    t.sample_count = rd_u32_le(trailer + OXYII_TRAILER_COUNT_OFFSET);
     t.interval_s = trailer[OXYII_TRAILER_INTERVAL_OFFSET];
 
     t.interval_valid = t.interval_s > 0 && t.interval_s <= OXYII_TRAILER_MAX_INTERVAL_S;

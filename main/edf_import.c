@@ -4847,6 +4847,7 @@ static esp_err_t commit_session(imp_work_t *w, const imp_cluster_t *cl,
 
     if (write_import_marker(dir, w->id) != ESP_OK) return ESP_FAIL;
     esp_err_t ret = ESP_FAIL;
+    const char *fail_step = "init";
     uint32_t n_flow = 0, n_press = 0, n_mm = 0, n_sa2 = 0, n_pld = 0, n_ev = 0;
     bool drift_big = false, drift_filed = false;
 
@@ -4856,6 +4857,7 @@ static esp_err_t commit_session(imp_work_t *w, const imp_cluster_t *cl,
      * the session. */
     bool have_brp = false, have_sa2 = false, have_pld = false;
     if (cl->brp) {
+        fail_step = "conv_brp";
         imp_edf_t *e = imp_malloc(sizeof(imp_edf_t));
         esp_err_t r = e ? imp_edf_open(e, cl->brp->path) : ESP_ERR_NO_MEM;
         if (r == ESP_OK) {
@@ -4867,6 +4869,7 @@ static esp_err_t commit_session(imp_work_t *w, const imp_cluster_t *cl,
         have_brp = (n_flow > 0);
     }
     if (cl->sa2) {
+        fail_step = "conv_sa2";
         imp_edf_t *e = imp_malloc(sizeof(imp_edf_t));
         esp_err_t r = e ? imp_edf_open(e, cl->sa2->path) : ESP_ERR_NO_MEM;
         if (r == ESP_OK) {
@@ -4878,6 +4881,7 @@ static esp_err_t commit_session(imp_work_t *w, const imp_cluster_t *cl,
         have_sa2 = (n_sa2 > 0);
     }
     if (cl->pld) {
+        fail_step = "conv_pld";
         imp_edf_t *e = imp_malloc(sizeof(imp_edf_t));
         esp_err_t r = e ? imp_edf_open(e, cl->pld->path) : ESP_ERR_NO_MEM;
         if (r == ESP_OK) {
@@ -4892,6 +4896,7 @@ static esp_err_t commit_session(imp_work_t *w, const imp_cluster_t *cl,
      * for the session duration (spec §3.3) so SomnoStage sees explicit
      * absent data instead of a missing file. */
     if (cl->brp && !have_sa2) {
+        fail_step = "write_missing_sa2";
         int64_t wav_secs = (end_dev - wav_dev) / 1000;
         if (wav_secs < 0) wav_secs = 0;
         if (wav_secs > 24 * 3600) wav_secs = 24 * 3600;
@@ -4901,6 +4906,7 @@ static esp_err_t commit_session(imp_work_t *w, const imp_cluster_t *cl,
     /* Empty streams for kinds the source didn't carry → header/schema-only
      * EDFs on re-export (matches sub-60 s session behaviour). */
     if (!have_brp) {
+        fail_step = "empty_brp";
         static const char *const k_f_n[1] = { "flow" };
         static const char *const k_f_u[1] = { "L/min" };
         static const char *const k_f_s[1] = { "0.6" };
@@ -4918,11 +4924,13 @@ static esp_err_t commit_session(imp_work_t *w, const imp_cluster_t *cl,
     }
 
     /* ── Events → staged .stg ── */
+    fail_step = "write_events_snt";
     if (write_events_snt(dir, w->id, cl->eve, cl->csl,
                          cl->eve_ts, wav_dev, end_dev, shift, &n_ev) != ESP_OK)
         goto out;
 
     /* Assemble consolidated <id>_overview.snt.part from staged streams + events */
+    fail_step = "assemble_overview_snt4";
     if (assemble_overview_snt4(dir, w->id, NULL, start_ntp, end_ntp, shift,
                                have_brp, have_pld, (n_sa2 > 0), true) != ESP_OK)
         goto out;
@@ -4939,23 +4947,28 @@ static esp_err_t commit_session(imp_work_t *w, const imp_cluster_t *cl,
         }
     }
 
+    fail_step = "hash_cluster_sources";
     if (w->src_identity_verified && hash_cluster_sources(w, true) != ESP_OK)
         goto out;
     /* Publish sidecars before the manifest, so a committed session does not
      * lose its source identity/settings if an auxiliary write fails. */
+    fail_step = "publish_parts";
     if (publish_parts(dir, w->id) != ESP_OK) goto out;
     if (w->ident) {
+        fail_step = "write_ident";
         char p[448];
         snprintf(p, sizeof(p), "%s/%s_ident.json", dir, w->id);
         if (write_json_atomic(p, w->ident) != ESP_OK) goto out;
     }
     if (w->settings) {
+        fail_step = "write_settings";
         char p[448];
         snprintf(p, sizeof(p), "%s/%s_settings.json", dir, w->id);
         if (write_json_atomic(p, w->settings) != ESP_OK) goto out;
     }
     /* The manifest remains the commit point for all published files. */
     {
+        fail_step = "manifest_alloc";
         cJSON *r = cJSON_CreateObject();
         if (!r || !cJSON_AddNumberToObject(r, "import_grouping_version", 2)) {
             cJSON_Delete(r);
@@ -4989,6 +5002,7 @@ static esp_err_t commit_session(imp_work_t *w, const imp_cluster_t *cl,
             if (cl->eve) cJSON_AddItemToArray(kinds, cJSON_CreateString("eve"));
             if (cl->csl) cJSON_AddItemToArray(kinds, cJSON_CreateString("csl"));
         }
+        fail_step = "manifest_sources";
         if (!manifest_record_sources(r, cl, 0x1f, w)) {
             cJSON_Delete(r);
             goto out;
@@ -5038,15 +5052,18 @@ static esp_err_t commit_session(imp_work_t *w, const imp_cluster_t *cl,
         if (w->src_identity_verified)
             cJSON_AddBoolToObject(r, "source_identity_verified", true);
         manifest_add_drift(r, drift, drift_big, w->id, drift_filed);
+        fail_step = "preserve_drift";
         if (preserve_overflowing_drift(dir, w->id, r) != ESP_OK) {
             cJSON_Delete(r);
             goto out;
         }
         manifest_enforce_cap(r);
+        fail_step = "manifest_limit";
         if (!manifest_fits_reader_limit(r)) {
             cJSON_Delete(r);
             goto out;
         }
+        fail_step = "write_manifest";
         char mp[448];
         snprintf(mp, sizeof(mp), "%s/%s_session.json", dir, w->id);
         esp_err_t wr = write_json_atomic(mp, r);
@@ -5062,7 +5079,8 @@ out:
     if (ret != ESP_OK) {
         /* leave the marker — next scan's residue cleanup removes all
          * <id>* files (manifest absent ⇒ incomplete) */
-        ESP_LOGE(TAG, "import: session %s failed", w->id);
+        (void)fail_step;
+        ESP_LOGE(TAG, "import: session %s failed at %s", w->id, fail_step);
     }
     return ret;
 }

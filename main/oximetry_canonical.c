@@ -1183,6 +1183,7 @@ static esp_err_t publish_format_a_package(convert_ctx_t *p,
         unlink(p->stage_track_tmp);
         return ESP_FAIL;
     }
+    if (pi_s16_path) unlink(pi_s16_path);
 
     cJSON *pointer = cJSON_CreateObject();
     if (!pointer) return ESP_ERR_NO_MEM;
@@ -1575,16 +1576,8 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
 
     if (ok && count > 0) {
         uint8_t trailer[OX_SOURCE_TRAILER];
-        memset(trailer, 0, sizeof(trailer));
-        trailer[OXYII_TRAILER_MAGIC_OFFSET + 0] = 0x48;
-        trailer[OXYII_TRAILER_MAGIC_OFFSET + 1] = 0x12;
-        trailer[OXYII_TRAILER_MAGIC_OFFSET + 2] = 0x5a;
-        trailer[OXYII_TRAILER_MAGIC_OFFSET + 3] = 0xda;
-        trailer[OXYII_TRAILER_COUNT_OFFSET + 0] = (uint8_t)(count & 0xFF);
-        trailer[OXYII_TRAILER_COUNT_OFFSET + 1] = (uint8_t)((count >> 8) & 0xFF);
-        trailer[OXYII_TRAILER_COUNT_OFFSET + 2] = (uint8_t)((count >> 16) & 0xFF);
-        trailer[OXYII_TRAILER_COUNT_OFFSET + 3] = (uint8_t)((count >> 24) & 0xFF);
-        trailer[OXYII_TRAILER_INTERVAL_OFFSET] = 1;
+        uint32_t wall_ts = oximetry_filename_wall_epoch_s(recording_id);
+        oxyii_trailer_build(trailer, wall_ts, count, 1u);
         if (fwrite(trailer, 1, sizeof(trailer), bin) != sizeof(trailer) ||
             fflush(bin) != 0 || fsync(fileno(bin)) != 0 ||
             fflush(pi_f) != 0)
@@ -1731,6 +1724,156 @@ esp_err_t oximetry_canonical_migrate_all_legacy(void)
     return ESP_OK;
 }
 
+static void repair_live_source_bin_trailer(const char *record_path,
+                                           const char *recording_id)
+{
+    uint32_t wall_ts = oximetry_filename_wall_epoch_s(recording_id);
+    if (!record_path || !recording_id || wall_ts == 0) return;
+
+    struct repair_paths {
+        char ptr[OXIMETRY_CANONICAL_MAX_PATH];
+        char src[OXIMETRY_CANONICAL_MAX_PATH];
+        char tmp[OXIMETRY_CANONICAL_MAX_PATH + 8];
+        char man[OXIMETRY_CANONICAL_MAX_PATH];
+        char pi[OXIMETRY_CANONICAL_MAX_PATH];
+        uint8_t io_buf[4096];
+    };
+    struct repair_paths *rp = heap_caps_malloc(sizeof(*rp), MALLOC_CAP_SPIRAM);
+    if (!rp) rp = malloc(sizeof(*rp));
+    if (!rp) return;
+
+    int gen = 1;
+    if (path_join2(rp->ptr, sizeof(rp->ptr), record_path, "recording.json")) {
+        cJSON *p = read_json_file(rp->ptr);
+        if (p) {
+            cJSON *ag = cJSON_GetObjectItemCaseSensitive(p, "active_generation");
+            if (cJSON_IsNumber(ag) && ag->valueint >= 1 && ag->valueint <= 64)
+                gen = ag->valueint;
+            cJSON_Delete(p);
+        }
+    }
+
+    /* Legacy live-PPG packages left a temporary pi.tmp alongside vitals.snt. */
+    if (snprintf(rp->pi, sizeof(rp->pi), "%s/%s/%d/data/pi.tmp",
+                 record_path, OX_GEN, gen) < (int)sizeof(rp->pi)) {
+        struct stat pst;
+        if (stat(rp->pi, &pst) == 0) unlink(rp->pi);
+    }
+
+    if (!path_join3(rp->src, sizeof(rp->src), record_path, "source", "source.bin") ||
+        snprintf(rp->tmp, sizeof(rp->tmp), "%s.tmp", rp->src) >= (int)sizeof(rp->tmp)) {
+        free(rp);
+        return;
+    }
+
+    struct stat st;
+    if (stat(rp->src, &st) != 0 ||
+        st.st_size < (off_t)(OX_SOURCE_HEADER + OX_SOURCE_TRAILER) ||
+        st.st_size > OXIMETRY_CANONICAL_MAX_SOURCE_BYTES) {
+        free(rp);
+        return;
+    }
+
+    FILE *in = fopen(rp->src, "rb");
+    if (!in) { free(rp); return; }
+
+    uint8_t trailer[OX_SOURCE_TRAILER];
+    oxyii_trailer_t tr;
+    off_t body_end = st.st_size - (off_t)OX_SOURCE_TRAILER;
+    bool need_repair = fseek(in, body_end, SEEK_SET) == 0 &&
+                       fread(trailer, 1, sizeof(trailer), in) == sizeof(trailer) &&
+                       oxyii_trailer_parse(trailer, sizeof(trailer), &tr) &&
+                       tr.start_wall_s == 0;
+    if (!need_repair) {
+        fclose(in);
+        free(rp);
+        return;
+    }
+
+    if (fseek(in, 0, SEEK_SET) != 0) {
+        fclose(in);
+        free(rp);
+        return;
+    }
+
+    FILE *out = fopen(rp->tmp, "wb");
+    if (!out) {
+        fclose(in);
+        free(rp);
+        return;
+    }
+
+    bool ok = true;
+    off_t rem = body_end;
+    while (rem > 0) {
+        size_t chunk = (rem > (off_t)sizeof(rp->io_buf)) ? sizeof(rp->io_buf) : (size_t)rem;
+        if (fread(rp->io_buf, 1, chunk, in) != chunk ||
+            fwrite(rp->io_buf, 1, chunk, out) != chunk) {
+            ok = false;
+            break;
+        }
+        rem -= (off_t)chunk;
+    }
+    fclose(in);
+
+    if (ok) {
+        trailer[OXYII_TRAILER_TIMESTAMP_OFFSET + 0] = (uint8_t)(wall_ts & 0xffu);
+        trailer[OXYII_TRAILER_TIMESTAMP_OFFSET + 1] = (uint8_t)((wall_ts >> 8) & 0xffu);
+        trailer[OXYII_TRAILER_TIMESTAMP_OFFSET + 2] = (uint8_t)((wall_ts >> 16) & 0xffu);
+        trailer[OXYII_TRAILER_TIMESTAMP_OFFSET + 3] = (uint8_t)((wall_ts >> 24) & 0xffu);
+        if (trailer[OXYII_TRAILER_INTERVAL_OFFSET + 1] == 0 &&
+            trailer[OXYII_TRAILER_INTERVAL_OFFSET + 2] == 0) {
+            trailer[OXYII_TRAILER_INTERVAL_OFFSET + 1] = 0x01;
+            trailer[OXYII_TRAILER_INTERVAL_OFFSET + 2] = 0x03;
+        }
+        if (fwrite(trailer, 1, sizeof(trailer), out) != sizeof(trailer) ||
+            fflush(out) != 0 || fsync(fileno(out)) != 0)
+            ok = false;
+    }
+    if (fclose(out) != 0) ok = false;
+
+    if (!ok) {
+        unlink(rp->tmp);
+        free(rp);
+        return;
+    }
+
+    unlink(rp->src);
+    if (rename(rp->tmp, rp->src) != 0) {
+        ESP_LOGW(TAG, "repair trailer rename failed %s: %s", rp->src, strerror(errno));
+        unlink(rp->tmp);
+        free(rp);
+        return;
+    }
+
+    uint32_t new_crc = 0;
+    uint64_t new_sz = 0;
+    if (file_crc_size(rp->src, &new_crc, &new_sz) &&
+        snprintf(rp->man, sizeof(rp->man), "%s/%s/%d/manifest.json",
+                 record_path, OX_GEN, gen) < (int)sizeof(rp->man)) {
+        cJSON *man = read_json_file(rp->man);
+        if (man) {
+            cJSON *sources = cJSON_GetObjectItemCaseSensitive(man, "source");
+            cJSON *src0 = sources ? cJSON_GetArrayItem(sources, 0) : NULL;
+            if (cJSON_IsObject(src0)) {
+                cJSON *crc_item = cJSON_CreateNumber((double)new_crc);
+                if (crc_item) {
+                    if (cJSON_GetObjectItemCaseSensitive(src0, "crc32"))
+                        cJSON_ReplaceItemInObjectCaseSensitive(src0, "crc32", crc_item);
+                    else
+                        cJSON_AddItemToObject(src0, "crc32", crc_item);
+                }
+                write_json_atomic(rp->man, man);
+            }
+            cJSON_Delete(man);
+        }
+    }
+
+    ESP_LOGI(TAG, "repaired zero trailer timestamp in %s (ts=%lu)",
+             recording_id, (unsigned long)wall_ts);
+    free(rp);
+}
+
 esp_err_t oximetry_canonical_reconcile(void)
 {
     if (oximetry_canonical_ensure_dirs() != ESP_OK) return ESP_ERR_INVALID_STATE;
@@ -1786,6 +1929,8 @@ esp_err_t oximetry_canonical_reconcile(void)
             if (!path_join2(record_path, sizeof(record_path), day_path, re->d_name)) continue;
             if (!recording_ready_at(record_path))
                 ESP_LOGW(TAG, "recording is not ready: %s", record_path);
+            else
+                repair_live_source_bin_trailer(record_path, re->d_name);
             vTaskDelay(1);
         }
         closedir(records);

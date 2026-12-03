@@ -38,6 +38,10 @@ int64_t oximetry_civil_epoch_ms(int year, int mon, int day, int hour, int min, i
 /* A recording name that starts YYYYMMDDhhmmss -> UTC epoch ms, or 0. */
 int64_t oximetry_filename_epoch_ms(const char *name);
 
+/* A recording name that starts YYYYMMDDhhmmss -> civil wall-clock epoch
+ * seconds (timezone-independent, matching the Format-A trailer), or 0. */
+uint32_t oximetry_filename_wall_epoch_s(const char *name);
+
 #ifdef __cplusplus
 }
 #endif

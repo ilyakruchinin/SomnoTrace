@@ -248,6 +248,7 @@ static bool s_ring_present = false;
 static TickType_t s_served_at;
 static int s_pull_fail_count = 0;   /* consecutive failed pulls in this presence */
 static int s_connect_fail_count = 0; /* consecutive connect failures in this presence */
+static int s_absent_scans = 0;       /* consecutive missed scans before declaring ring gone */
 #define OX_PULL_MAX_FAST_RETRIES 3  /* quick retries before applying curfew */
 #define OX_CONNECT_MAX_RETRIES 3   /* connect failures before cooldown curfew */
 
@@ -1397,6 +1398,7 @@ static void pair_task(void *arg)
     s_synced_this_idle = false;
     s_pull_fail_count = 0;
     s_connect_fail_count = 0;
+    s_absent_scans = 0;
 
     do_disconnect();
     set_state(OX_STATUS_PAIRED);
@@ -2024,8 +2026,6 @@ static void pull_task(void *arg)
                 ESP_LOGD(TAG, "paired ring (%s / '%s') not in %d scan result(s) — ignoring other device(s)",
                          s_paired_addr, s_ble_name, s_scan_count);
             }
-            if (s_ring_present)
-                ESP_LOGI(TAG, "ring gone — next appearance is a new sync window");
             if (s_probe_mode == OX_PROBE_LIVE_PPG && s_live_rec.resumable &&
                 (xTaskGetTickCount() - s_live_rec.last_sample_tick) >= pdMS_TO_TICKS(LEGACY_LIVE_RESUME_WINDOW_MS)) {
                 ESP_LOGI(TAG, "live PPG: ring absent past resume window (%ds) — finalizing %s",
@@ -2033,15 +2033,20 @@ static void pull_task(void *arg)
                 legacy_live_finalize_fallback(&s_live_rec);
                 legacy_live_reset(&s_live_rec);
             }
-            s_ring_present = false;
-            if (s_presence_served)
-                s_presence_served = false;
-            s_synced_this_idle = false;
-            s_pull_fail_count = 0;
-            s_connect_fail_count = 0;
+            if (++s_absent_scans >= 3) {
+                if (s_ring_present)
+                    ESP_LOGI(TAG, "ring gone — next appearance is a new sync window");
+                s_ring_present = false;
+                if (s_presence_served)
+                    s_presence_served = false;
+                s_synced_this_idle = false;
+                s_pull_fail_count = 0;
+                s_connect_fail_count = 0;
+            }
             xSemaphoreGive(s_ops_mtx);
             continue;
         }
+        s_absent_scans = 0;
 
         char cand_addr[18];
         addr_to_str(&s_scan[idx].addr, cand_addr, sizeof(cand_addr));

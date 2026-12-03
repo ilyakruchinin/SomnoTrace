@@ -222,10 +222,100 @@ static void test_writer_reader_append_replace_and_torn_tail(void)
     unlink(path);
 }
 
+static void test_large_multi_member_stream(void)
+{
+    const char *path = "/tmp/snt4_test_large_multi.snt";
+    unlink(path);
+
+    snt4_writer_t *w = snt4_writer_open(path, false);
+    CHECK(w != NULL, "large writer open");
+    const char *schema =
+        "{\"stream_type\":\"ox.vitals\",\"source\":\"wellue_oxyii\","
+        "\"kind\":\"periodic\",\"period_us\":[1000000,1],\"default_encoding\":1,"
+        "\"channels\":[{\"name\":\"spo2\",\"unit\":\"%\",\"dtype\":\"i16\",\"scale\":0.01},"
+        "{\"name\":\"pulse\",\"unit\":\"bpm\",\"dtype\":\"i16\",\"scale\":0.01}]}";
+    CHECK(snt4_writer_write_schema(w, 1u, 0u, schema) == 0, "large write schema");
+
+    static int16_t spo2[2048];
+    static int16_t pulse[2048];
+    snt4_channel_desc_t chs[2] = {
+        { .name = "spo2", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+        { .name = "pulse", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 },
+    };
+    const int n_blocks = 12;
+    uint32_t rng = 0x12345678u;
+    for (int b = 0; b < n_blocks; b++) {
+        for (int i = 0; i < 2048; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            spo2[i] = (int16_t)(9000 + (rng >> 22));
+            rng = rng * 1664525u + 1013904223u;
+            pulse[i] = (int16_t)(5000 + (rng >> 20));
+        }
+        const void *ptrs[2] = { spo2, pulse };
+        CHECK(snt4_writer_write_block(w, 1u, 1796303534000000LL + (int64_t)b * 2048000000LL,
+                                      2048000000ULL, 2048u, 0u,
+                                      SNT4_ENC_PLANAR_DELTA_VARINT, chs, ptrs, 2) == 0,
+              "large write block");
+    }
+    CHECK(snt4_writer_write_summary(w, "{\"sample_count\":24576}") == 0, "large write summary");
+    CHECK(snt4_writer_close(w) == 0, "large writer close");
+
+    FILE *cf = fopen(path, "rb");
+    CHECK(cf != NULL, "stat large file");
+    fseek(cf, 0, SEEK_END);
+    long good_sz = ftell(cf);
+    fclose(cf);
+    CHECK(good_sz > 10000, "multi-member file exceeds 4KB read buffer");
+
+    FILE *af = fopen(path, "ab");
+    const uint8_t garbage[11] = { 0x1F, 0x8B, 0x08, 0x00, 9, 8, 7, 6, 5, 4, 3 };
+    fwrite(garbage, 1, sizeof(garbage), af);
+    fclose(af);
+
+    uint64_t trimmed = 0;
+    CHECK(snt4_truncate_torn_tail(path, &trimmed) == 0, "large truncate torn tail");
+    CHECK(trimmed == sizeof(garbage), "large exact torn tail trimmed");
+
+    snt4_reader_t *r = snt4_reader_open(path);
+    CHECK(r != NULL, "large reader open");
+    snt4_record_t rec;
+    snt4_iter_status_t st;
+    int blocks = 0;
+    uint32_t total_samples = 0;
+    static int16_t dec_spo2[2048];
+    static int16_t dec_pulse[2048];
+    const char *want[2] = { "spo2", "pulse" };
+    void *out_ptrs[2] = { dec_spo2, dec_pulse };
+    uint32_t verify_rng = 0x12345678u;
+    while ((st = snt4_reader_next(r, &rec)) > 0) {
+        if (st == SNT4_ITER_DATA_BLOCK) {
+            CHECK(snt4_reader_decode_channels(&rec, want, out_ptrs, 2) == 0,
+                  "large decode block");
+            int16_t exp_sp0 = 0, exp_pu1 = 0;
+            for (int i = 0; i < 2048; i++) {
+                verify_rng = verify_rng * 1664525u + 1013904223u;
+                if (i == 0) exp_sp0 = (int16_t)(9000 + (verify_rng >> 22));
+                verify_rng = verify_rng * 1664525u + 1013904223u;
+                if (i == 1) exp_pu1 = (int16_t)(5000 + (verify_rng >> 20));
+            }
+            CHECK(dec_spo2[0] == exp_sp0, "large spo2[0]");
+            CHECK(dec_pulse[1] == exp_pu1, "large pulse[1]");
+            blocks++;
+            total_samples += rec.block.n_samples;
+        }
+    }
+    CHECK(st == SNT4_ITER_EOF && !snt4_reader_had_error(r), "large clean EOF");
+    CHECK(blocks == n_blocks && total_samples == (uint32_t)n_blocks * 2048u,
+          "large expected sample count");
+    snt4_reader_close(r);
+    unlink(path);
+}
+
 int main(void)
 {
     test_plane_roundtrip_all_codecs();
     test_writer_reader_append_replace_and_torn_tail();
+    test_large_multi_member_stream();
     printf("snt4_test: %d failure(s)\n", g_fails);
     return g_fails ? 1 : 0;
 }

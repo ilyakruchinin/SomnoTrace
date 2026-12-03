@@ -225,6 +225,9 @@ struct snt4_gz_stream {
     uint8_t     in_buf[GZ_IN_BUF_CAP];
     size_t      in_pos;
     size_t      in_len;
+    uint8_t     pb_buf[8];
+    size_t      pb_pos;
+    size_t      pb_len;
     bool        file_eof;
     uint64_t    in_file_pos;      /* total bytes read from file into in_buf */
     uint64_t    last_good_offset; /* end of last CRC+ISIZE verified member  */
@@ -247,7 +250,22 @@ struct snt4_gz_stream {
 
 static uint64_t gz_cursor(const snt4_gz_stream_t *gz)
 {
-    return gz->in_file_pos - (uint64_t)(gz->in_len - gz->in_pos);
+    return gz->in_file_pos
+         - (uint64_t)(gz->in_len - gz->in_pos)
+         - (uint64_t)(gz->pb_len - gz->pb_pos);
+}
+
+static void gz_reclaim_bitbuf_bytes(snt4_gz_stream_t *gz, uint64_t bit_buf, uint32_t num_bits)
+{
+    uint32_t pad_bits = num_bits & 7u;
+    uint32_t extra = num_bits >> 3;
+    if (extra > sizeof(gz->pb_buf)) extra = sizeof(gz->pb_buf);
+    uint64_t rem = bit_buf >> pad_bits;
+    gz->pb_pos = 0;
+    gz->pb_len = 0;
+    for (uint32_t i = 0; i < extra; i++) {
+        gz->pb_buf[gz->pb_len++] = (uint8_t)((rem >> (8u * i)) & 0xFFu);
+    }
 }
 
 static bool gz_fill(snt4_gz_stream_t *gz)
@@ -267,6 +285,10 @@ static bool gz_fill(snt4_gz_stream_t *gz)
 
 static int gz_read_byte(snt4_gz_stream_t *gz, uint8_t *b)
 {
+    if (gz->pb_pos < gz->pb_len) {
+        *b = gz->pb_buf[gz->pb_pos++];
+        return 1;
+    }
     if (!gz_fill(gz)) return gz->had_error ? -1 : 0; /* 0 = EOF */
     *b = gz->in_buf[gz->in_pos++];
     return 1;
@@ -359,10 +381,12 @@ static int gz_step(snt4_gz_stream_t *gz)
 
     if (gz->st == GZ_ST_INFLATE) {
         if (gz->dict_avail > 0) return 1;
-        if (!gz_fill(gz)) {
-            gz->st = GZ_ST_ERR;
-            gz->had_error = true;
-            return -1;
+        if (gz->in_pos >= gz->in_len && !gz->file_eof) {
+            gz_fill(gz);
+            if (gz->had_error) {
+                gz->st = GZ_ST_ERR;
+                return -1;
+            }
         }
         size_t in_avail = gz->in_len - gz->in_pos;
         size_t space = GZ_DICT_SIZE - gz->dict_write;
@@ -387,7 +411,8 @@ static int gz_step(snt4_gz_stream_t *gz)
             gz->st = GZ_ST_TRAILER;
             return 1;
         }
-        if (zrc != Z_OK && zrc != Z_BUF_ERROR) {
+        if ((zrc != Z_OK && zrc != Z_BUF_ERROR) ||
+            (in_avail == 0 && out_prod == 0)) {
             gz->st = GZ_ST_ERR;
             gz->had_error = true;
             return -1;
@@ -396,7 +421,7 @@ static int gz_step(snt4_gz_stream_t *gz)
 #else
         size_t in_bytes = in_avail;
         size_t out_bytes = space;
-        uint32_t flags = TINFL_FLAG_HAS_MORE_INPUT;
+        uint32_t flags = gz->file_eof ? 0u : TINFL_FLAG_HAS_MORE_INPUT;
         tinfl_status status = tinfl_decompress(
             &gz->inf,
             (const mz_uint8 *)(gz->in_buf + gz->in_pos), &in_bytes,
@@ -411,10 +436,16 @@ static int gz_step(snt4_gz_stream_t *gz)
             gz->dict_write = (gz->dict_write + out_bytes) & (GZ_DICT_SIZE - 1u);
         }
         if (status == TINFL_STATUS_DONE) {
+            /* tinfl prefetches lookahead bytes into m_bit_buf; restore whole
+             * unconsumed bytes so GZ_ST_TRAILER reads the 8-byte gzip footer. */
+            gz_reclaim_bitbuf_bytes(gz, (uint64_t)gz->inf.m_bit_buf,
+                                    (uint32_t)gz->inf.m_num_bits);
             gz->st = GZ_ST_TRAILER;
             return 1;
         }
-        if (status < 0) {
+        if (status < 0 ||
+            (status == TINFL_STATUS_NEEDS_MORE_INPUT &&
+             in_bytes == 0 && out_bytes == 0 && gz->file_eof)) {
             gz->st = GZ_ST_ERR;
             gz->had_error = true;
             return -1;

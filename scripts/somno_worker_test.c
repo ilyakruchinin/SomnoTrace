@@ -667,6 +667,26 @@ static void test_snt4_scoring(void)
     assert(!snt4_reader_had_error(r) && got_schema && got_block && got_meta);
     snt4_reader_close(r);
 
+    /* Unverified SNTv4 INSUFFICIENT stub (reserved0[0] == 0) must be treated
+     * as stale so reconcile re-scores it; confirmed mark_unscorable() stubs
+     * set reserved0[0] == 1 and stay fresh. */
+    somno_sst_header_t stub = {0};
+    stub.magic = SOMNO_SST_MAGIC;
+    stub.version = SOMNO_SST_VERSION;
+    stub.flags = SOMNO_SST_FLAG_INSUFFICIENT;
+    stub.source_type = SOMNO_SST_SOURCE_AS11;
+    strlcpy((char *)stub.model_semver, somno_ml_model_semver(), sizeof(stub.model_semver));
+    assert(write_sst(sst, &stub, NULL, NULL) == 0);
+    struct utimbuf old_ts = { time(NULL) - 3600, time(NULL) - 3600 };
+    char host_ov[600];
+    host_path(ov, host_ov, sizeof(host_ov));
+    assert(utime(host_ov, &old_ts) == 0);
+    assert(!sst_fresh(sst, ov));
+
+    assert(mark_unscorable(sst, SOMNO_SST_SOURCE_AS11, "test_stub") == 0);
+    assert(utime(host_ov, &old_ts) == 0);
+    assert(sst_fresh(sst, ov));
+
     host_root[0] = '\0';
     rm_tree(root);
 }
