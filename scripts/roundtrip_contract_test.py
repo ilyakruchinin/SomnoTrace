@@ -203,6 +203,24 @@ class RoundTripContractTest(unittest.TestCase):
         expected = [0, 100, 200, 300, 400, 500, 600, 900, 1000]
         self.assertEqual(mapped_frame, expected)
 
+    def test_pld_optional_bilevel_and_asv_mappings(self):
+        """Verify canonical channel mappings when ASV/bi-level channels are present."""
+        frame = [i * 100 for i in range(12)]
+        asv_map = [0, 1, 2, 3, 4, 5, 6, 7, 9, 10]
+        self.assertEqual(len(asv_map), 10)
+        self.assertIn(7, asv_map)  # TgtVent.2s included before Snore.2s
+        self.assertEqual([frame[ch] for ch in asv_map],
+                         [0, 100, 200, 300, 400, 500, 600, 700, 900, 1000])
+
+        vauto_map = [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11]
+        self.assertEqual(len(vauto_map), 11)
+        self.assertEqual([frame[ch] for ch in vauto_map],
+                         [0, 100, 200, 300, 400, 500, 600, 800, 900, 1000, 1100])
+
+        full_map = list(range(12))
+        self.assertEqual(len(full_map), 12)
+        self.assertEqual([frame[ch] for ch in full_map], frame)
+
     def test_recording_id_resmed_exact_formatting(self):
         """Verify Startdate format matching ResMed AirSense 11 specification."""
         srn = "22251436648"

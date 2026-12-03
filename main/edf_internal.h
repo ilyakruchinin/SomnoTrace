@@ -82,6 +82,7 @@ esp_err_t edf_generate_identification_files(const char *edf_dir,
                                             const char *ident_json_path);
 
 /* Waveform Exporter (edf_waveform.c) */
+uint32_t snt_available_samples(FILE *f, int channels_in_file);
 esp_err_t edf_convert_snt_to_edf(const char *snt_path, const char *edf_path,
                                  const char *patient_id, const char *recording_id,
                                  const char *start_date, const char *start_time,

@@ -2053,6 +2053,52 @@ static int apply_as11_native_settings(int16_t *values, const cJSON *settings)
     return omitted;
 }
 
+/* Variant-specific STR mode-setting blocks: prune blocks unpopulated across
+ * all records, and mirror ASV/ASVAuto EPAP into S.VA.MinEPAP when VAuto
+ * columns remain in multi-mode or Airbreak-unlocked histories (issue #365). */
+static void str_select_active_signals(str_day_record_t *records, int n_records,
+                                      int family, bool include_sig[STR_DATA_COUNT])
+{
+    static const struct { int start; int end; } mode_blocks[] = {
+        {  8, 10 }, /* AutoSet (S.A.* / S.AS.*) */
+        { 11, 13 }, /* AutoSetForHer (S.AFH.*) */
+        { 14, 21 }, /* VAuto (S.VA.*) */
+        { 22, 32 }, /* Spont (S.S.* / S.BL.*) */
+        { 33, 42 }, /* ST (S.ST.*) */
+        { 43, 49 }, /* Timed (S.T.*) */
+        { 50, 53 }, /* ASV (S.AV.*) */
+        { 54, 58 }, /* ASVAuto (S.AA.*) */
+    };
+
+    for (int i = 0; i < STR_DATA_COUNT; i++) include_sig[i] = true;
+
+    for (size_t b = 0; b < sizeof(mode_blocks) / sizeof(mode_blocks[0]); b++) {
+        bool any = false;
+        for (int r = 0; r < n_records && !any; r++) {
+            for (int i = mode_blocks[b].start; i <= mode_blocks[b].end; i++) {
+                if (records[r].values[i] != -1) { any = true; break; }
+            }
+        }
+        if (!any) {
+            for (int i = mode_blocks[b].start; i <= mode_blocks[b].end; i++)
+                include_sig[i] = false;
+        }
+    }
+
+    if (include_sig[16]) {
+        for (int r = 0; r < n_records; r++) {
+            int16_t mode = records[r].values[5];
+            bool is_asvauto = (family == SETTINGS_FAMILY_AS10) ? (mode == 8) : (mode == 7);
+            bool is_asv     = (family == SETTINGS_FAMILY_AS10) ? (mode == 7) : (mode == 6);
+            if (is_asvauto && records[r].values[56] >= 0) {
+                records[r].values[16] = records[r].values[56];
+            } else if (is_asv && records[r].values[51] >= 0) {
+                records[r].values[16] = records[r].values[51];
+            }
+        }
+    }
+}
+
 /* Generate multi-record STR.edf from per-day summary spool files.
  * Scans .somnotrace/sessions/summaries/ for *.spool files, parses each into a
  * daily STR record, and writes them all into a single STR.edf at
@@ -2450,6 +2496,26 @@ esp_err_t edf_generate_str_edf(const char *sdcard_dir,
             str_sigs[g_as10_setting_fields[i].str_index].label = g_as10_setting_fields[i].label;
     }
 
+    bool include_sig[STR_DATA_COUNT];
+    str_select_active_signals(records, n_records, family, include_sig);
+
+    uint8_t active_idx[STR_DATA_COUNT];
+    int n_active = 0;
+    int expected_rec_samples = 0;
+    for (int i = 0; i < STR_DATA_COUNT; i++) {
+        if (!include_sig[i]) continue;
+        active_idx[n_active] = (uint8_t)i;
+        str_sigs[n_active] = str_sigs[i];
+        expected_rec_samples += str_sigs[n_active].samples_per_record;
+        n_active++;
+    }
+    if (n_active <= 0 || expected_rec_samples <= 0 || expected_rec_samples > 171) {
+        ESP_LOGE(TAG, "STR.edf: invalid active signal layout (n=%d samples=%d)",
+                 n_active, expected_rec_samples);
+        free(records); free(ctx); free(str_sigs);
+        return ESP_FAIL;
+    }
+
     /* Create STR.edf at SDCARD root */
     char path[300];
     snprintf(path, sizeof(path), "%s/STR.edf", sdcard_dir);
@@ -2520,7 +2586,7 @@ esp_err_t edf_generate_str_edf(const char *sdcard_dir,
                                         str_date, str_start_time,
                                         calendar_days,
                                         "86400.00",
-                                        "EDF", str_sigs, STR_DATA_COUNT);
+                                        "EDF", str_sigs, n_active);
     if (header_bytes < 0) {
         ESP_LOGE(TAG, "STR.edf: edf_write_header failed");
         edf_discard_atomic_file(edf, tmp_path);
@@ -2528,8 +2594,7 @@ esp_err_t edf_generate_str_edf(const char *sdcard_dir,
         return ESP_FAIL;
     }
 
-    /* Write one data record per day.
-     * Each record: 171 data int16 + 1 CRC int16 = 344 bytes. */
+    /* Write one data record per day. */
     int record_index = 0;
     for (int r = 0; r < calendar_days; r++) {
         str_day_record_t empty;
@@ -2544,27 +2609,31 @@ esp_err_t edf_generate_str_edf(const char *sdcard_dir,
         }
         int16_t rec_buf[171];
         int rec_pos = 0;
-        for (int i = 0; i < STR_DATA_COUNT; i++) {
-            int spr = g_str_signals[i].samples_per_record;
-            rec_buf[rec_pos++] = record->values[i];
+        for (int i = 0; i < n_active; i++) {
+            int orig_idx = active_idx[i];
+            int spr = str_sigs[i].samples_per_record;
+            rec_buf[rec_pos++] = record->values[orig_idx];
             for (int s = 1; s < spr; s++) {
-                if (i == 1 && s - 1 < 20)
+                if (orig_idx == 1 && s - 1 < 20)
                     rec_buf[rec_pos++] = record->mask_on_extra[s - 1];
-                else if (i == 2 && s - 1 < 20)
+                else if (orig_idx == 2 && s - 1 < 20)
                     rec_buf[rec_pos++] = record->mask_off_extra[s - 1];
                 else
                     rec_buf[rec_pos++] = -1;
             }
         }
-        if (rec_pos != 171) {
-            ESP_LOGE(TAG, "STR.edf: internal error: rec_pos=%d != 171", rec_pos);
+        if (rec_pos != expected_rec_samples) {
+            ESP_LOGE(TAG, "STR.edf: internal error: rec_pos=%d != %d",
+                     rec_pos, expected_rec_samples);
             edf_discard_atomic_file(edf, tmp_path);
             free(records); free(ctx); free(str_sigs);
             return ESP_FAIL;
         }
 
-        uint16_t crc = edf_crc16_ccitt((uint8_t *)rec_buf, 171 * sizeof(int16_t));
-        if (!edf_write_all(edf, rec_buf, 171 * sizeof(int16_t))) {
+        uint16_t crc = edf_crc16_ccitt((uint8_t *)rec_buf,
+                                       (size_t)expected_rec_samples * sizeof(int16_t));
+        if (!edf_write_all(edf, rec_buf,
+                           (size_t)expected_rec_samples * sizeof(int16_t))) {
             ESP_LOGE(TAG, "STR.edf: write failed at record %d", r);
             edf_discard_atomic_file(edf, tmp_path);
             free(records); free(ctx); free(str_sigs);

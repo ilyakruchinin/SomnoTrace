@@ -164,9 +164,77 @@ static const edf_signal_def_t g_pld_signals[EDF_PLD_SIGNAL_COUNT] = {
       .invalid_passthrough = true },
 };
 
-/* PLD channel mapping: maps 9 EDF channels from 12 raw SNT channels */
+/* PLD channel mapping: maps 9 baseline EDF channels from 12 raw SNT channels */
 static const int g_pld_ch_map[EDF_PLD_SIGNAL_COUNT] = {
     0, 1, 2, 3, 4, 5, 6, 9, 10
+};
+
+/* Full 12-channel PLD dictionary indexed by raw _pld.snt channel order:
+ *   0=MaskPress, 1=Press, 2=EprPress, 3=Leak, 4=RespRate, 5=TidVol,
+ *   6=MinVent, 7=TgtVent (VID 12 ASV/ASVAuto), 8=IERatio (VID 7/10),
+ *   9=Snore, 10=FlowLim, 11=Ti (VID 7/10).
+ * Used when dynamically including populated bi-level/ASV channels in PLD.edf. */
+static const edf_signal_def_t g_pld_all_signals[EDF_PLD_RAW_CHANNELS] = {
+    { .label = "MaskPress.2s", .transducer = "",
+      .unit = "cmH2O", .phys_min = 0.0, .phys_max = 40.0,
+      .dig_min = 0, .dig_max = 2000,
+      .prefilter = "", .samples_per_record = 30,
+      .invalid_passthrough = false },
+    { .label = "Press.2s", .transducer = "",
+      .unit = "cmH2O", .phys_min = 0.0, .phys_max = 50.0,
+      .dig_min = 0, .dig_max = 2500,
+      .prefilter = "", .samples_per_record = 30,
+      .invalid_passthrough = false },
+    { .label = "EprPress.2s", .transducer = "",
+      .unit = "cmH2O", .phys_min = 0.0, .phys_max = 30.0,
+      .dig_min = 0, .dig_max = 1500,
+      .prefilter = "", .samples_per_record = 30,
+      .invalid_passthrough = false },
+    { .label = "Leak.2s", .transducer = "",
+      .unit = "L/s", .phys_min = 0.0, .phys_max = 2.0,
+      .dig_min = 0, .dig_max = 100,
+      .prefilter = "", .samples_per_record = 30,
+      .invalid_passthrough = false },
+    { .label = "RespRate.2s", .transducer = "",
+      .unit = "bpm", .phys_min = 0.0, .phys_max = 90.0,
+      .dig_min = 0, .dig_max = 450,
+      .prefilter = "", .samples_per_record = 30,
+      .invalid_passthrough = false },
+    { .label = "TidVol.2s", .transducer = "",
+      .unit = "L", .phys_min = 0.0, .phys_max = 4.0,
+      .dig_min = 0, .dig_max = 200,
+      .prefilter = "", .samples_per_record = 30,
+      .invalid_passthrough = false },
+    { .label = "MinVent.2s", .transducer = "",
+      .unit = "L/min", .phys_min = 0.0, .phys_max = 30.0,
+      .dig_min = 0, .dig_max = 240,
+      .prefilter = "", .samples_per_record = 30,
+      .invalid_passthrough = false },
+    { .label = "TgtVent.2s", .transducer = "",
+      .unit = "L/min", .phys_min = 0.0, .phys_max = 30.0,
+      .dig_min = 0, .dig_max = 240,
+      .prefilter = "", .samples_per_record = 30,
+      .invalid_passthrough = false },
+    { .label = "IERatio.2s", .transducer = "",
+      .unit = "%", .phys_min = 0.0, .phys_max = 400.0,
+      .dig_min = 0, .dig_max = 400,
+      .prefilter = "", .samples_per_record = 30,
+      .invalid_passthrough = false },
+    { .label = "Snore.2s", .transducer = "",
+      .unit = "", .phys_min = 0.0, .phys_max = 5.0,
+      .dig_min = 0, .dig_max = 250,
+      .prefilter = "", .samples_per_record = 30,
+      .invalid_passthrough = true, .clamp_valid = true },
+    { .label = "FlowLim.2s", .transducer = "",
+      .unit = "", .phys_min = 0.0, .phys_max = 1.0,
+      .dig_min = 0, .dig_max = 100,
+      .prefilter = "", .samples_per_record = 30,
+      .invalid_passthrough = true },
+    { .label = "Ti.2s", .transducer = "",
+      .unit = "seconds", .phys_min = 0.0, .phys_max = 10.0,
+      .dig_min = 0, .dig_max = 500,
+      .prefilter = "", .samples_per_record = 30,
+      .invalid_passthrough = false },
 };
 
 /* ── EVE/CSL Annotation Signal ─────────────────────────────────────── */

@@ -27,7 +27,7 @@ static const char *TAG = "edf_wav";
 
 /* ── SNT Reading Helpers ────────────────────────────────────────────── */
 
-static uint32_t snt_available_samples(FILE *f, int channels_in_file)
+uint32_t snt_available_samples(FILE *f, int channels_in_file)
 {
     if (!f || channels_in_file <= 0) return UINT32_MAX;
 

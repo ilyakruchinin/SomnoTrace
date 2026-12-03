@@ -32,6 +32,117 @@
 
 static const char *TAG = "edf_gen";
 
+static bool pld_sample_is_nonzero(int16_t stored, int16_t snt_missing,
+                                  const edf_signal_def_t *sig)
+{
+    if (stored == snt_missing) return false;
+    double phys = stored / 100.0;
+    double pspan = sig->phys_max - sig->phys_min;
+    double dspan = (double)sig->dig_max - (double)sig->dig_min;
+    double k = (pspan != 0.0) ? (dspan / pspan) : 0.0;
+    double dig = (double)sig->dig_min + (phys - sig->phys_min) * k;
+    int idig = (int)(dig < 0 ? dig - 0.5 : dig + 0.5);
+    idig = clamp_i16(idig, (int16_t)sig->dig_min, (int16_t)sig->dig_max);
+    return idig > sig->dig_min;
+}
+
+static __attribute__((noinline)) void
+pld_detect_optional_channels(const char *snt_path, int skip_samples,
+                             int max_samples, bool *has_tgt,
+                             bool *has_ie, bool *has_ti)
+{
+    *has_tgt = false;
+    *has_ie = false;
+    *has_ti = false;
+
+    FILE *f = fopen(snt_path, "rb");
+    if (!f) return;
+
+    snt_header_t hdr;
+    if (snt_read_header(f, &hdr) != 0 || hdr.n_channels != EDF_PLD_RAW_CHANNELS) {
+        fclose(f);
+        return;
+    }
+
+    uint32_t avail = snt_available_samples(f, hdr.n_channels);
+    uint32_t total = (avail < hdr.sample_count) ? avail : hdr.sample_count;
+    uint32_t skip = (skip_samples > 0) ? (uint32_t)skip_samples : 0;
+    if (skip > total) skip = total;
+    uint32_t rem = total - skip;
+    if (max_samples > 0 && (uint32_t)max_samples < rem) {
+        rem = (uint32_t)max_samples;
+    }
+    uint32_t spr = (hdr.sample_hz_x10 > 0)
+                 ? (uint32_t)((hdr.sample_hz_x10 * 60) / 10) : 30;
+    uint32_t scan = (spr > 0) ? (rem / spr) * spr : 0;
+    if (scan == 0) {
+        fclose(f);
+        return;
+    }
+
+    long skip_bytes = (long)skip * EDF_PLD_RAW_CHANNELS * (long)sizeof(int16_t);
+    if (fseek(f, (long)sizeof(snt_header_t) + skip_bytes, SEEK_SET) != 0) {
+        fclose(f);
+        return;
+    }
+
+    int16_t snt_missing = snt_missing_for(hdr.version);
+    int16_t chunk[EDF_PLD_RAW_CHANNELS * 32];
+    while (scan > 0 && !(*has_tgt && *has_ie && *has_ti)) {
+        uint32_t n = scan > 32 ? 32 : scan;
+        size_t want = (size_t)n * EDF_PLD_RAW_CHANNELS;
+        size_t got = fread(chunk, sizeof(int16_t), want, f);
+        uint32_t frames = (uint32_t)(got / EDF_PLD_RAW_CHANNELS);
+        if (frames == 0) break;
+        for (uint32_t i = 0; i < frames; i++) {
+            const int16_t *fr = &chunk[i * EDF_PLD_RAW_CHANNELS];
+            if (!*has_tgt && pld_sample_is_nonzero(fr[7], snt_missing, &g_pld_all_signals[7]))
+                *has_tgt = true;
+            if (!*has_ie && pld_sample_is_nonzero(fr[8], snt_missing, &g_pld_all_signals[8]))
+                *has_ie = true;
+            if (!*has_ti && pld_sample_is_nonzero(fr[11], snt_missing, &g_pld_all_signals[11]))
+                *has_ti = true;
+            if (*has_tgt && *has_ie && *has_ti) break;
+        }
+        scan -= frames;
+    }
+    fclose(f);
+}
+
+static __attribute__((noinline)) esp_err_t
+generate_pld_edf(const char *session_dir, const char *session_id,
+                 const char *day_dir, const char *maskon_ts_prefix,
+                 const char *patient_id, const char *maskon_recording_id,
+                 const char *maskon_date, const char *maskon_time,
+                 int skip_records, int max_records)
+{
+    char snt_path[300], edf_path[350];
+    snprintf(snt_path, sizeof(snt_path), "%s/%s_pld.snt", session_dir, session_id);
+    snprintf(edf_path, sizeof(edf_path), "%s/%s_PLD.edf", day_dir, maskon_ts_prefix);
+
+    bool has_tgt = false, has_ie = false, has_ti = false;
+    pld_detect_optional_channels(snt_path, skip_records, max_records,
+                                 &has_tgt, &has_ie, &has_ti);
+
+    edf_signal_def_t pld_sigs[EDF_PLD_RAW_CHANNELS];
+    int pld_ch_map[EDF_PLD_RAW_CHANNELS];
+    int n_pld_sigs = 0;
+
+    for (int ch = 0; ch < EDF_PLD_RAW_CHANNELS; ch++) {
+        if (ch == 7 && !has_tgt) continue;
+        if (ch == 8 && !has_ie) continue;
+        if (ch == 11 && !has_ti) continue;
+        pld_sigs[n_pld_sigs] = g_pld_all_signals[ch];
+        pld_ch_map[n_pld_sigs] = ch;
+        n_pld_sigs++;
+    }
+
+    return edf_convert_snt_to_edf(snt_path, edf_path, patient_id,
+                                  maskon_recording_id, maskon_date, maskon_time,
+                                  pld_sigs, n_pld_sigs, "60.00", pld_ch_map,
+                                  skip_records, max_records, NULL);
+}
+
 static void format_recording_id_from_ident(char *out, size_t out_len,
                                            int64_t epoch_ms,
                                            const cJSON *ident)
@@ -1173,59 +1284,11 @@ esp_err_t edf_gen_generate_ex(const char *out_root,
          * limitation and cannot be fixed by firmware changes.
          * See spec/archive/edf-as11-comparison-20260629.md §3.6. */
         if (emit_pld) {
-            char snt_path[300], edf_path[350];
-            snprintf(snt_path, sizeof(snt_path), "%s/%s_pld.snt", session_dir, session_id);
-            snprintf(edf_path, sizeof(edf_path), "%s/%s_PLD.edf", day_dir, maskon_ts_prefix);
-
-            static const edf_signal_def_t pld_sigs[] = {
-                { .label = "MaskPress.2s", .transducer = "",
-                  .unit = "cmH2O", .phys_min = 0.0, .phys_max = 40.0,
-                  .dig_min = 0, .dig_max = 2000,
-                  .prefilter = "", .samples_per_record = 30 },
-                { .label = "Press.2s", .transducer = "",
-                  .unit = "cmH2O", .phys_min = 0.0, .phys_max = 50.0,
-                  .dig_min = 0, .dig_max = 2500,
-                  .prefilter = "", .samples_per_record = 30 },
-                { .label = "EprPress.2s", .transducer = "",
-                  .unit = "cmH2O", .phys_min = 0.0, .phys_max = 30.0,
-                  .dig_min = 0, .dig_max = 1500,
-                  .prefilter = "", .samples_per_record = 30 },
-                { .label = "Leak.2s", .transducer = "",
-                  .unit = "L/s", .phys_min = 0.0, .phys_max = 2.0,
-                  .dig_min = 0, .dig_max = 100,
-                  .prefilter = "", .samples_per_record = 30 },
-                { .label = "RespRate.2s", .transducer = "",
-                  .unit = "bpm", .phys_min = 0.0, .phys_max = 90.0,
-                  .dig_min = 0, .dig_max = 450,
-                  .prefilter = "", .samples_per_record = 30 },
-                { .label = "TidVol.2s", .transducer = "",
-                  .unit = "L", .phys_min = 0.0, .phys_max = 4.0,
-                  .dig_min = 0, .dig_max = 200,
-                  .prefilter = "", .samples_per_record = 30 },
-                { .label = "MinVent.2s", .transducer = "",
-                  .unit = "L/min", .phys_min = 0.0, .phys_max = 30.0,
-                  .dig_min = 0, .dig_max = 240,
-                  .prefilter = "", .samples_per_record = 30 },
-                { .label = "Snore.2s", .transducer = "",
-                  .unit = "", .phys_min = 0.0, .phys_max = 5.0,
-                  .dig_min = 0, .dig_max = 250,
-                  .prefilter = "", .samples_per_record = 30,
-                  .invalid_passthrough = true, .clamp_valid = true },
-                { .label = "FlowLim.2s", .transducer = "",
-                  .unit = "", .phys_min = 0.0, .phys_max = 1.0,
-                  .dig_min = 0, .dig_max = 100,
-                  .prefilter = "", .samples_per_record = 30,
-                  .invalid_passthrough = true },
-            };
-            /* PLD .snt has 12 channels but AS11 EDF (VID=3) only has 9.
-             * Channel order in .snt: 0=MaskPress, 1=Press, 2=EprPress, 3=Leak,
-             * 4=RespRate, 5=TidVol, 6=MinVent, 7=TgtVent, 8=IERatio,
-             * 9=Snore, 10=FlowLim, 11=Ti
-             * EDF drops TgtVent(7), IERatio(8), Ti(11). */
-            static const int pld_ch_map[] = {0, 1, 2, 3, 4, 5, 6, 9, 10};
-            esp_err_t err = edf_convert_snt_to_edf(snt_path, edf_path, patient_id, maskon_recording_id,
-                                                   maskon_date, maskon_time, pld_sigs, 9, "60.00",
-                                                   pld_ch_map, w->pld_skip, w->pld_max, NULL);
+            esp_err_t err = generate_pld_edf(session_dir, session_id,
+                                             day_dir, maskon_ts_prefix,
+                                             patient_id, maskon_recording_id,
+                                             maskon_date, maskon_time,
+                                             w->pld_skip, w->pld_max);
             if (err != ESP_OK) {
                 allocation_failed |= err == ESP_ERR_NO_MEM;
                 errors++;

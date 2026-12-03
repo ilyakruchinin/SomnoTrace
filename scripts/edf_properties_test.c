@@ -292,6 +292,26 @@ static void test_prop_09_signal_count_invariant(void)
                 "PROP_09: BRP table length matches its count macro");
     TEST_ASSERT(sizeof(g_pld_signals) / sizeof(g_pld_signals[0]) == EDF_PLD_SIGNAL_COUNT,
                 "PROP_09: PLD table length matches its count macro");
+    TEST_ASSERT(sizeof(g_pld_all_signals) / sizeof(g_pld_all_signals[0]) == EDF_PLD_RAW_CHANNELS,
+                "PROP_09: Full PLD table length matches raw channel count");
+    TEST_ASSERT(strcmp(g_pld_all_signals[7].label, "TgtVent.2s") == 0 &&
+                strcmp(g_pld_all_signals[7].unit, "L/min") == 0 &&
+                g_pld_all_signals[7].phys_max == 30.0 &&
+                g_pld_all_signals[7].dig_max == 240 &&
+                g_pld_all_signals[7].samples_per_record == 30,
+                "PROP_09: TgtVent.2s metadata matches ResMed VID=12 schema");
+    TEST_ASSERT(strcmp(g_pld_all_signals[8].label, "IERatio.2s") == 0 &&
+                strcmp(g_pld_all_signals[8].unit, "%") == 0 &&
+                g_pld_all_signals[8].phys_max == 400.0 &&
+                g_pld_all_signals[8].dig_max == 400 &&
+                g_pld_all_signals[8].samples_per_record == 30,
+                "PROP_09: IERatio.2s metadata matches ResMed VID=7/10 schema");
+    TEST_ASSERT(strcmp(g_pld_all_signals[11].label, "Ti.2s") == 0 &&
+                strcmp(g_pld_all_signals[11].unit, "seconds") == 0 &&
+                g_pld_all_signals[11].phys_max == 10.0 &&
+                g_pld_all_signals[11].dig_max == 500 &&
+                g_pld_all_signals[11].samples_per_record == 30,
+                "PROP_09: Ti.2s metadata matches ResMed VID=7/10 schema");
     TEST_ASSERT(sizeof(g_sa2_signals) / sizeof(g_sa2_signals[0]) == EDF_SA2_SIGNAL_COUNT,
                 "PROP_09: SA2 table length matches its count macro");
 }

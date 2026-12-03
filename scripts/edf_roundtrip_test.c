@@ -144,13 +144,13 @@ static void check_live_golden(void)
     static const struct { const char *path; uint64_t hash; } golden[] = {
         {"Identification.crc", UINT64_C(0xdee735cb95b8f785)},
         {"Identification.json", UINT64_C(0x27530f8d96dae0b0)},
-        {"STR.edf", UINT64_C(0x9436d4b9601cc593)},
+        {"STR.edf", UINT64_C(0x908d8fdcaf553e27)},
         {"SETTINGS/CurrentSettings.crc", UINT64_C(0xe9a5f920b2d8b6fa)},
         {"SETTINGS/CurrentSettings.json", UINT64_C(0x4dda3749430208bb)},
         {"DATALOG/20260301/20260301_170000_CSL.edf", UINT64_C(0x456ce4a823399e6d)},
         {"DATALOG/20260301/20260301_170000_EVE.edf", UINT64_C(0xe962382e50ddd1c1)},
         {"DATALOG/20260301/20260301_170010_BRP.edf", UINT64_C(0x8b183c4f43c719b2)},
-        {"DATALOG/20260301/20260301_170010_PLD.edf", UINT64_C(0xc914174bad057d10)},
+        {"DATALOG/20260301/20260301_170010_PLD.edf", UINT64_C(0x3fa4004d46ce2854)},
         {"DATALOG/20260301/20260301_170010_SA2.edf", UINT64_C(0x8be4cd938fc52b6d)},
     };
     for (size_t i = 0; i < sizeof(golden) / sizeof(golden[0]); i++) {
@@ -1008,6 +1008,127 @@ static void as10_roundtrip(void)
     free(bytes);
 }
 
+/* ASVAuto session (TgtVent.2s + ASVAutoProfile) -> export -> import -> re-export
+ * preserves TgtVent.2s byte-identically and retains S.AA.MinEPAP without S.VA.MinEPAP. */
+static void asvauto_roundtrip(void)
+{
+    printf("scenario: ASVAuto TgtVent + MinEPAP\n");
+    setenv("TZ", "UTC", 1);
+    tzset();
+    sh("rm -rf '%s' '%s'; mkdir -p '%s/%s' '%s' '%s' '%s'", SD_MOUNT_POINT, SNAP_A,
+       SD_STREAMS_DIR, DAY, SD_SUMMARIES_DIR, SD_SDCARD_DATALOG, SD_SDCARD_SETTINGS);
+    char dir[300], p[420];
+    snprintf(dir, sizeof(dir), "%s/%s", SD_STREAMS_DIR, DAY);
+
+    static int16_t flow[BRP_N], press[BRP_N], sa2[SA2_N * 2], pld[PLD_N * 12];
+    for (int i = 0; i < BRP_N; i++) {
+        flow[i] = (int16_t)((i % 200) - 100);
+        press[i] = (int16_t)(800 + (i % 300));
+    }
+    for (int i = 0; i < SA2_N; i++) {
+        sa2[2 * i] = 6500;
+        sa2[2 * i + 1] = 9700;
+    }
+    for (int i = 0; i < PLD_N; i++) {
+        for (int c = 0; c < 12; c++) pld[i * 12 + c] = 0;
+        pld[i * 12 + 0] = 750;
+        pld[i * 12 + 7] = (int16_t)(425 + (i % 4) * 100); /* TgtVent.2s: 4.25..7.25 */
+        pld[i * 12 + 8] = SNT_MISSING;
+        pld[i * 12 + 11] = SNT_MISSING;
+    }
+    snprintf(p, sizeof(p), "%s/%s_flow.snt", dir, SID);  write_snt(p, 1, 250, flow, BRP_N);
+    snprintf(p, sizeof(p), "%s/%s_press.snt", dir, SID); write_snt(p, 1, 250, press, BRP_N);
+    snprintf(p, sizeof(p), "%s/%s_sa2.snt", dir, SID);   write_snt(p, 2, 10, sa2, SA2_N);
+    snprintf(p, sizeof(p), "%s/%s_pld.snt", dir, SID);   write_snt(p, 12, 5, pld, PLD_N);
+
+    snprintf(p, sizeof(p), "%s/%s_events.snt", dir, SID);
+    FILE *f = fopen(p, "w");
+    assert(f);
+    ev(f, "MaskOn", START_MS + 10000, 0, false);
+    ev(f, "MaskOff", START_MS + 170000, 0, false);
+    fclose(f);
+
+    cJSON *idj = cJSON_Parse(
+        "{\"SerialNumber\":\"22199876599\",\"PlatformIdentifier\":46,"
+        "\"VariantIdentifier\":12,\"ProductName\":\"AirCurve 11 ASV\","
+        "\"SoftwareVersion\":\"SX567-0402\"}");
+    check(idj && settings_provenance_set(idj, SETTINGS_SOURCE_LIVE_IDENT, DAY, SID),
+          "ASVAuto ident provenance");
+    if (idj) {
+        char *ij = cJSON_PrintUnformatted(idj);
+        snprintf(p, sizeof(p), "%s/%s_ident.json", dir, SID);
+        put(p, ij);
+        free(ij);
+        cJSON_Delete(idj);
+    }
+    const char *raw_settings =
+        "{\"SettingProfiles\":{\"ActiveProfiles\":{\"TherapyProfile\":\"ASVAutoProfile\"},"
+        "\"TherapyProfiles\":{\"ASVAutoProfile\":{"
+        "\"StartPressure\":5.0,\"MaxExpiratoryPressure\":9.4,\"MinExpiratoryPressure\":7.0,"
+        "\"MaxPressureSupport\":6.0,\"MinPressureSupport\":1.0}},"
+        "\"FeatureProfiles\":{\"TimeZoneFeature\":{\"TimeZoneOffset\":\"+00:00\"}}}}\n";
+    snprintf(p, sizeof(p), "%s/%s_settings.json", dir, SID);
+    put(p, raw_settings);
+    cJSON *prov = cJSON_Parse(raw_settings);
+    check(prov && settings_provenance_set(prov, SETTINGS_SOURCE_LIVE, DAY, SID),
+          "ASVAuto live provenance");
+    if (prov) {
+        char *pj = cJSON_PrintUnformatted(prov);
+        snprintf(p, sizeof(p), "%s/%s.live.settings.json", dir, SID);
+        put(p, pj);
+        snprintf(p, sizeof(p), "%s/%s.live.settings.json", SD_SUMMARIES_DIR, DAY);
+        put(p, pj);
+        free(pj);
+        cJSON_Delete(prov);
+    }
+
+    char m[512];
+    snprintf(m, sizeof(m),
+        "{\"id\":\"%s\",\"start_epoch_ms\":%lld,\"end_epoch_ms\":%lld,"
+        "\"state\":\"completed\",\"fmt\":2,\"brp_samples\":%d,\"sa2_samples\":%d,"
+        "\"pld_samples\":%d,\"clock_drift_ms\":0,\"clock_drift_valid\":true,"
+        "\"time_source\":\"ntp\"}\n",
+        SID, (long long)START_MS, (long long)(START_MS + SA2_N * 1000LL),
+        BRP_N, SA2_N, PLD_N);
+    snprintf(p, sizeof(p), "%s/%s_session.json", dir, SID);
+    put(p, m);
+
+    check(edf_gen_generate(dir, SID, START_MS,
+                           START_MS + SA2_N * 1000LL, 0) == ESP_OK,
+          "export ASVAuto live A");
+    sh("cp -a '%s/.' '%s/'", SD_SDCARD_DIR, SNAP_A);
+
+    size_t str_len = 0;
+    uint8_t *str_bytes = slurp(SNAP_A "/STR.edf", &str_len);
+    int ns = 0;
+    check(str_bytes &&
+          signal_index(str_bytes, str_len, "Mode", &ns) >= 0 &&
+          as10_sample(str_bytes, str_len, "Mode", 0) == 7 &&
+          signal_index(str_bytes, str_len, "S.AA.MinEPAP", &ns) >= 0 &&
+          as10_sample(str_bytes, str_len, "S.AA.MinEPAP", 0) == 350 &&
+          signal_index(str_bytes, str_len, "S.VA.MinEPAP", &ns) < 0,
+          "ASVAuto STR A has Mode=7, S.AA.MinEPAP=350 and no S.VA.MinEPAP");
+    free(str_bytes);
+    size_t pld_len = 0;
+    uint8_t *pld_bytes = slurp(SNAP_A "/DATALOG/20260301/20260301_220010_PLD.edf", &pld_len);
+    check(pld_bytes && signal_index(pld_bytes, pld_len, "TgtVent.2s", &ns) >= 0,
+          "ASVAuto PLD A includes TgtVent.2s");
+    free(pld_bytes);
+
+    snprintf(g_day, sizeof(g_day), "%s", DAY);
+    stage_card_for_import();
+    edf_import_ctx_t *ctx = edf_import_ctx_create();
+    edf_import_unit_t u;
+    int safety = 0;
+    while (edf_import_process_next(ctx, &u) == ESP_OK && safety++ < 32) {}
+    edf_import_ctx_destroy(ctx);
+    check(edf_gen_rebuild_day(DAY) == ESP_OK, "rebuild ASVAuto B");
+    check(unlink(SD_SUMMARIES_DIR "/native-str.needs_rebuild") == 0,
+          "clear ASVAuto test rebuild marker");
+    same_bytes("DATALOG/20260301/20260301_220010_PLD.edf", false);
+    same_bytes("STR.edf", false);
+}
+
 int main(void)
 {
     roundtrip("no clock drift", "UTC", "+00:00", 0, true);
@@ -1027,6 +1148,7 @@ int main(void)
     as10_roundtrip();
     native_field_matrix(false);
     native_field_matrix(true);
+    asvauto_roundtrip();
     history_limits();
     printf("edf_roundtrip_test: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

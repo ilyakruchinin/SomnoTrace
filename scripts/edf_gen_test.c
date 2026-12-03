@@ -255,7 +255,7 @@ static int16_t edf_sample(const uint8_t *b, const edf_t *e, int rec, int sig, in
     return (int16_t)(b[off] | (b[off + 1] << 8));
 }
 
-/* Signal-block field offsets, from the EDF spec: ns×16 label, ns×80
+    /* Signal-block field offsets, from the EDF spec: ns×16 label, ns×80
  * transducer, ns×8 physical dimension, then phys min/max, dig min/max. */
 static void edf_field(const uint8_t *b, const edf_t *e, long base, int width,
                       int i, char *out)
@@ -269,6 +269,16 @@ static void edf_field(const uint8_t *b, const edf_t *e, long base, int width,
 #define EDF_UNIT(b, e, i, o)    edf_field(b, e,  96,  8, i, o)
 #define EDF_DIGMIN(b, e, i, o)  edf_field(b, e, 120,  8, i, o)
 #define EDF_DIGMAX(b, e, i, o)  edf_field(b, e, 128,  8, i, o)
+
+static int edf_find_signal(const uint8_t *b, const edf_t *e, const char *want)
+{
+    char label[24];
+    for (int i = 0; i < e->ns; i++) {
+        EDF_LABEL(b, e, i, label);
+        if (strcmp(label, want) == 0) return i;
+    }
+    return -1;
+}
 
 /* CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF), written here from the
  * algorithm's public definition rather than called out of edf_gen.c — the
@@ -397,11 +407,14 @@ static void build_session(const char *root, int version, uint32_t sa2_claimed,
         write_snt(p, 1, 2, 250, START_MS, BRP_N, brp, BRP_N);
     }
     /* PLD: 12 channels at 0.5 Hz, no sentinels (PLD channels are not
-     * passthrough, so a sentinel would legitimately clamp differently). */
+     * passthrough, so a sentinel would legitimately clamp differently).
+     * Baseline AutoSet fixture leaves optional VID 7/10/12 channels (7, 8, 11)
+     * zero so baseline signal-table checks verify the 9-channel VID=3 layout. */
     static int16_t pld[PLD_N * 12];
     for (int i = 0; i < PLD_N; i++)
         for (int c = 0; c < 12; c++)
-            pld[i * 12 + c] = (int16_t)((i * 7 + c * 3) % 50);   /* 0.00 .. 0.49 */
+            pld[i * 12 + c] = (c == 7 || c == 8 || c == 11)
+                            ? 0 : (int16_t)((i * 7 + c * 3) % 50);   /* 0.00 .. 0.49 */
     snprintf(p, sizeof(p), "%s/%s_pld.snt", session_dir, SID);
     write_snt(p, (uint8_t)version, 12, 5, START_MS, PLD_N, pld, PLD_N);
 
@@ -2096,12 +2109,17 @@ static void test_str_settings_history_end_to_end(void)
         edf_t e;
         CHECK(edf_parse(bytes, len, &e) && e.ndr == 3, "STR structure pass %d", pass);
         if (edf_parse(bytes, len, &e) && e.ndr == 3) {
+            int ht_sig = edf_find_signal(bytes, &e, "HeatedTube");
+            int hum_sig = edf_find_signal(bytes, &e, "Humidifier");
+            CHECK(edf_find_signal(bytes, &e, "S.VA.MinEPAP") < 0,
+                  "CPAP-only STR prunes unused S.VA.MinEPAP pass %d", pass);
             CHECK(edf_sample(bytes, &e, 0, 5, 0) == (pass > 0 && pass < 6 ? 3 : -1),
                   "historical Mode pass %d", pass);
             CHECK(edf_sample(bytes, &e, 0, 7, 0) == (pass > 0 && pass < 6 ? 400 : -1),
                   "historical pressure pass %d", pass);
-            CHECK(edf_sample(bytes, &e, 0, 76, 0) == 1 &&
-                  edf_sample(bytes, &e, 0, 77, 0) == 2,
+            CHECK(ht_sig >= 0 && hum_sig >= 0 &&
+                  edf_sample(bytes, &e, 0, ht_sig, 0) == 1 &&
+                  edf_sample(bytes, &e, 0, hum_sig, 0) == 2,
                   "spool tube/humidifier lost pass %d", pass);
             CHECK(edf_sample(bytes, &e, 1, 0, 0) ==
                   as11_time_day_number("20260301") &&
@@ -3320,6 +3338,383 @@ static void test_rebuild_skips_aborted_and_failed_manifests(void)
     reset_day_state(day);
 }
 
+static void check_pld_signal_meta(const char *what, const uint8_t *b, const edf_t *e,
+                                  int idx, const as11_sig_t *want)
+{
+    char got[24];
+    EDF_LABEL(b, e, idx, got);
+    CHECK(strcmp(got, want->label) == 0, "%s sig[%d] label got \"%s\" want \"%s\"",
+          what, idx, got, want->label);
+    EDF_UNIT(b, e, idx, got);
+    CHECK(strcmp(got, want->unit) == 0, "%s %s unit got \"%s\" want \"%s\"",
+          what, want->label, got, want->unit);
+    edf_field(b, e, 104, 8, idx, got);
+    CHECK(strcmp(got, want->pmin) == 0, "%s %s phys_min got %s want %s",
+          what, want->label, got, want->pmin);
+    edf_field(b, e, 112, 8, idx, got);
+    CHECK(strcmp(got, want->pmax) == 0, "%s %s phys_max got %s want %s",
+          what, want->label, got, want->pmax);
+    EDF_DIGMIN(b, e, idx, got);
+    CHECK(strcmp(got, want->dmin) == 0, "%s %s dig_min got %s want %s",
+          what, want->label, got, want->dmin);
+    EDF_DIGMAX(b, e, idx, got);
+    CHECK(strcmp(got, want->dmax) == 0, "%s %s dig_max got %s want %s",
+          what, want->label, got, want->dmax);
+    CHECK(e->spr[idx] == want->spr, "%s %s spr got %d want %d",
+          what, want->label, e->spr[idx], want->spr);
+}
+
+static void test_pld_optional_channels(void)
+{
+    set_tz("UTC");
+    static const as11_sig_t sig_tgt =
+        { "TgtVent.2s", "L/min", "0.00", "30.00", "0", "240", 30 };
+    static const as11_sig_t sig_ie =
+        { "IERatio.2s", "%", "0.00", "400.00", "0", "400", 30 };
+    static const as11_sig_t sig_ti =
+        { "Ti.2s", "seconds", "0.00", "10.00", "0", "500", 30 };
+
+    /* 1. ASV/ASVAuto: TgtVent populated, IERatio/Ti missing -> 10 data sigs + Crc16 */
+    {
+        char root[300], sd[400], out[400], p[600];
+        snprintf(root, sizeof(root), "%s/pld_asv", g_root);
+        build_session(root, 2, SA2_N, sd, sizeof(sd));
+        static int16_t frames[PLD_N * 12];
+        for (int i = 0; i < PLD_N; i++) {
+            for (int c = 0; c < 12; c++) frames[i * 12 + c] = 0;
+            frames[i * 12 + 7] = SNT_MISSING_V2;
+            frames[i * 12 + 8] = SNT_MISSING_V2;
+            frames[i * 12 + 11] = SNT_MISSING_V2;
+        }
+        /* Window starts at sample 5 (MaskOn at +10s) */
+        frames[5 * 12 + 7] = 425;  /* 4.25 L/min -> dig 34 */
+        frames[6 * 12 + 7] = 700;  /* 7.00 L/min -> dig 56 */
+        frames[7 * 12 + 7] = 838;  /* 8.38 L/min -> dig 67 (67.04) */
+        snprintf(p, sizeof(p), "%s/%s_pld.snt", sd, SID);
+        write_snt(p, 2, 12, 5, START_MS, PLD_N, frames, PLD_N);
+
+        CHECK(generate(root, sd, out, sizeof(out)) == ESP_OK, "generate ASV PLD");
+        snprintf(p, sizeof(p), "%s/DATALOG/20260301/%s_PLD.edf", out, SID);
+        size_t len = 0;
+        uint8_t *b = read_file(p, &len);
+        CHECK(b != NULL, "ASV PLD exists");
+        edf_t e;
+        if (b && edf_parse(b, len, &e)) {
+            CHECK(e.ns == 11, "ASV PLD ns=%d want 11 (10 + Crc16)", e.ns);
+            check_pld_signal_meta("ASV PLD", b, &e, 7, &sig_tgt);
+            check_pld_signal_meta("ASV PLD", b, &e, 8, &AS11_PLD[7]); /* Snore.2s */
+            check_pld_signal_meta("ASV PLD", b, &e, 9, &AS11_PLD[8]); /* FlowLim.2s */
+            CHECK(edf_sample(b, &e, 0, 7, 0) == 0 &&
+                  edf_sample(b, &e, 0, 7, 5) == 34 &&
+                  edf_sample(b, &e, 0, 7, 6) == 56 &&
+                  edf_sample(b, &e, 0, 7, 7) == 67,
+                  "TgtVent.2s digital samples match (%d,%d,%d,%d)",
+                  edf_sample(b, &e, 0, 7, 0),
+                  edf_sample(b, &e, 0, 7, 5),
+                  edf_sample(b, &e, 0, 7, 6),
+                  edf_sample(b, &e, 0, 7, 7));
+        } else {
+            CHECK(false, "ASV PLD parse failed");
+        }
+        free(b);
+    }
+
+    /* 2. VAuto: IERatio + Ti populated, TgtVent missing -> 11 data sigs + Crc16 */
+    {
+        char root[300], sd[400], out[400], p[600];
+        snprintf(root, sizeof(root), "%s/pld_vauto", g_root);
+        build_session(root, 2, SA2_N, sd, sizeof(sd));
+        static int16_t frames[PLD_N * 12];
+        for (int i = 0; i < PLD_N; i++) {
+            for (int c = 0; c < 12; c++) frames[i * 12 + c] = 0;
+            frames[i * 12 + 7] = SNT_MISSING_V2;
+        }
+        frames[5 * 12 + 8] = 5000;   /* 50% -> dig 50 */
+        frames[6 * 12 + 8] = 12000;  /* 120% -> dig 120 */
+        frames[5 * 12 + 11] = 184;   /* 1.84s -> dig 92 */
+        snprintf(p, sizeof(p), "%s/%s_pld.snt", sd, SID);
+        write_snt(p, 2, 12, 5, START_MS, PLD_N, frames, PLD_N);
+
+        CHECK(generate(root, sd, out, sizeof(out)) == ESP_OK, "generate VAuto PLD");
+        snprintf(p, sizeof(p), "%s/DATALOG/20260301/%s_PLD.edf", out, SID);
+        size_t len = 0;
+        uint8_t *b = read_file(p, &len);
+        CHECK(b != NULL, "VAuto PLD exists");
+        edf_t e;
+        if (b && edf_parse(b, len, &e)) {
+            CHECK(e.ns == 12, "VAuto PLD ns=%d want 12 (11 + Crc16)", e.ns);
+            check_pld_signal_meta("VAuto PLD", b, &e, 7, &sig_ie);
+            check_pld_signal_meta("VAuto PLD", b, &e, 8, &AS11_PLD[7]);  /* Snore.2s */
+            check_pld_signal_meta("VAuto PLD", b, &e, 9, &AS11_PLD[8]);  /* FlowLim.2s */
+            check_pld_signal_meta("VAuto PLD", b, &e, 10, &sig_ti);
+            CHECK(edf_sample(b, &e, 0, 7, 5) == 50 &&
+                  edf_sample(b, &e, 0, 7, 6) == 120 &&
+                  edf_sample(b, &e, 0, 10, 5) == 92,
+                  "IERatio.2s / Ti.2s digital samples match (%d,%d,%d)",
+                  edf_sample(b, &e, 0, 7, 5),
+                  edf_sample(b, &e, 0, 7, 6),
+                  edf_sample(b, &e, 0, 10, 5));
+        } else {
+            CHECK(false, "VAuto PLD parse failed");
+        }
+        free(b);
+    }
+
+    /* 3. All 3 populated -> 12 data sigs + Crc16 */
+    {
+        char root[300], sd[400], out[400], p[600];
+        snprintf(root, sizeof(root), "%s/pld_all3", g_root);
+        build_session(root, 2, SA2_N, sd, sizeof(sd));
+        static int16_t frames[PLD_N * 12];
+        memset(frames, 0, sizeof(frames));
+        frames[5 * 12 + 7] = 700;
+        frames[5 * 12 + 8] = 8000;
+        frames[5 * 12 + 11] = 150;
+        snprintf(p, sizeof(p), "%s/%s_pld.snt", sd, SID);
+        write_snt(p, 2, 12, 5, START_MS, PLD_N, frames, PLD_N);
+
+        CHECK(generate(root, sd, out, sizeof(out)) == ESP_OK, "generate 12-ch PLD");
+        snprintf(p, sizeof(p), "%s/DATALOG/20260301/%s_PLD.edf", out, SID);
+        size_t len = 0;
+        uint8_t *b = read_file(p, &len);
+        CHECK(b != NULL, "12-ch PLD exists");
+        edf_t e;
+        if (b && edf_parse(b, len, &e)) {
+            CHECK(e.ns == 13, "12-ch PLD ns=%d want 13 (12 + Crc16)", e.ns);
+            check_pld_signal_meta("12-ch PLD", b, &e, 7, &sig_tgt);
+            check_pld_signal_meta("12-ch PLD", b, &e, 8, &sig_ie);
+            check_pld_signal_meta("12-ch PLD", b, &e, 9, &AS11_PLD[7]);  /* Snore.2s */
+            check_pld_signal_meta("12-ch PLD", b, &e, 10, &AS11_PLD[8]); /* FlowLim.2s */
+            check_pld_signal_meta("12-ch PLD", b, &e, 11, &sig_ti);
+        } else {
+            CHECK(false, "12-ch PLD parse failed");
+        }
+        free(b);
+    }
+
+    /* 4. Missing, 0, or sub-quantum (<0.50% IERatio) -> stays 9 data sigs + Crc16 */
+    {
+        char root[300], sd[400], out[400], p[600];
+        snprintf(root, sizeof(root), "%s/pld_subq", g_root);
+        build_session(root, 2, SA2_N, sd, sizeof(sd));
+        static int16_t frames[PLD_N * 12];
+        for (int i = 0; i < PLD_N; i++) {
+            for (int c = 0; c < 12; c++) frames[i * 12 + c] = 0;
+            frames[i * 12 + 7] = SNT_MISSING_V2;
+            frames[i * 12 + 8] = 49;   /* rounds to digital 0 */
+            frames[i * 12 + 11] = 0;
+        }
+        snprintf(p, sizeof(p), "%s/%s_pld.snt", sd, SID);
+        write_snt(p, 2, 12, 5, START_MS, PLD_N, frames, PLD_N);
+
+        CHECK(generate(root, sd, out, sizeof(out)) == ESP_OK, "generate sub-quantum PLD");
+        snprintf(p, sizeof(p), "%s/DATALOG/20260301/%s_PLD.edf", out, SID);
+        size_t len = 0;
+        uint8_t *b = read_file(p, &len);
+        CHECK(b != NULL, "sub-quantum PLD exists");
+        edf_t e;
+        if (b && edf_parse(b, len, &e)) {
+            check_signal_table("sub-quantum PLD", b, &e, AS11_PLD, 9);
+        } else {
+            CHECK(false, "sub-quantum PLD parse failed");
+        }
+        free(b);
+    }
+}
+
+static void write_live_day_fixture(const char *day, const char *sid,
+                                   int64_t start_ms, const char *settings_body)
+{
+    char dir[400], path[600];
+    reset_day_state(day);
+    snprintf(dir, sizeof(dir), "%s/%s", SD_STREAMS_DIR, day);
+    snprintf(path, sizeof(path), "%s/%s_session.json", dir, sid);
+    write_text(path, "{}");
+    snprintf(path, sizeof(path), "%s/%s_ident.json", dir, sid);
+    write_live_ident(path, day, sid);
+    cJSON *s = cJSON_Parse(settings_body);
+    CHECK(s && settings_provenance_set(s, SETTINGS_SOURCE_LIVE, day, sid),
+          "create provenance settings %s", day);
+    if (s) {
+        char *j = cJSON_PrintUnformatted(s);
+        snprintf(path, sizeof(path), "%s/%s.live.settings.json", dir, sid);
+        write_text(path, j);
+        snprintf(path, sizeof(path), "%s/%s.live.settings.json", SD_SUMMARIES_DIR, day);
+        write_text(path, j);
+        free(j);
+        cJSON_Delete(s);
+    }
+    snprintf(path, sizeof(path), "%s/%s.spool", SD_SUMMARIES_DIR, day);
+    write_test_summary(path, start_ms - 10LL * 3600000);
+}
+
+static void check_str_crcs(const uint8_t *bytes, const edf_t *e, const char *what)
+{
+    for (int r = 0; r < e->ndr; r++) {
+        const uint8_t *rec = bytes + e->hdr_bytes + r * e->rec_bytes;
+        CHECK(ccitt_false(rec, (size_t)e->rec_bytes - 2) ==
+              (uint16_t)edf_sample(bytes, e, r, e->ns - 1, 0),
+              "%s CRC record %d", what, r);
+    }
+}
+
+static void test_str_asvauto_min_epap_and_pruning(void)
+{
+    set_tz("UTC");
+    cJSON *ident = cJSON_Parse("{\"SerialNumber\":\"fixture-machine\",\"PlatformIdentifier\":46}");
+    CHECK(ident != NULL, "ident JSON");
+    if (!ident) return;
+
+    /* 1. Stock ASVAuto: no VAutoProfile -> S.VA.MinEPAP and unused mode blocks omitted */
+    {
+        static const char *const cleanup_days[] = { "20260228", "20260301", "20260302", "20260303" };
+        for (size_t ci = 0; ci < sizeof(cleanup_days) / sizeof(cleanup_days[0]); ci++) {
+            char sp[400];
+            snprintf(sp, sizeof(sp), "%s/%s.spool", SD_SUMMARIES_DIR, cleanup_days[ci]);
+            unlink(sp);
+            reset_day_state(cleanup_days[ci]);
+        }
+        const char *day = "20260301";
+        const char *sid = "20260301_220000";
+        write_live_day_fixture(day, sid, START_MS,
+            "{\"SettingProfiles\":{\"ActiveProfiles\":{\"TherapyProfile\":\"ASVAutoProfile\"},"
+            "\"TherapyProfiles\":{\"ASVAutoProfile\":{"
+            "\"StartPressure\":5.0,\"MaxExpiratoryPressure\":9.4,\"MinExpiratoryPressure\":7.0,"
+            "\"MaxPressureSupport\":6.0,\"MinPressureSupport\":1.0}}}}");
+        char dir[400], out[400], p[600];
+        snprintf(dir, sizeof(dir), "%s/%s", SD_STREAMS_DIR, day);
+        snprintf(out, sizeof(out), "%s/str_asv_stock", g_root);
+        mk("%s", out);
+        CHECK(edf_generate_str_edf(out, "X X X X", "Startdate 01-MAR-2026 X X X",
+              "01.03.26", NULL, ident, dir, sid, START_MS, START_MS + 7200000, 0) == ESP_OK,
+              "generate stock ASVAuto STR");
+        snprintf(p, sizeof(p), "%s/STR.edf", out);
+        size_t len = 0;
+        uint8_t *b = read_file(p, &len);
+        edf_t e;
+        if (b && edf_parse(b, len, &e)) {
+            check_edf_structure("stock ASVAuto STR", b, len, &e);
+            check_str_crcs(b, &e, "stock ASVAuto STR");
+            int s_mode = edf_find_signal(b, &e, "Mode");
+            int s_aa_min = edf_find_signal(b, &e, "S.AA.MinEPAP");
+            int s_aa_max = edf_find_signal(b, &e, "S.AA.MaxEPAP");
+            int s_aa_minps = edf_find_signal(b, &e, "S.AA.MinPS");
+            int s_aa_maxps = edf_find_signal(b, &e, "S.AA.MaxPS");
+            CHECK(s_mode >= 0 && edf_sample(b, &e, 0, s_mode, 0) == 7, "ASVAuto Mode=7");
+            CHECK(s_aa_min >= 0 && edf_sample(b, &e, 0, s_aa_min, 0) == 350, "S.AA.MinEPAP=350");
+            CHECK(s_aa_max >= 0 && edf_sample(b, &e, 0, s_aa_max, 0) == 470, "S.AA.MaxEPAP=470");
+            CHECK(s_aa_minps >= 0 && edf_sample(b, &e, 0, s_aa_minps, 0) == 50, "S.AA.MinPS=50");
+            CHECK(s_aa_maxps >= 0 && edf_sample(b, &e, 0, s_aa_maxps, 0) == 300, "S.AA.MaxPS=300");
+            CHECK(edf_find_signal(b, &e, "S.VA.MinEPAP") < 0, "S.VA.MinEPAP pruned");
+            CHECK(edf_find_signal(b, &e, "S.A.MinPress") < 0 &&
+                  edf_find_signal(b, &e, "S.AFH.MinPress") < 0 &&
+                  edf_find_signal(b, &e, "S.S.EPAP") < 0 &&
+                  edf_find_signal(b, &e, "S.ST.EPAP") < 0 &&
+                  edf_find_signal(b, &e, "S.T.EPAP") < 0 &&
+                  edf_find_signal(b, &e, "S.AV.EPAP") < 0,
+                  "unused mode blocks pruned");
+        } else {
+            CHECK(false, "stock ASVAuto STR parse failed");
+        }
+        free(b);
+    }
+
+    /* 2. Airbreak single-mode ASVAuto with inactive VAutoProfile (MinEPAP=4.0) */
+    {
+        const char *day = "20260301";
+        const char *sid = "20260301_220000";
+        write_live_day_fixture(day, sid, START_MS,
+            "{\"SettingProfiles\":{\"ActiveProfiles\":{\"TherapyProfile\":\"ASVAutoProfile\"},"
+            "\"TherapyProfiles\":{"
+            "\"VAutoProfile\":{\"StartPressure\":4.0,\"MaxInspiratoryPressure\":25.0,\"MinExpiratoryPressure\":4.0,\"SetPressureSupport\":4.0},"
+            "\"ASVAutoProfile\":{\"StartPressure\":5.0,\"MaxExpiratoryPressure\":9.4,\"MinExpiratoryPressure\":7.0,\"MaxPressureSupport\":6.0,\"MinPressureSupport\":1.0}}}}");
+        char dir[400], out[400], p[600];
+        snprintf(dir, sizeof(dir), "%s/%s", SD_STREAMS_DIR, day);
+        snprintf(out, sizeof(out), "%s/str_asv_airbreak", g_root);
+        mk("%s", out);
+        CHECK(edf_generate_str_edf(out, "X X X X", "Startdate 01-MAR-2026 X X X",
+              "01.03.26", NULL, ident, dir, sid, START_MS, START_MS + 7200000, 0) == ESP_OK,
+              "generate Airbreak ASVAuto STR");
+        snprintf(p, sizeof(p), "%s/STR.edf", out);
+        size_t len = 0;
+        uint8_t *b = read_file(p, &len);
+        edf_t e;
+        if (b && edf_parse(b, len, &e)) {
+            check_edf_structure("Airbreak ASVAuto STR", b, len, &e);
+            check_str_crcs(b, &e, "Airbreak ASVAuto STR");
+            int s_va_min = edf_find_signal(b, &e, "S.VA.MinEPAP");
+            int s_aa_min = edf_find_signal(b, &e, "S.AA.MinEPAP");
+            CHECK(s_aa_min >= 0 && edf_sample(b, &e, 0, s_aa_min, 0) == 350,
+                  "Airbreak S.AA.MinEPAP=350");
+            CHECK(s_va_min >= 0 && edf_sample(b, &e, 0, s_va_min, 0) == 350,
+                  "Airbreak S.VA.MinEPAP mirrored to 350 (got %d)",
+                  s_va_min >= 0 ? edf_sample(b, &e, 0, s_va_min, 0) : -999);
+        } else {
+            CHECK(false, "Airbreak ASVAuto STR parse failed");
+        }
+        free(b);
+    }
+
+    /* 3. Multi-mode history: Day 1 VAuto (5.0), Day 2 ASVAuto (7.0), Day 3 ASV (6.4) */
+    {
+        const char *d1 = "20260301", *s1 = "20260301_220000";
+        const char *d2 = "20260302", *s2 = "20260302_220000";
+        const char *d3 = "20260303", *s3 = "20260303_220000";
+        write_live_day_fixture(d1, s1, START_MS,
+            "{\"SettingProfiles\":{\"ActiveProfiles\":{\"TherapyProfile\":\"VAutoProfile\"},"
+            "\"TherapyProfiles\":{\"VAutoProfile\":{\"StartPressure\":4.0,\"MaxInspiratoryPressure\":16.0,\"MinExpiratoryPressure\":5.0,\"SetPressureSupport\":4.0}}}}");
+        write_live_day_fixture(d2, s2, START_MS + 86400000LL,
+            "{\"SettingProfiles\":{\"ActiveProfiles\":{\"TherapyProfile\":\"ASVAutoProfile\"},"
+            "\"TherapyProfiles\":{\"ASVAutoProfile\":{\"StartPressure\":5.0,\"MaxExpiratoryPressure\":9.4,\"MinExpiratoryPressure\":7.0,\"MaxPressureSupport\":6.0,\"MinPressureSupport\":1.0}}}}");
+        write_live_day_fixture(d3, s3, START_MS + 2LL * 86400000LL,
+            "{\"SettingProfiles\":{\"ActiveProfiles\":{\"TherapyProfile\":\"ASVProfile\"},"
+            "\"TherapyProfiles\":{\"ASVProfile\":{\"StartPressure\":5.0,\"TargetExpiratoryPressure\":6.4,\"MaxPressureSupport\":6.0,\"MinPressureSupport\":1.0}}}}");
+        char dir[400], out[400], p[600];
+        snprintf(dir, sizeof(dir), "%s/%s", SD_STREAMS_DIR, d3);
+        snprintf(out, sizeof(out), "%s/str_multimode", g_root);
+        mk("%s", out);
+        CHECK(edf_generate_str_edf(out, "X X X X", "Startdate 03-MAR-2026 X X X",
+              "03.03.26", NULL, ident, dir, s3,
+              START_MS + 2LL * 86400000LL, START_MS + 2LL * 86400000LL + 7200000, 0) == ESP_OK,
+              "generate multi-mode STR");
+        snprintf(p, sizeof(p), "%s/STR.edf", out);
+        size_t len = 0;
+        uint8_t *b = read_file(p, &len);
+        edf_t e;
+        if (b && edf_parse(b, len, &e) && e.ndr == 3) {
+            check_edf_structure("multi-mode STR", b, len, &e);
+            check_str_crcs(b, &e, "multi-mode STR");
+            int s_va_min = edf_find_signal(b, &e, "S.VA.MinEPAP");
+            int s_aa_min = edf_find_signal(b, &e, "S.AA.MinEPAP");
+            int s_av_epap = edf_find_signal(b, &e, "S.AV.EPAP");
+            CHECK(s_va_min >= 0 &&
+                  edf_sample(b, &e, 0, s_va_min, 0) == 250 &&
+                  edf_sample(b, &e, 1, s_va_min, 0) == 350 &&
+                  edf_sample(b, &e, 2, s_va_min, 0) == 320,
+                  "multi-mode S.VA.MinEPAP (%d,%d,%d) want (250,350,320)",
+                  s_va_min >= 0 ? edf_sample(b, &e, 0, s_va_min, 0) : -999,
+                  s_va_min >= 0 ? edf_sample(b, &e, 1, s_va_min, 0) : -999,
+                  s_va_min >= 0 ? edf_sample(b, &e, 2, s_va_min, 0) : -999);
+            CHECK(s_aa_min >= 0 && edf_sample(b, &e, 1, s_aa_min, 0) == 350,
+                  "multi-mode Day 2 S.AA.MinEPAP=350");
+            CHECK(s_av_epap >= 0 && edf_sample(b, &e, 2, s_av_epap, 0) == 320,
+                  "multi-mode Day 3 S.AV.EPAP=320");
+        } else {
+            CHECK(false, "multi-mode STR parse failed");
+        }
+        free(b);
+        static const char *const cleanup_days[] = { "20260301", "20260302", "20260303" };
+        for (size_t ci = 0; ci < sizeof(cleanup_days) / sizeof(cleanup_days[0]); ci++) {
+            char sp[400];
+            snprintf(sp, sizeof(sp), "%s/%s.spool", SD_SUMMARIES_DIR, cleanup_days[ci]);
+            unlink(sp);
+            reset_day_state(cleanup_days[ci]);
+        }
+    }
+
+    cJSON_Delete(ident);
+}
+
 int main(void)
 {
     snprintf(g_root, sizeof(g_root), "%s/snt_edf_test_XXXXXX",
@@ -3445,6 +3840,10 @@ int main(void)
         test_ungated_flat_standby_suppressed, NULL);
     run("day rebuild skips aborted_* and storage_failed manifests",
         test_rebuild_skips_aborted_and_failed_manifests, NULL);
+    run("PLD dynamically includes TgtVent.2s, IERatio.2s, Ti.2s when non-zero",
+        test_pld_optional_channels, NULL);
+    run("STR prunes unused mode blocks and mirrors ASV/ASVAuto MinEPAP",
+        test_str_asvauto_min_epap_and_pruning, NULL);
 
     if (!getenv("KEEP_TEST_TREE")) rmtree(g_root);
     else printf("test tree kept at %s\n", g_root);
