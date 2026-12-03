@@ -1531,10 +1531,6 @@ typedef struct {
     uint32_t raw_sample_idx;
     uint32_t metrics_rows;
     int64_t prev_raw_us;
-    uint64_t ir_sum;
-    uint32_t ir_min;
-    uint32_t ir_max;
-    uint32_t ir_n;
     uint32_t sec_ppg_cnt;
     TickType_t last_sample_tick;
     bool active;
@@ -1723,15 +1719,6 @@ static void legacy_live_recover_orphan_on_boot(void)
     xSemaphoreGive(s_ops_mtx);
 }
 
-static void legacy_live_reset_ir_window(legacy_live_rec_t *rec)
-{
-    rec->ir_min = UINT32_MAX;
-    rec->ir_max = 0;
-    rec->ir_sum = 0;
-    rec->ir_n = 0;
-    rec->sec_ppg_cnt = 0;
-}
-
 static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
 {
     if (!sd_storage_is_ready() || !legacy_ensure_ppg_buffers())
@@ -1744,7 +1731,7 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
             rec->f_metrics = fopen(rec->metrics_path, "a");
             if (rec->f_metrics) {
                 rec->prev_raw_us = 0;
-                legacy_live_reset_ir_window(rec);
+                rec->sec_ppg_cnt = 0;
                 rec->active = true;
                 ESP_LOGI(TAG, "live PPG resumed id=%s (metrics=%lu raw_ppg=%lu)",
                          rec->recording_id,
@@ -1765,7 +1752,7 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
     }
     unlink(LEGACY_LIVE_ACTIVE_MARKER);
     memset(rec, 0, sizeof(*rec));
-    legacy_live_reset_ir_window(rec);
+    rec->sec_ppg_cnt = 0;
     if (!time_is_usable()) {
         static TickType_t s_last_clk_warn = 0;
         TickType_t now_t = xTaskGetTickCount();
@@ -1821,7 +1808,7 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
         return ESP_FAIL;
     }
 
-    fprintf(rec->f_metrics, "unix_ts,pkt_cnt,state,rec_flag,spo2_pct,hr_bpm,motion,motion_2,pi_raw,battery_pct,ppg_cnt,pi_ir_pct\n");
+    fprintf(rec->f_metrics, "unix_ts,pkt_cnt,state,rec_flag,spo2_pct,hr_bpm,motion,motion_2,pi_raw,battery_pct,ppg_cnt\n");
     fflush(rec->f_metrics);
 
     rec->active = true;
@@ -1924,18 +1911,11 @@ static int legacy_drain_rt_ppg(legacy_live_rec_t *rec, TickType_t metrics_deadli
         uint16_t cnt = (decl < avail) ? decl : avail;
         for (uint16_t k = 0; k < cnt && total < LEGACY_PPG_BATCH_CAP; k++) {
             const uint8_t *r = s_resp_payload + 2 + (size_t)k * 9u;
-            uint32_t ir = (uint32_t)r[0] | ((uint32_t)r[1] << 8) |
-                          ((uint32_t)r[2] << 16) | ((uint32_t)r[3] << 24);
-            s_ppg_ch1[total] = ir;
+            s_ppg_ch1[total] = (uint32_t)r[0] | ((uint32_t)r[1] << 8) |
+                               ((uint32_t)r[2] << 16) | ((uint32_t)r[3] << 24);
             s_ppg_ch2[total] = (uint32_t)r[4] | ((uint32_t)r[5] << 8) |
                                ((uint32_t)r[6] << 16) | ((uint32_t)r[7] << 24);
             s_ppg_flg[total] = r[8];
-            if (ir > 0) {
-                if (ir < rec->ir_min) rec->ir_min = ir;
-                if (ir > rec->ir_max) rec->ir_max = ir;
-                rec->ir_sum += ir;
-                rec->ir_n++;
-            }
             total++;
         }
         last_cnt = (int)cnt;
@@ -2169,27 +2149,18 @@ static void pull_task(void *arg)
                         }
                     }
 
-                    double pi_ir_pct = -1.0;
-                    if (s_live_rec.ir_n >= 2 && s_live_rec.ir_sum > 0) {
-                        double mean = (double)s_live_rec.ir_sum / (double)s_live_rec.ir_n;
-                        if (mean > 0.0) {
-                            pi_ir_pct = ((double)(s_live_rec.ir_max - s_live_rec.ir_min) / mean) * 100.0;
-                            if (pi_ir_pct > 100.0) pi_ir_pct = 100.0;
-                        }
-                    }
                     struct timeval tv;
                     gettimeofday(&tv, NULL);
                     fprintf(s_live_rec.f_metrics,
-                            "%lld.%06ld,%lu,%u,%u,%u,%u,%u,0,%u,%u,%u,%.2f\n",
+                            "%lld.%06ld,%lu,%u,%u,%u,%u,%u,0,%u,%u,%u\n",
                             (long long)tv.tv_sec, (long)tv.tv_usec,
                             (unsigned long)s_live_rec.metrics_rows,
                             (unsigned)(st_b & 0x01u), 1u,
                             (unsigned)spo2, (unsigned)hr,
                             (unsigned)motion, (unsigned)pi_raw,
                             (unsigned)bat,
-                            (unsigned)(s_live_rec.sec_ppg_cnt > 65535u ? 65535u : s_live_rec.sec_ppg_cnt),
-                            pi_ir_pct);
-                    legacy_live_reset_ir_window(&s_live_rec);
+                            (unsigned)(s_live_rec.sec_ppg_cnt > 65535u ? 65535u : s_live_rec.sec_ppg_cnt));
+                    s_live_rec.sec_ppg_cnt = 0;
                     s_live_rec.metrics_rows++;
                     s_live_rec.last_sample_tick = xTaskGetTickCount();
                     if ((s_live_rec.metrics_rows % 10) == 0) {

@@ -1867,10 +1867,6 @@ typedef struct {
     int64_t prev_raw_us;
     int64_t prev_acc_us;
     int64_t last_metrics_sec;
-    uint64_t ir_sum;
-    uint32_t ir_min;
-    uint32_t ir_max;
-    uint32_t ir_n;
     uint32_t sec_ppg_cnt;
     TickType_t last_sample_tick;
     int16_t acc_x[OX_OXYII_ACC_BATCH_CAP];
@@ -2064,28 +2060,6 @@ static void live_rec_recover_orphan_on_boot(void)
     xSemaphoreGive(s_ops_mtx);
 }
 
-static void live_rec_reset_ir_window(oxyii_live_rec_t *rec)
-{
-    rec->ir_min = UINT32_MAX;
-    rec->ir_max = 0;
-    rec->ir_sum = 0;
-    rec->ir_n = 0;
-    rec->sec_ppg_cnt = 0;
-}
-
-static void live_rec_accum_ir(oxyii_live_rec_t *rec, const uint32_t *ch1, uint16_t n)
-{
-    for (uint16_t i = 0; i < n; i++) {
-        uint32_t v = ch1[i];
-        if (v == 0) continue;
-        if (v < rec->ir_min) rec->ir_min = v;
-        if (v > rec->ir_max) rec->ir_max = v;
-        rec->ir_sum += v;
-        rec->ir_n++;
-    }
-    rec->sec_ppg_cnt += n;
-}
-
 /* Decode Gen2 0x05 or 0x13 payload: [0..1] u16 LE count, then N * (ir:u32, red:u32, mot:u8). */
 static uint16_t decode_oxyii_ppg_payload(const uint8_t *buf, int len,
                                          uint16_t dst_off, uint16_t cap,
@@ -2186,21 +2160,13 @@ static bool live_rec_emit_metrics_row(oxyii_live_rec_t *rec, int64_t sec, long u
                                       uint8_t motion_2, uint8_t pi_raw, uint8_t bat,
                                       uint16_t ppg_cnt)
 {
-    double pi_ir_pct = -1.0;
-    if (rec->ir_n >= 2 && rec->ir_sum > 0) {
-        double mean = (double)rec->ir_sum / (double)rec->ir_n;
-        if (mean > 0.0) {
-            pi_ir_pct = ((double)(rec->ir_max - rec->ir_min) / mean) * 100.0;
-            if (pi_ir_pct > 100.0) pi_ir_pct = 100.0;
-        }
-    }
     fprintf(rec->f_metrics,
-            "%lld.%06ld,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%.2f\n",
+            "%lld.%06ld,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
             (long long)sec, usec,
             (unsigned)pkt_cnt, (unsigned)state, (unsigned)rec_flag,
             (unsigned)spo2, (unsigned)hr, (unsigned)motion, (unsigned)motion_2,
-            (unsigned)pi_raw, (unsigned)bat, (unsigned)ppg_cnt, pi_ir_pct);
-    live_rec_reset_ir_window(rec);
+            (unsigned)pi_raw, (unsigned)bat, (unsigned)ppg_cnt);
+    rec->sec_ppg_cnt = 0;
     rec->metrics_rows++;
     rec->last_metrics_sec = sec;
     rec->last_sample_tick = xTaskGetTickCount();
@@ -2226,7 +2192,7 @@ static esp_err_t live_rec_open_or_resume(oxyii_live_rec_t *rec)
             if (rec->f_metrics) {
                 rec->prev_raw_us = 0;
                 rec->prev_acc_us = 0;
-                live_rec_reset_ir_window(rec);
+                rec->sec_ppg_cnt = 0;
                 rec->active = true;
                 ESP_LOGI(TAG, "live PPG resumed id=%s (metrics=%lu raw_ppg=%lu)",
                          rec->recording_id,
@@ -2247,7 +2213,7 @@ static esp_err_t live_rec_open_or_resume(oxyii_live_rec_t *rec)
     }
     unlink(OX_LIVE_ACTIVE_MARKER);
     memset(rec, 0, sizeof(*rec));
-    live_rec_reset_ir_window(rec);
+    rec->sec_ppg_cnt = 0;
     if (!time_is_usable()) {
         static TickType_t s_last_clk_warn = 0;
         TickType_t now_t = xTaskGetTickCount();
@@ -2302,7 +2268,7 @@ static esp_err_t live_rec_open_or_resume(oxyii_live_rec_t *rec)
         return ESP_FAIL;
     }
 
-    fprintf(rec->f_metrics, "unix_ts,pkt_cnt,state,rec_flag,spo2_pct,hr_bpm,motion,motion_2,pi_raw,battery_pct,ppg_cnt,pi_ir_pct\n");
+    fprintf(rec->f_metrics, "unix_ts,pkt_cnt,state,rec_flag,spo2_pct,hr_bpm,motion,motion_2,pi_raw,battery_pct,ppg_cnt\n");
     fflush(rec->f_metrics);
 
     rec->active = true;
@@ -2381,7 +2347,7 @@ static int live_rec_step(oxyii_live_rec_t *rec)
     }
 
     if (total > 0) {
-        live_rec_accum_ir(rec, s_ppg_ch1, total);
+        rec->sec_ppg_cnt += total;
         struct timeval tv5;
         gettimeofday(&tv5, NULL);
         int64_t now_us = (int64_t)tv5.tv_sec * 1000000LL + (int64_t)tv5.tv_usec;
@@ -2460,7 +2426,7 @@ static int live_rec_drain_auto(oxyii_live_rec_t *rec, bool *out_any_auto,
                                                       s_ppg_ch1, s_ppg_ch2, s_ppg_flg,
                                                       NULL);
             if (valid > 0) {
-                live_rec_accum_ir(rec, s_ppg_ch1, valid);
+                rec->sec_ppg_cnt += valid;
                 if (!live_rec_push_ppg_samples(rec, rx_us, valid, 0u)) {
                     ESP_LOGE(TAG, "live PPG SD write error — closing files");
                     live_rec_pause(rec);

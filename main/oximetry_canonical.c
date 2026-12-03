@@ -1538,10 +1538,9 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
         double ts = 0.0;
         unsigned pkt = 0, state_u = 0, rec_flag = 0, spo2_u = 0, hr_u = 0, mot_u = 0;
         unsigned mot2_u = 0, pi_raw_u = 0, bat_u = 0, ppg_cnt_u = 0;
-        double pi_ir_pct = -1.0;
-        int nf = sscanf(line, "%lf,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%lf",
+        int nf = sscanf(line, "%lf,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u",
                         &ts, &pkt, &state_u, &rec_flag, &spo2_u, &hr_u, &mot_u,
-                        &mot2_u, &pi_raw_u, &bat_u, &ppg_cnt_u, &pi_ir_pct);
+                        &mot2_u, &pi_raw_u, &bat_u, &ppg_cnt_u);
         if (nf < 7) continue;
         int64_t cur_sec = (int64_t)ts;
         if (prev_sec >= 0 && cur_sec > prev_sec + 1) {
@@ -1566,11 +1565,7 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
         rec3[2] = (mot_u <= 255) ? (uint8_t)mot_u : 255;
 
         int16_t pi_x100 = OXIMETRY_CANONICAL_SNT_MISSING;
-        if (nf >= 12 && pi_ir_pct >= 0.0) {
-            double scaled = pi_ir_pct * 100.0 + 0.5;
-            if (scaled > 30000.0) scaled = 30000.0;
-            pi_x100 = (int16_t)scaled;
-        } else if (nf >= 9 && pi_raw_u > 0 && pi_raw_u <= 255) {
+        if (nf >= 9 && pi_raw_u > 0 && pi_raw_u <= 255) {
             pi_x100 = (int16_t)(pi_raw_u * 10u);
         }
 

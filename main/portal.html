@@ -5620,6 +5620,7 @@ function parseOximetrySnt(buf) {
         if (aPi) {
           var piRaw = aPi[i];
           var piVal = (piRaw === mPi || piRaw == null) ? NaN : piRaw * scPi;
+          if (piVal <= 0 || piVal > 25.5) piVal = NaN;
           out.pi.push(piVal);
           if (!isNaN(piVal)) out.hasPi = true;
         }
@@ -6030,7 +6031,7 @@ var DASH_SIGNALS = [
   { key:'motion',  label:'Motion',          unit:'',    src:'oxi', ch:'motion',
     minKey:null, maxKey:null,            color:'#a78bfa',           y:{min:0,max:null},   height:200, decimals:0 },
   { key:'pi',      label:'Perfusion Index', unit:'%',   src:'oxi', ch:'pi',
-    minKey:null, maxKey:null,            color:'#2dd4bf',           y:{min:0,max:null},   height:200, decimals:2 }
+    minKey:null, maxKey:null,            color:'#2dd4bf',           y:{range:function(u,dMin,dMax){if(dMax==null||!isFinite(dMax))return[0,10];return[0,Math.min(26,Math.max(4,Math.ceil(dMax*1.15)))];}}, height:200, decimals:1 }
 ];
 
 /* ── AS11 data-gating window ────────────────────────────────────────────

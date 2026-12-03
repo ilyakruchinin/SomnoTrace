@@ -45,7 +45,7 @@ Live measurements against real hardware (`Oxyfit 0677` FW `1.4.0` and `SHQO2Pro 
   - Live GATT discovery on `Oxyfit 0677` (`E7:9D:9A:62:6B:62`, FW `1.4.0`) exposed only Viatom service `14839ac4-...`, Nordic DFU `0000fe59-...`, GAP `1800`, GATT `1801`, and DIS `180A`.
   - Moving-hand tests confirmed `0x1C` byte `8` stays constant (`0xE0` = `224`) even while `0x17[9]` scalar `motion` rises (`28 → 44`).
   - Live opcode sweeps across `0x06..0x0F` and `0x25..0xF0` returned only existing documented commands — Gen1 hardware exposes motion solely as the 1 Hz scalar `0x17[9]`.
-- **Optimal Gen1 link & drain loop:** On entering `OX_PROBE_LIVE_PPG`, request faster connection parameters matching `Oxyfit` GAP PPCP (`itvl = 7.5–20 ms`, `latency = 0`, `supervision_timeout = 4000 ms`) via `ble_gap_update_params()` and non-fatal ATT MTU exchange. Poll `0x17` at `1000 ms`, burst-drain `0x1C(0x00)` back-to-back until `cnt < 50` (up to 12 calls), accumulate 1 Hz optical IR `pi_ir_pct`, then sleep adaptively (`450 ms` or time until next `1000 ms` metrics tick).
+- **Optimal Gen1 link & drain loop:** On entering `OX_PROBE_LIVE_PPG`, request faster connection parameters matching `Oxyfit` GAP PPCP (`itvl = 7.5–20 ms`, `latency = 0`, `supervision_timeout = 4000 ms`) via `ble_gap_update_params()` and non-fatal ATT MTU exchange. Poll `0x17` at `1000 ms`, burst-drain `0x1C(0x00)` back-to-back until `cnt < 50` (up to 12 calls), then sleep adaptively (`450 ms` or time until next `1000 ms` metrics tick).
 
 ### 4.2 Gen2 (`OxyII` — `e8fb0001-a14b-98f9-831b-4e2941d01248`)
 
@@ -63,10 +63,10 @@ Live measurements against real hardware (`Oxyfit 0677` FW `1.4.0` and `SHQO2Pro 
 ### 4.3 Lifecycle, Toilet Breaks & Live-Only Finalization
 
 - While worn (`metrics_rows > 0`), transient off-finger readings are debounced time-based (**12 s** continuous off-finger) before finalizing (safe across both 1.65 Hz `0x11` auto-push and 1 Hz polled ticks).
-- On BLE disconnect or SD pause while worn, `.ppg.gz` (`PPG1` + `ACC1`) and `metrics_*.csv` (12 columns including 1 Hz optical IR `pi_ir_pct`) are flushed, `fsync()`ed, and kept resumable for **30 minutes** (`5 s` scan cadence). On reconnect within the window, `metrics_*.csv` appends (`"a"`) and `.ppg.gz` appends (`"ab"`) new gzip members marked with `PPG_FLAG_DISCONTINUITY`.
+- On BLE disconnect or SD pause while worn, `.ppg.gz` (`PPG1` + `ACC1`) and `metrics_*.csv` (11 columns including ring-reported 1 Hz `pi_raw` in `×0.1%` units) are flushed, `fsync()`ed, and kept resumable for **30 minutes** (`5 s` scan cadence). On reconnect within the window, `metrics_*.csv` appends (`"a"`) and `.ppg.gz` appends (`"ab"`) new gzip members marked with `PPG_FLAG_DISCONTINUITY`.
 - **Live-only sleep end (`OX_PROBE_LIVE_PPG`):** When off-finger is confirmed:
   1. SomnoTrace stops `0x10(0x00)` (if streaming), flushes/closes `.ppg.gz` & `metrics_*.csv`, and **disconnects immediately without downloading ring memory files** (`Format A` or `VLD3`).
-  2. `oximetry_canonical_convert_live_metrics()` converts the 12-column `metrics_*.csv` into canonical Format A `source.bin` + **6-channel `SNTv3` `vitals.snt`** (`spo2`, `pulse_rate`, `motion`, `sample_status`, `source_status`, `perfusion_index` scale `0.01`, unit `%`), sets `source_kind: "live_ppg"` in `recording.json`, and queues `somno_ml` + SleepHQ/SMB uploads.
+  2. `oximetry_canonical_convert_live_metrics()` converts `metrics_*.csv` into canonical Format A `source.bin` + **6-channel `SNTv4` `vitals.snt`** (`spo2`, `pulse_rate`, `motion`, `sample_status`, `source_status`, `pi_pct` scale `0.01`, unit `%`, populated directly from `pi_raw * 10`), sets `source_kind: "live_ppg"` in `recording.json`, and queues `somno_ml` + SleepHQ/SMB uploads.
   3. An active marker (`.active.json` / `.active_legacy.json`) recovers orphaned sessions into 6-channel `SNTv3` after an unexpected reboot.
 - Standard `OX_PROBE_PERSISTENT` and `OX_PROBE_LEGACY` modes remain 100% unchanged (downloading stored ring files into 5-channel `SNTv3`).
 
