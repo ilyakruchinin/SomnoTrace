@@ -333,6 +333,104 @@ testStageRefresh().then(() => {
   assert.strictEqual(panCtx.dashPan.active, false);
   assert.strictEqual(overEl.style.cursor, '');
 
+  // 5. Concatenated multi-member gzip SNTv4 decompression & decoding
+  const zlib = require('zlib');
+  const sntCtx = vm.createContext({
+    TextDecoder,
+    BigInt,
+    Uint8Array, Uint16Array, Uint32Array, Int32Array, Float64Array, DataView, ArrayBuffer,
+    SNT_HDR_SIZE: 28,
+    SNT_MISSING_V1: -1,
+    SNT_MISSING_V2: -32768,
+  });
+  for (const fn of ['snt4MaybeGunzip', 'parseSntV4', 'snt4AdjustMs', 'snt4GetChannelMeta',
+                    'snt4TotalSamples', 'parseOximetrySnt', 'parseSst',
+                    'parseSntBrpV4', 'parseSntPldV4', 'parseSntSa2V4',
+                    'parseSntBrp', 'parseSntPld', 'parseSntSa2']) {
+    vm.runInContext(getFunction(fn), sntCtx);
+  }
+
+  function tlv(type, flags, sid, payload) {
+    const out = Buffer.allocUnsafe(8 + payload.length);
+    out.writeUInt8(type, 0);
+    out.writeUInt8(flags, 1);
+    out.writeUInt16LE(sid, 2);
+    out.writeUInt32LE(payload.length, 4);
+    payload.copy(out, 8);
+    return out;
+  }
+  function sntBlock(startUs, durUs, planes) {
+    const n = planes[0].length;
+    const body = Buffer.allocUnsafe(24 + planes.length * n * 2);
+    body.writeBigInt64LE(BigInt(startUs), 0);
+    body.writeBigUint64LE(BigInt(durUs), 8);
+    body.writeUInt32LE(n, 16);
+    body.writeUInt16LE(0, 20);
+    body.writeUInt8(0, 22); /* RAW */
+    body.writeUInt8(0, 23);
+    let p = 24;
+    for (const pl of planes) {
+      for (let i = 0; i < n; i++) {
+        body.writeInt16LE(pl[i], p);
+        p += 2;
+      }
+    }
+    return body;
+  }
+  const preamble = Buffer.from([0x53, 0x4e, 0x54, 0x34, 1, 0, 0, 0]);
+  const schFlow = JSON.stringify({
+    stream_type: 'cpap.flow_mm', source: 'edf_import', kind: 'periodic',
+    period_us: [1000000, 1], default_encoding: 0,
+    channels: [
+      { name: 'flow_min', unit: 'L/min', dtype: 'i16', scale: 0.6, missing: -32768 },
+      { name: 'flow_max', unit: 'L/min', dtype: 'i16', scale: 0.6, missing: -32768 },
+    ],
+  });
+  const schOx = JSON.stringify({
+    stream_type: 'ox.vitals', source: 'wellue_oxyii', kind: 'periodic',
+    period_us: [1000000, 1], default_encoding: 0,
+    channels: [
+      { name: 'spo2', unit: '%', dtype: 'i16', scale: 0.01, missing: -32768 },
+      { name: 'pulse', unit: 'bpm', dtype: 'i16', scale: 0.01, missing: -32768 },
+      { name: 'motion', unit: 'raw', dtype: 'i16', scale: 1, missing: -32768 },
+      { name: 'status', unit: 'mask', dtype: 'i16', scale: 1, missing: -32768 },
+    ],
+  });
+  const m0 = Buffer.concat([preamble, tlv(1, 0, 1, Buffer.from(schFlow))]);
+  const m1 = tlv(2, 0, 1, sntBlock(1796000000000000, 3000000, [[-10, 0, 10], [10, 20, 30]]));
+  const m2 = tlv(2, 0, 1, sntBlock(1796000003000000, 2000000, [[5, 15], [25, 35]]));
+  const m3 = tlv(3, 0, 2, Buffer.from('{"t_us":1796000001000000,"dur_us":10000000,"type":"OA"}\n'));
+  const rawMulti = Buffer.concat([m0, m1, m2, m3]);
+  const gzMulti = Buffer.concat([
+    zlib.gzipSync(m0, { level: 0 }),
+    zlib.gzipSync(m1, { level: 1 }),
+    zlib.gzipSync(m2, { level: 6 }),
+    zlib.gzipSync(m3, { level: 9 }),
+  ]);
+  const gunz = Buffer.from(sntCtx.snt4MaybeGunzip(
+    gzMulti.buffer.slice(gzMulti.byteOffset, gzMulti.byteOffset + gzMulti.byteLength)));
+  assert(gunz.equals(rawMulti), 'multi-member gzip output must match raw SNT4 bytes');
+  const v4 = sntCtx.parseSntV4(
+    gzMulti.buffer.slice(gzMulti.byteOffset, gzMulti.byteOffset + gzMulti.byteLength));
+  assert(v4 && v4.events.length === 1, 'decoded event from trailing member');
+  const brp = sntCtx.parseSntBrpV4(v4, 'cpap.flow_mm');
+  assert.strictEqual(brp.t.length, 5, 'decoded all samples across concatenated members');
+
+  /* Torn trailing bytes after complete members keep verified prefix intact */
+  const torn = Buffer.concat([gzMulti, Buffer.from([0x1f, 0x8b, 0x08, 0x00, 1, 2, 3])]);
+  const gunzTorn = Buffer.from(sntCtx.snt4MaybeGunzip(
+    torn.buffer.slice(torn.byteOffset, torn.byteOffset + torn.byteLength)));
+  assert(gunzTorn.equals(rawMulti), 'torn tail must preserve all verified prefix members');
+
+  /* Oximetry multi-member decode */
+  const oxM0 = Buffer.concat([preamble, tlv(1, 0, 1, Buffer.from(schOx))]);
+  const oxM1 = tlv(2, 0, 1, sntBlock(1796000000000000, 2000000, [[9700, 9800], [6500, 6600], [0, 1], [0, 0]]));
+  const oxGz = Buffer.concat([zlib.gzipSync(oxM0), zlib.gzipSync(oxM1)]);
+  const oxParsed = sntCtx.parseOximetrySnt(
+    oxGz.buffer.slice(oxGz.byteOffset, oxGz.byteOffset + oxGz.byteLength));
+  assert(oxParsed && oxParsed.t.length === 2 && oxParsed.validCount === 2,
+         'multi-member oximetry SNTv4 decoded cleanly');
+
   console.log('dashboard missing-data panels, stage refresh, stream quality, and right-drag pan: passed');
 }).catch(err => {
   console.error(err);

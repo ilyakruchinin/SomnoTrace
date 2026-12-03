@@ -162,9 +162,13 @@ static esp_err_t oximetry_file_handler(httpd_req_t *req)
 
     httpd_resp_set_type(req, strcmp(track, "events") == 0 ? "application/jsonl" :
                         "application/octet-stream");
+    httpd_resp_set_type(req, strcmp(track, "events") == 0 ? "application/jsonl" :
+                        "application/octet-stream");
     httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=3600");
+    /* Do NOT set Content-Encoding: gzip on SNTv4 tracks: browsers truncate
+     * HTTP gzip decoding after member 0 of concatenated multi-member gzip
+     * streams.  portal.html inflates all concatenated members in JS. */
     if (is_gzip) {
-        httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
         httpd_resp_set_hdr(req, "Accept-Ranges", "none");
     } else {
         httpd_resp_set_hdr(req, "Accept-Ranges", "bytes");

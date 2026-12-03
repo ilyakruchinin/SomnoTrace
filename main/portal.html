@@ -5085,7 +5085,250 @@ var dashClampToCpap = false;
 var dashPreferAs11Oxi = false;
 
 /* ── SNTv4 container decoder (spec v1: SNT4 + TLVs 0x01..0x05) ─────── */
+/* Decompress concatenated multi-member RFC 1952 gzip streams (RFC 1951 DEFLATE)
+ * into a flat ArrayBuffer.  Browsers stop HTTP Content-Encoding:gzip decoding
+ * (and WHATWG DecompressionStream('gzip')) after member 0, silently losing the
+ * rest of multi-block SNTv4 files.  Non-gzip buffers pass through unchanged;
+ * torn trailing members stop cleanly while preserving verified prefix members. */
+function snt4MaybeGunzip(buf) {
+  if (!buf || buf.byteLength < 2) return buf;
+  var src = new Uint8Array(buf);
+  if (src[0] !== 0x1f || src[1] !== 0x8b) return buf;
+
+  var CRC_TBL = snt4MaybeGunzip._crcTbl;
+  if (!CRC_TBL) {
+    CRC_TBL = new Uint32Array(256);
+    for (var n = 0; n < 256; n++) {
+      var c = n;
+      for (var k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      CRC_TBL[n] = c >>> 0;
+    }
+    snt4MaybeGunzip._crcTbl = CRC_TBL;
+  }
+  function crc32(u8, len) {
+    var c = 0xffffffff;
+    for (var i = 0; i < len; i++) c = CRC_TBL[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+
+  var CL_ORD = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+  var LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+                  35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+  var LEN_EXT  = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+                  3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+  var DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+                   257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+  var DIST_EXT  = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+                   7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+
+  function buildTree(lens, off, count) {
+    var counts = new Int32Array(16);
+    var maxLen = 0;
+    for (var i = 0; i < count; i++) {
+      var l = lens[off + i];
+      if (l > 0) {
+        counts[l]++;
+        if (l > maxLen) maxLen = l;
+      }
+    }
+    var offs = new Int32Array(16);
+    for (var b = 1; b < 16; b++) offs[b] = offs[b - 1] + counts[b - 1];
+    var syms = new Int32Array(count);
+    for (var s = 0; s < count; s++) {
+      var ls = lens[off + s];
+      if (ls > 0) syms[offs[ls]++] = s;
+    }
+    return { maxLen: maxLen, counts: counts, syms: syms };
+  }
+
+  var FIX_LIT = snt4MaybeGunzip._fixLit;
+  var FIX_DIST = snt4MaybeGunzip._fixDist;
+  if (!FIX_LIT) {
+    var fl = new Uint8Array(288);
+    for (var fi = 0; fi <= 143; fi++) fl[fi] = 8;
+    for (var fi2 = 144; fi2 <= 255; fi2++) fl[fi2] = 9;
+    for (var fi3 = 256; fi3 <= 279; fi3++) fl[fi3] = 7;
+    for (var fi4 = 280; fi4 <= 287; fi4++) fl[fi4] = 8;
+    FIX_LIT = buildTree(fl, 0, 288);
+    var fd = new Uint8Array(32);
+    for (var fdi = 0; fdi < 32; fdi++) fd[fdi] = 5;
+    FIX_DIST = buildTree(fd, 0, 32);
+    snt4MaybeGunzip._fixLit = FIX_LIT;
+    snt4MaybeGunzip._fixDist = FIX_DIST;
+  }
+
+  var chunks = [];
+  var totalOut = 0;
+  var pos = 0;
+
+  while (pos + 18 <= src.length) {
+    if (src[pos] !== 0x1f || src[pos + 1] !== 0x8b ||
+        src[pos + 2] !== 0x08 || (src[pos + 3] & 0xe0) !== 0) {
+      break;
+    }
+    var flg = src[pos + 3];
+    var bp = pos + 10;
+    if (flg & 0x04) {
+      if (bp + 2 > src.length) break;
+      var xlen = src[bp] | (src[bp + 1] << 8);
+      bp += 2 + xlen;
+    }
+    if (flg & 0x08) { while (bp < src.length && src[bp++] !== 0) {} }
+    if (flg & 0x10) { while (bp < src.length && src[bp++] !== 0) {} }
+    if (flg & 0x02) bp += 2;
+    if (bp + 8 > src.length) break;
+
+    var endLimit = src.length - 8;
+    var bb = 0, nb = 0;
+    var out = new Uint8Array(32768);
+    var outLen = 0;
+    var memberOk = true;
+
+    function take(n) {
+      while (nb < n) {
+        if (bp >= endLimit) throw new Error('eof');
+        bb |= (src[bp++] << nb);
+        nb += 8;
+      }
+      var v = bb & ((1 << n) - 1);
+      bb >>>= n;
+      nb -= n;
+      return v;
+    }
+    function decSym(tbl) {
+      var code = 0, first = 0, index = 0;
+      for (var len = 1; len <= tbl.maxLen; len++) {
+        if (nb === 0) {
+          if (bp >= endLimit) throw new Error('eof');
+          bb |= (src[bp++] << nb);
+          nb += 8;
+        }
+        code |= (bb & 1);
+        bb >>>= 1;
+        nb--;
+        var cnt = tbl.counts[len];
+        if (code - cnt < first) return tbl.syms[index + (code - first)];
+        index += cnt;
+        first += cnt;
+        first <<= 1;
+        code <<= 1;
+      }
+      throw new Error('huff');
+    }
+    function ensureOut(need) {
+      if (outLen + need <= out.length) return;
+      var cap = out.length;
+      while (cap < outLen + need) cap *= 2;
+      var nbBuf = new Uint8Array(cap);
+      nbBuf.set(out.subarray(0, outLen));
+      out = nbBuf;
+    }
+
+    try {
+      var bfinal = 0;
+      do {
+        bfinal = take(1);
+        var btype = take(2);
+        if (btype === 0) {
+          bp -= (nb >> 3); bb = 0; nb = 0;
+          if (bp + 4 > endLimit) throw new Error('eof');
+          var slen = src[bp] | (src[bp + 1] << 8);
+          var nlen = src[bp + 2] | (src[bp + 3] << 8);
+          bp += 4;
+          if ((slen ^ 0xffff) !== nlen || bp + slen > endLimit) throw new Error('stored');
+          ensureOut(slen);
+          out.set(src.subarray(bp, bp + slen), outLen);
+          outLen += slen;
+          bp += slen;
+        } else if (btype === 1 || btype === 2) {
+          var litT = FIX_LIT, distT = FIX_DIST;
+          if (btype === 2) {
+            var hlit = take(5) + 257;
+            var hdist = take(5) + 1;
+            var hclen = take(4) + 4;
+            var clLens = new Uint8Array(19);
+            for (var ci = 0; ci < hclen; ci++) clLens[CL_ORD[ci]] = take(3);
+            var clT = buildTree(clLens, 0, 19);
+            var totalL = hlit + hdist;
+            var allLens = new Uint8Array(totalL);
+            var li = 0;
+            while (li < totalL) {
+              var cs = decSym(clT);
+              if (cs < 16) {
+                allLens[li++] = cs;
+              } else {
+                var repVal = 0, repCnt = 0;
+                if (cs === 16) {
+                  if (li === 0) throw new Error('rep');
+                  repVal = allLens[li - 1];
+                  repCnt = 3 + take(2);
+                } else if (cs === 17) {
+                  repCnt = 3 + take(3);
+                } else {
+                  repCnt = 11 + take(7);
+                }
+                if (li + repCnt > totalL) throw new Error('rep');
+                while (repCnt--) allLens[li++] = repVal;
+              }
+            }
+            litT = buildTree(allLens, 0, hlit);
+            distT = buildTree(allLens, hlit, hdist);
+          }
+          for (;;) {
+            var sym = decSym(litT);
+            if (sym < 256) {
+              ensureOut(1);
+              out[outLen++] = sym;
+            } else if (sym === 256) {
+              break;
+            } else {
+              var lidx = sym - 257;
+              if (lidx < 0 || lidx >= LEN_BASE.length) throw new Error('len');
+              var matchLen = LEN_BASE[lidx] + (LEN_EXT[lidx] ? take(LEN_EXT[lidx]) : 0);
+              var dsym = decSym(distT);
+              if (dsym < 0 || dsym >= DIST_BASE.length) throw new Error('dist');
+              var matchDist = DIST_BASE[dsym] + (DIST_EXT[dsym] ? take(DIST_EXT[dsym]) : 0);
+              if (matchDist > outLen) throw new Error('back');
+              ensureOut(matchLen);
+              for (var mi = 0; mi < matchLen; mi++) {
+                out[outLen] = out[outLen - matchDist];
+                outLen++;
+              }
+            }
+          }
+        } else {
+          throw new Error('btype');
+        }
+      } while (!bfinal);
+      bp -= (nb >> 3); bb = 0; nb = 0;
+      if (bp + 8 > src.length) throw new Error('trailer');
+      var expCrc = ((src[bp]) | (src[bp + 1] << 8) | (src[bp + 2] << 16) | (src[bp + 3] << 24)) >>> 0;
+      var expLen = ((src[bp + 4]) | (src[bp + 5] << 8) | (src[bp + 6] << 16) | (src[bp + 7] << 24)) >>> 0;
+      if (crc32(out, outLen) !== expCrc || (outLen >>> 0) !== expLen) throw new Error('crc');
+      bp += 8;
+    } catch (e) {
+      memberOk = false;
+    }
+
+    if (!memberOk) break;
+    chunks.push(out.subarray(0, outLen));
+    totalOut += outLen;
+    pos = bp;
+  }
+
+  if (!chunks.length) return null;
+  if (chunks.length === 1) return chunks[0].slice().buffer;
+  var joined = new Uint8Array(totalOut);
+  var jOff = 0;
+  for (var ki = 0; ki < chunks.length; ki++) {
+    joined.set(chunks[ki], jOff);
+    jOff += chunks[ki].length;
+  }
+  return joined.buffer;
+}
+
 function parseSntV4(buf) {
+  if (typeof snt4MaybeGunzip === 'function') buf = snt4MaybeGunzip(buf);
   if (!buf || buf.byteLength < 8) return null;
   var bytes = new Uint8Array(buf);
   var dv = new DataView(buf);
@@ -5338,6 +5581,7 @@ function snt4TotalSamples(st) {
 }
 
 function parseOximetrySnt(buf) {
+  if (typeof snt4MaybeGunzip === 'function') buf = snt4MaybeGunzip(buf);
   if (!buf || buf.byteLength < 8) return null;
   var d0 = new DataView(buf);
   if (d0.getUint32(0, true) === 0x34544e53) {
@@ -5422,6 +5666,7 @@ function parseOximetrySnt(buf) {
  * 0xFF = missing/insufficient.  Returns null on any format problem or when
  * the INSUFFICIENT flag marks a presence-guard stub. */
 function parseSst(buf) {
+  if (typeof snt4MaybeGunzip === 'function') buf = snt4MaybeGunzip(buf);
   if (!buf || buf.byteLength < 8) return null;
   var d = new DataView(buf);
   if (d.getUint32(0, true) === 0x34544e53) {
@@ -5686,8 +5931,8 @@ function loadOximetryData(noonDay) {
     return Promise.all(selected.map(function(item) {
       var base = '/api/oximetry/file?id=' + encodeURIComponent(item.recording_id);
       return Promise.all([
-        fetch(base + '&track=vitals').then(function(r){ return r.ok ? r.arrayBuffer() : null; }),
-        fetch(base + '&track=stages').then(function(r){ return r.ok ? r.arrayBuffer() : null; })
+        fetch(base + '&track=vitals&v=4').then(function(r){ return r.ok ? r.arrayBuffer() : null; }),
+        fetch(base + '&track=stages&v=4').then(function(r){ return r.ok ? r.arrayBuffer() : null; })
       ]).then(function(res){
           var p = parseOximetrySnt(res[0]);
           if (!p) return {parseError:true, recordingId:item.recording_id};
@@ -6252,6 +6497,7 @@ function parseSntSa2V4(v4) {
 }
 
 function parseSntBrp(buf) {
+  if (typeof snt4MaybeGunzip === 'function') buf = snt4MaybeGunzip(buf);
   if (typeof parseSntV4 === 'function' && buf && buf.byteLength >= 8 &&
       new DataView(buf).getUint32(0, true) === 0x34544e53) {
     return parseSntBrpV4(parseSntV4(buf));
@@ -6321,6 +6567,7 @@ function parseSntBrp(buf) {
  *   Snore          dig*0.01            (phys 0..5, dimensionless index)
  *   FlowLim        dig*0.01            (phys 0..1, dimensionless index) */
 function parseSntPld(buf) {
+  if (typeof snt4MaybeGunzip === 'function') buf = snt4MaybeGunzip(buf);
   if (typeof parseSntV4 === 'function' && buf && buf.byteLength >= 8 &&
       new DataView(buf).getUint32(0, true) === 0x34544e53) {
     return parseSntPldV4(parseSntV4(buf));
@@ -6355,6 +6602,7 @@ function parseSntPld(buf) {
  * Missing-data sentinel -> NaN.
  * Scaling: pulse dig*0.01 = bpm, spo2 dig*0.01 = %. */
 function parseSntSa2(buf) {
+  if (typeof snt4MaybeGunzip === 'function') buf = snt4MaybeGunzip(buf);
   if (typeof parseSntV4 === 'function' && buf && buf.byteLength >= 8 &&
       new DataView(buf).getUint32(0, true) === 0x34544e53) {
     return parseSntSa2V4(parseSntV4(buf));
@@ -6666,7 +6914,7 @@ function buildSignalData(sig, range, cols) {
  * Avoids parallel range requests to reduce socket pressure on the ESP32's
  * synchronous HTTP server (10 max sockets, shared with WebSocket logs). */
 function fetchSntFile(sessionId, noonDay, type) {
-  var url = '/api/session/file?session=' + sessionId + '&date=' + noonDay + '&type=' + type;
+  var url = '/api/session/file?session=' + sessionId + '&date=' + noonDay + '&type=' + type + '&v=4';
   return fetch(url).then(function(r) {
     if (!r.ok) return null;
     return r.arrayBuffer();
@@ -7174,7 +7422,7 @@ function loadEvents(noonDay, loadId) {
     chain = chain.then(function() {
       if (loadId !== dashLoadId) return null;
       if (s.has_overview || (s.fmt || 1) >= 4) {
-        return fetch('/api/session/file?session=' + s.id + '&date=' + noonDay + '&type=overview')
+        return fetch('/api/session/file?session=' + s.id + '&date=' + noonDay + '&type=overview&v=4')
           .then(function(r){ return r.ok ? r.arrayBuffer() : null; })
           .then(function(buf){
             var v4 = buf ? parseSntV4(buf) : null;

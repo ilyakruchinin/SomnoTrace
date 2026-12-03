@@ -60,7 +60,7 @@ int snt4_truncate_torn_tail(const char *path, uint64_t *bytes_trimmed_out);
 /* Probe file magic (handles both gzip-wrapped SNT4 and uncompressed legacy formats). */
 snt_file_fmt_t snt4_detect_file_format(const char *path);
 
-/* Quick 2-byte gzip header check (used by HTTP servers for Content-Encoding: gzip). */
+/* Quick 2-byte gzip header check (used to detect gzip-wrapped SNTv4 files). */
 bool snt4_file_is_gzip(const char *path);
 
 #ifdef __cplusplus

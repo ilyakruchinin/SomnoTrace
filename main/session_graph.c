@@ -1361,8 +1361,11 @@ esp_err_t session_file_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "application/octet-stream");
     httpd_resp_set_hdr(req, "Content-Disposition", "attachment");
     httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=3600");
+    /* Do NOT set Content-Encoding: gzip on SNTv4 files: they use concatenated
+     * multi-member RFC 1952 gzip, and browsers stop HTTP gzip decoding after
+     * member 0, silently truncating the rest of the session.  portal.html
+     * inflates all concatenated members in JS.  Still disable Range slicing. */
     if (is_gzip) {
-        httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
         httpd_resp_set_hdr(req, "Accept-Ranges", "none");
     } else {
         httpd_resp_set_hdr(req, "Accept-Ranges", "bytes");
