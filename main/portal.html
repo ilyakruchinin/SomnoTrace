@@ -4176,6 +4176,10 @@ function renderBackendRow(b) {
     glyph = '&#10003;'; gcol = 'var(--success)';
   } else if (uTotal === 0) {
     rightTxt = 'No data yet';
+  } else if (b.pending === 0) {
+    var skipped = uTotal - uDone;
+    rightTxt = 'Up to date (' + skipped + ' skipped)';
+    glyph = '&#10003;'; gcol = 'var(--text-muted)';
   } else {
     rightTxt = (uTotal - uDone) + ' pending';
   }

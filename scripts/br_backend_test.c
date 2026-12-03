@@ -337,6 +337,9 @@ int main(void)
     response = "{\"results\":[{\"filename\":\"20260102015549.bin\",\"status\":\"rejected\",\"reason\":\"unrecognised format\"}]}";
     reset();
     assert(br_put_oximetry(&ref) == UPLOAD_ERR_UNIT_REJECTED && marks == 0);
+    response = "{\"results\":[{\"filename\":\"20260102015549.bin\",\"status\":\"rejected\",\"reason\":\"recording too short\"}]}";
+    reset();
+    assert(br_put_oximetry(&ref) == UPLOAD_OK && marks == 0);
     response = "{\"results\":[{\"filename\":\"20260102015549.bin\",\"status\":\"rejected\",\"reason\":\"storage error\"}]}";
     reset();
     assert(br_put_oximetry(&ref) == UPLOAD_ERR_TRANSIENT && marks == 0);

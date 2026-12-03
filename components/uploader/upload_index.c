@@ -23,6 +23,7 @@
  */
 
 #include "upload_index.h"
+#include "upload_park.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -600,10 +601,14 @@ int upload_index_backend_pending(int slot, int max_days)
 {
     int n = 0;
     if (max_days <= 0) max_days = UPLOAD_DEFAULT_MAX_DAYS;
+    uint32_t now = (uint32_t)time(NULL);
     for (int i = 0; i < s_n_days && i < max_days; i++) {
         upload_day_t *d = s_days[i];
         for (int g = 0; g < d->n_groups; g++) {
-            if (d->groups[g].be[slot].status != UG_OK) n++;
+            const upload_unit_t *u = &d->groups[g].be[slot];
+            if (u->status != UG_OK &&
+                !upload_park_active(u->status == UG_FAILED, u->attempts,
+                                    u->last_try_s, now)) n++;
         }
     }
     return n;
