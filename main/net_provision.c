@@ -69,6 +69,7 @@
 #include "web_auth.h"
 #include "http_query.h"
 #include "esp_app_desc.h"
+#include "esp_rom_crc.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "cJSON.h"
@@ -878,35 +879,55 @@ static bool form_get(const char *body, const char *key, char *out, size_t out_si
 /* ------------------------------------------------------------------ */
 /*  Web pages                                                         */
 /* ------------------------------------------------------------------ */
-extern const char _binary_portal_html_start[];
-extern const char _binary_portal_html_end[];
-#define PORTAL_HTML_START _binary_portal_html_start
-#define PORTAL_HTML_LEN   ((size_t)(_binary_portal_html_end - _binary_portal_html_start))
+extern const char _binary_portal_html_gz_start[];
+extern const char _binary_portal_html_gz_end[];
+#define PORTAL_HTML_GZ_START _binary_portal_html_gz_start
 
 extern const char _binary_zones_json_start[];
 extern const char _binary_zones_json_end[];
 #define ZONES_JSON_START _binary_zones_json_start
-#define ZONES_JSON_LEN   ((size_t)(_binary_zones_json_end - _binary_zones_json_start))
 
-extern const char _binary_uPlot_iife_min_js_start[];
-extern const char _binary_uPlot_iife_min_js_end[];
-#define UPLOT_JS_START _binary_uPlot_iife_min_js_start
-#define UPLOT_JS_LEN   ((size_t)(_binary_uPlot_iife_min_js_end - _binary_uPlot_iife_min_js_start))
+extern const char _binary_uPlot_iife_min_js_gz_start[];
+extern const char _binary_uPlot_iife_min_js_gz_end[];
+#define UPLOT_JS_GZ_START _binary_uPlot_iife_min_js_gz_start
 
 extern const char _binary_uPlot_min_css_start[];
 extern const char _binary_uPlot_min_css_end[];
 #define UPLOT_CSS_START _binary_uPlot_min_css_start
-#define UPLOT_CSS_LEN   ((size_t)(_binary_uPlot_min_css_end - _binary_uPlot_min_css_start))
 
-extern const char _binary_logo_full_svg_start[];
-extern const char _binary_logo_full_svg_end[];
-#define LOGO_FULL_SVG_START _binary_logo_full_svg_start
+extern const char _binary_logo_full_svg_gz_start[];
+extern const char _binary_logo_full_svg_gz_end[];
+#define LOGO_FULL_SVG_GZ_START _binary_logo_full_svg_gz_start
 
 extern const char _binary_logo_small_svg_start[];
 extern const char _binary_logo_small_svg_end[];
 #define LOGO_SMALL_SVG_START _binary_logo_small_svg_start
 
-/* portal.html and uPlot assets are embedded via CMakeLists.txt target_add_binary_data */
+static inline size_t portal_html_gz_len(void)
+{
+    /* (_binary_*_end - _binary_*_start) are ends of one EMBED_FILES blob.
+     * Both cppcheck suppressions (v2.13 comparePointers, v2.19 subtractPointers)
+     * are kept for CI and local lint compatibility. */
+    /* cppcheck-suppress comparePointers */
+    /* cppcheck-suppress subtractPointers */
+    return (size_t)(_binary_portal_html_gz_end - _binary_portal_html_gz_start);
+}
+
+static inline size_t uplot_js_gz_len(void)
+{
+    /* cppcheck-suppress comparePointers */
+    /* cppcheck-suppress subtractPointers */
+    return (size_t)(_binary_uPlot_iife_min_js_gz_end - _binary_uPlot_iife_min_js_gz_start);
+}
+
+static inline size_t logo_full_svg_gz_len(void)
+{
+    /* cppcheck-suppress comparePointers */
+    /* cppcheck-suppress subtractPointers */
+    return (size_t)(_binary_logo_full_svg_gz_end - _binary_logo_full_svg_gz_start);
+}
+
+/* portal.html.gz, uPlot, and SVG assets are embedded via CMakeLists.txt */
 
 
 static esp_err_t redirect_to_portal(httpd_req_t *req)
@@ -933,29 +954,32 @@ static esp_err_t http_404_error_handler(httpd_req_t *req, httpd_err_code_t err)
 
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
-    httpd_resp_set_type(req, "text/html");
+    static char s_portal_etag[32] = "";
+    size_t gz_len = portal_html_gz_len();
+    if (!s_portal_etag[0]) {
+        uint32_t crc = esp_rom_crc32_le(0, (const uint8_t *)PORTAL_HTML_GZ_START, gz_len);
+        snprintf(s_portal_etag, sizeof(s_portal_etag), "\"%08lx-%zx\"",
+                 (unsigned long)crc, gz_len);
+    }
+
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    httpd_resp_set_hdr(req, "ETag", s_portal_etag);
+    httpd_resp_set_hdr(req, "Vary", "Accept-Encoding");
     /* The page may hold a login form: never let another site frame it. */
     httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
     httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
-    httpd_resp_set_hdr(req, "Connection", "close");
-    /* PORTAL_HTML_LEN is (_binary_portal_html_end - _binary_portal_html_start): the two
-     * linker symbols ESP-IDF's EMBED_FILES generates at the ends of ONE embedded blob.
-     * cppcheck sees two unrelated extern objects being subtracted and cannot know the
-     * linker placed them in the same region. The check is named differently across
-     * versions — comparePointers on 2.13, subtractPointers on 2.19.
-     *
-     * BOTH FORMS ARE PRESENT ON PURPOSE, and removing either one reds the gate.
-     *
-     * The tree-wide `--suppress=comparePointers` in scripts/lint.sh exists so the NEXT
-     * embedded blob does not need a new directive. It is not sufficient on its own:
-     * measured on CI, cppcheck 2.13 does not apply an id-only `--suppress` to findings
-     * produced from a `--project` run, so this site came back as a blocking error while
-     * passing locally on 2.19. The inline directive below is what actually silences it
-     * under the version CI runs. */
-    /* cppcheck-suppress comparePointers */
-    /* cppcheck-suppress subtractPointers */
-    httpd_resp_send(req, PORTAL_HTML_START, PORTAL_HTML_LEN);
+
+    char inm[96];
+    if (httpd_req_get_hdr_value_str(req, "If-None-Match", inm, sizeof(inm)) == ESP_OK &&
+        strstr(inm, s_portal_etag) != NULL) {
+        httpd_resp_set_status(req, "304 Not Modified");
+        httpd_resp_send(req, NULL, 0);
+        return ESP_OK;
+    }
+
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    httpd_resp_send(req, PORTAL_HTML_GZ_START, gz_len);
     return ESP_OK;
 }
 
@@ -970,6 +994,7 @@ static esp_err_t tz_get_handler(httpd_req_t *req)
 static esp_err_t manifest_get_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=3600");
     const char manifest[] =
         "{\n"
         "  \"short_name\": \"SomnoTrace\",\n"
@@ -996,7 +1021,7 @@ static esp_err_t sw_get_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "application/javascript");
     httpd_resp_set_hdr(req, "Connection", "close");
     static const char sw[] =
-        "const CACHE_NAME = 'somnotrace-v4';\n"
+        "const CACHE_NAME = 'somnotrace-v5';\n"
         "const SHELL = ['/', '/manifest.json', '/uplot.js', '/uplot.css', '/logo.svg', '/favicon.svg'];\n"
         "self.addEventListener('install', e => {\n"
         "  self.skipWaiting();\n"
@@ -1034,11 +1059,10 @@ static esp_err_t sw_get_handler(httpd_req_t *req)
 static esp_err_t uplot_js_get_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "application/javascript");
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    httpd_resp_set_hdr(req, "Vary", "Accept-Encoding");
     httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=31536000, immutable");
-    httpd_resp_set_hdr(req, "Connection", "close");
-    /* Embedded as TEXT, which appends a NUL terminator. Use STRLEN so the
-     * trailing NUL is not sent (a stray NUL breaks JS parsing). */
-    httpd_resp_send(req, UPLOT_JS_START, HTTPD_RESP_USE_STRLEN);
+    httpd_resp_send(req, UPLOT_JS_GZ_START, uplot_js_gz_len());
     return ESP_OK;
 }
 
@@ -1046,7 +1070,6 @@ static esp_err_t uplot_css_get_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/css");
     httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=31536000, immutable");
-    httpd_resp_set_hdr(req, "Connection", "close");
     httpd_resp_send(req, UPLOT_CSS_START, HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
 }
@@ -1054,9 +1077,10 @@ static esp_err_t uplot_css_get_handler(httpd_req_t *req)
 static esp_err_t logo_svg_get_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "image/svg+xml");
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    httpd_resp_set_hdr(req, "Vary", "Accept-Encoding");
     httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=31536000, immutable");
-    httpd_resp_set_hdr(req, "Connection", "close");
-    httpd_resp_send(req, LOGO_FULL_SVG_START, HTTPD_RESP_USE_STRLEN);
+    httpd_resp_send(req, LOGO_FULL_SVG_GZ_START, logo_full_svg_gz_len());
     return ESP_OK;
 }
 
@@ -1064,7 +1088,6 @@ static esp_err_t favicon_get_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "image/svg+xml");
     httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=31536000, immutable");
-    httpd_resp_set_hdr(req, "Connection", "close");
     httpd_resp_send(req, LOGO_SMALL_SVG_START, HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
 }

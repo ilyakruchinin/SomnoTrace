@@ -868,7 +868,7 @@ SleepHQ Upload
 
 <div class="card card-aer" id="aer-card">
 <div class="card-title">
-<span class="card-logo"><svg viewBox="0 0 24 24"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.99 5.99 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM19 18H6c-2.21 0-4-1.79-4-4s1.79-4 4-4h.71A5.5 5.5 0 0 1 12 6c2.76 0 5 2.24 5 5v1h2c1.65 0 3 1.35 3 3s-1.35 3-3 3z"/></svg><img src="https://aerivue.app/favicon.svg" alt="" loading="eager" referrerpolicy="no-referrer" onload="this.parentNode.classList.add('on')" onerror="this.remove()"></span>
+<span class="card-logo"><svg viewBox="0 0 24 24"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.99 5.99 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM19 18H6c-2.21 0-4-1.79-4-4s1.79-4 4-4h.71A5.5 5.5 0 0 1 12 6c2.76 0 5 2.24 5 5v1h2c1.65 0 3 1.35 3 3s-1.35 3-3 3z"/></svg><img src="https://aerivue.app/favicon.svg" alt="" loading="lazy" referrerpolicy="no-referrer" onload="this.parentNode.classList.add('on')" onerror="this.remove()"></span>
 Aerivue Upload
 </div>
 <div class="toggle-row">
@@ -897,7 +897,7 @@ Aerivue Upload
 
 <div class="card card-br" id="br-card">
 <div class="card-title">
-<span class="card-logo"><svg viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg><img src="https://breathingroom.io/favicon.svg" alt="" loading="eager" referrerpolicy="no-referrer" onload="this.parentNode.classList.add('on')" onerror="this.remove()"></span>
+<span class="card-logo"><svg viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg><img src="https://breathingroom.io/favicon.svg" alt="" loading="lazy" referrerpolicy="no-referrer" onload="this.parentNode.classList.add('on')" onerror="this.remove()"></span>
 BreathingRoom Upload
 </div>
 <div class="toggle-row">
@@ -5929,7 +5929,8 @@ function loadOximetryData(noonDay) {
     if (!selected.length) return [];
     if (status) status.textContent = 'Loading oximetry...';
     return Promise.all(selected.map(function(item) {
-      var base = '/api/oximetry/file?id=' + encodeURIComponent(item.recording_id);
+      var recDay = item.noon_day || noonDay || '';
+      var base = '/api/oximetry/file?id=' + encodeURIComponent(item.recording_id) + (recDay ? ('&date=' + encodeURIComponent(recDay)) : '');
       return Promise.all([
         fetch(base + '&track=vitals&v=4').then(function(r){ return r.ok ? r.arrayBuffer() : null; }),
         fetch(base + '&track=stages&v=4').then(function(r){ return r.ok ? r.arrayBuffer() : null; })

@@ -113,6 +113,11 @@ esp_err_t oximetry_canonical_resolve_track(const char *recording_id,
                                            const char *track_id,
                                            char *out_path,
                                            size_t out_path_size);
+esp_err_t oximetry_canonical_resolve_track_for_day(const char *day_hint,
+                                                   const char *recording_id,
+                                                   const char *track_id,
+                                                   char *out_path,
+                                                   size_t out_path_size);
 
 /* JSON APIs return owned cJSON values; the caller must cJSON_Delete(*out).
  * list_ready returns an array of ready recording summaries. */

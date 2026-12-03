@@ -283,12 +283,15 @@ static esp_err_t oximetry_file_handler(httpd_req_t *req)
 {
     char id[OXIMETRY_CANONICAL_MAX_COMPONENT];
     char track[24];
+    char date[16] = "";
     if (!query(req, "id", id, sizeof(id)) || !query(req, "track", track, sizeof(track))) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing id or track");
         return ESP_FAIL;
     }
+    query(req, "date", date, sizeof(date));
     char path[OXIMETRY_CANONICAL_MAX_PATH];
-    if (oximetry_canonical_resolve_track(id, track, path, sizeof(path)) != ESP_OK) {
+    if (oximetry_canonical_resolve_track_for_day(date[0] ? date : NULL, id, track,
+                                                 path, sizeof(path)) != ESP_OK) {
         httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "track not found");
         return ESP_FAIL;
     }

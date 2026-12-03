@@ -1975,7 +1975,7 @@ esp_err_t oximetry_canonical_list_ready_for_day(const char *day, cJSON **out)
     if (!out) return ESP_ERR_INVALID_ARG;
     *out = NULL;
     if (!valid_day_name(day)) return ESP_ERR_INVALID_ARG;
-    if (oximetry_canonical_ensure_dirs() != ESP_OK) return ESP_ERR_INVALID_STATE;
+    if (!sd_storage_is_ready()) return ESP_ERR_INVALID_STATE;
     cJSON *arr = cJSON_CreateArray();
     if (!arr) return ESP_ERR_NO_MEM;
 
@@ -1996,7 +1996,7 @@ esp_err_t oximetry_canonical_list_days(cJSON **out)
 {
     if (!out) return ESP_ERR_INVALID_ARG;
     *out = NULL;
-    if (oximetry_canonical_ensure_dirs() != ESP_OK) return ESP_ERR_INVALID_STATE;
+    if (!sd_storage_is_ready()) return ESP_ERR_INVALID_STATE;
     cJSON *arr = cJSON_CreateArray();
     if (!arr) return ESP_ERR_NO_MEM;
 
@@ -2044,7 +2044,7 @@ esp_err_t oximetry_canonical_list_ready(cJSON **out)
 {
     if (!out) return ESP_ERR_INVALID_ARG;
     *out = NULL;
-    if (oximetry_canonical_ensure_dirs() != ESP_OK) return ESP_ERR_INVALID_STATE;
+    if (!sd_storage_is_ready()) return ESP_ERR_INVALID_STATE;
     cJSON *arr = cJSON_CreateArray();
     if (!arr) return ESP_ERR_NO_MEM;
 
@@ -2067,28 +2067,97 @@ esp_err_t oximetry_canonical_list_ready(cJSON **out)
 }
 
 
-static esp_err_t resolve_recording_internal(const char *recording_id, char *out,
+static bool prev_day_yyyymmdd(const char *day8, char prev8[9])
+{
+    if (!day8 || !valid_day_name(day8)) return false;
+    int y = 0, m = 0, d = 0;
+    if (sscanf(day8, "%4d%2d%2d", &y, &m, &d) != 3) return false;
+    struct tm tmv = {0};
+    tmv.tm_year = y - 1900;
+    tmv.tm_mon = m - 1;
+    tmv.tm_mday = d - 1;
+    tmv.tm_hour = 12;
+    tmv.tm_isdst = -1;
+    if (mktime(&tmv) == (time_t)-1) return false;
+    if (tmv.tm_year < 0 || tmv.tm_year > 8099) return false;
+    char tmp[32];
+    int len = snprintf(tmp, sizeof(tmp), "%04d%02d%02d",
+                       tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
+    if (len != 8) return false;
+    memcpy(prev8, tmp, 9);
+    return true;
+}
+
+static esp_err_t try_recording_in_day(const char *day, const char *recording_id,
+                                      char *out, size_t out_size)
+{
+    if (!day || !valid_day_name(day)) return ESP_ERR_NOT_FOUND;
+    char candidate[OXIMETRY_CANONICAL_MAX_PATH];
+    if (!path_join3(candidate, sizeof(candidate), OX_RECORDINGS, day, recording_id))
+        return ESP_ERR_NOT_FOUND;
+    struct stat st;
+    if (stat(candidate, &st) != 0 || !S_ISDIR(st.st_mode) || !recording_ready_at(candidate))
+        return ESP_ERR_NOT_FOUND;
+    if (strlen(candidate) + 1 > out_size) return ESP_ERR_INVALID_SIZE;
+    strcpy(out, candidate);
+    return ESP_OK;
+}
+
+static esp_err_t resolve_recording_internal(const char *recording_id,
+                                            const char *day_hint,
+                                            char *out,
                                             size_t out_size)
 {
     if (!valid_recording_id(recording_id) || !out || out_size == 0) return ESP_ERR_INVALID_ARG;
+
+    char tried1[9] = "", tried2[9] = "";
+    if (day_hint && valid_day_name(day_hint)) {
+        esp_err_t e = try_recording_in_day(day_hint, recording_id, out, out_size);
+        if (e != ESP_ERR_NOT_FOUND) return e;
+        memcpy(tried1, day_hint, 9);
+    }
+
+    if (strlen(recording_id) >= 8) {
+        char id_day[9];
+        memcpy(id_day, recording_id, 8);
+        id_day[8] = '\0';
+        if (valid_day_name(id_day)) {
+            char prev_day[9] = "";
+            bool have_prev = prev_day_yyyymmdd(id_day, prev_day);
+            bool before_noon = strlen(recording_id) >= 10 &&
+                               recording_id[8] >= '0' && recording_id[8] <= '9' &&
+                               recording_id[9] >= '0' && recording_id[9] <= '9' &&
+                               ((recording_id[8] - '0') * 10 + (recording_id[9] - '0')) < 12;
+            const char *order[2] = {
+                (before_noon && have_prev) ? prev_day : id_day,
+                (before_noon && have_prev) ? id_day : (have_prev ? prev_day : NULL)
+            };
+            for (int i = 0; i < 2; i++) {
+                const char *probe = order[i];
+                if (!probe) continue;
+                if (tried1[0] && strcmp(probe, tried1) == 0) continue;
+                if (tried2[0] && strcmp(probe, tried2) == 0) continue;
+                esp_err_t e = try_recording_in_day(probe, recording_id, out, out_size);
+                if (e != ESP_ERR_NOT_FOUND) return e;
+                if (!tried1[0]) memcpy(tried1, probe, 9);
+                else memcpy(tried2, probe, 9);
+            }
+        }
+    }
+
     DIR *days = opendir(OX_RECORDINGS);
     if (!days) return ESP_ERR_NOT_FOUND;
     struct dirent *de;
     while ((de = readdir(days)) != NULL) {
+        if (de->d_type != DT_UNKNOWN && de->d_type != DT_DIR) continue;
         if (!valid_day_name(de->d_name)) continue;
-        char candidate[OXIMETRY_CANONICAL_MAX_PATH];
-        if (!path_join3(candidate, sizeof(candidate), OX_RECORDINGS,
-                        de->d_name, recording_id)) continue;
-        struct stat st;
-        if (stat(candidate, &st) != 0 || !S_ISDIR(st.st_mode) || !recording_ready_at(candidate))
-            continue;
-        if (strlen(candidate) + 1 > out_size) {
+        if (tried1[0] && strcmp(de->d_name, tried1) == 0) continue;
+        if (tried2[0] && strcmp(de->d_name, tried2) == 0) continue;
+        esp_err_t e = try_recording_in_day(de->d_name, recording_id, out, out_size);
+        if (e != ESP_ERR_NOT_FOUND) {
             closedir(days);
-            return ESP_ERR_INVALID_SIZE;
+            return e;
         }
-        strcpy(out, candidate);
-        closedir(days);
-        return ESP_OK;
     }
     closedir(days);
     return ESP_ERR_NOT_FOUND;
@@ -2098,22 +2167,24 @@ esp_err_t oximetry_canonical_resolve_recording(const char *recording_id,
                                                char *out_path,
                                                size_t out_path_size)
 {
-    if (oximetry_canonical_ensure_dirs() != ESP_OK) return ESP_ERR_INVALID_STATE;
-    return resolve_recording_internal(recording_id, out_path, out_path_size);
+    if (!sd_storage_is_ready()) return ESP_ERR_INVALID_STATE;
+    return resolve_recording_internal(recording_id, NULL, out_path, out_path_size);
 }
 
-esp_err_t oximetry_canonical_resolve_track(const char *recording_id,
-                                           const char *track_id,
-                                           char *out_path,
-                                           size_t out_path_size)
+esp_err_t oximetry_canonical_resolve_track_for_day(const char *day_hint,
+                                                   const char *recording_id,
+                                                   const char *track_id,
+                                                   char *out_path,
+                                                   size_t out_path_size)
 {
     if (!track_id || !safe_component(track_id, 32) ||
         (strcmp(track_id, "vitals") != 0 && strcmp(track_id, "pleth") != 0 &&
          strcmp(track_id, "pleth_mm") != 0 && strcmp(track_id, "events") != 0 &&
          strcmp(track_id, "stages") != 0))
         return ESP_ERR_INVALID_ARG;
+    if (!sd_storage_is_ready()) return ESP_ERR_INVALID_STATE;
     char dir[OXIMETRY_CANONICAL_MAX_PATH];
-    esp_err_t e = oximetry_canonical_resolve_recording(recording_id, dir, sizeof(dir));
+    esp_err_t e = resolve_recording_internal(recording_id, day_hint, dir, sizeof(dir));
     if (e != ESP_OK) return e;
     char pointer[OXIMETRY_CANONICAL_MAX_PATH];
     if (!path_join2(pointer, sizeof(pointer), dir, "recording.json")) return ESP_ERR_INVALID_SIZE;
@@ -2140,6 +2211,15 @@ esp_err_t oximetry_canonical_resolve_track(const char *recording_id,
         return ESP_ERR_INVALID_SIZE;
     struct stat st;
     return stat(out_path, &st) == 0 ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
+esp_err_t oximetry_canonical_resolve_track(const char *recording_id,
+                                           const char *track_id,
+                                           char *out_path,
+                                           size_t out_path_size)
+{
+    return oximetry_canonical_resolve_track_for_day(NULL, recording_id, track_id,
+                                                    out_path, out_path_size);
 }
 
 esp_err_t oximetry_canonical_get_manifest(const char *recording_id, cJSON **out)
