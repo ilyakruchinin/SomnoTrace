@@ -391,13 +391,27 @@ void ox_store_index_mark_converted(const char *serial, const char *name,
         if (!cJSON_IsString(s) || !cJSON_IsString(n) ||
             strcmp(s->valuestring, serial) != 0 || strcmp(n->valuestring, name) != 0)
             continue;
+        cJSON *cur_conv = cJSON_GetObjectItem(entry, "converted");
+        cJSON *cur_err = cJSON_GetObjectItem(entry, "conversion_error");
+        bool already_conv = cJSON_IsBool(cur_conv) &&
+                            ((cJSON_IsTrue(cur_conv) && converted) ||
+                             (cJSON_IsFalse(cur_conv) && !converted));
+        const char *want_err = (!converted && error && error[0]) ? error : NULL;
+        const char *have_err = cJSON_IsString(cur_err) ? cur_err->valuestring : NULL;
+        bool same_err = (want_err == NULL && have_err == NULL) ||
+                        (want_err != NULL && have_err != NULL && strcmp(want_err, have_err) == 0);
+        if (already_conv && same_err) {
+            cJSON_Delete(arr);
+            idx_unlock();
+            return;
+        }
         if (cJSON_HasObjectItem(entry, "converted"))
             cJSON_ReplaceItemInObject(entry, "converted", cJSON_CreateBool(converted));
         else
             cJSON_AddBoolToObject(entry, "converted", converted);
         cJSON_DeleteItemFromObject(entry, "conversion_error");
-        if (!converted && error && error[0])
-            cJSON_AddStringToObject(entry, "conversion_error", error);
+        if (want_err)
+            cJSON_AddStringToObject(entry, "conversion_error", want_err);
         if (!save_index(arr)) ESP_LOGE(TAG, "cannot update oximetry conversion state");
         cJSON_Delete(arr);
         idx_unlock();

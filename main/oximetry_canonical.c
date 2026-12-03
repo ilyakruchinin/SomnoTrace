@@ -52,6 +52,12 @@ void ox_store_index_add(const char *serial, const char *name,
                         uint32_t bytes, bool finalised);
 void ox_store_index_mark_converted(const char *serial, const char *name,
                                    bool converted, const char *error);
+char *ox_store_conversion_diagnostics_json(void);
+
+static esp_err_t resolve_recording_internal(const char *recording_id,
+                                            const char *day_hint,
+                                            char *out,
+                                            size_t out_size);
 
 static const char *TAG = "ox_canon";
 
@@ -1659,6 +1665,11 @@ esp_err_t oximetry_canonical_migrate_legacy(const char *device_id)
         if (!start) continue;
         char source[OXIMETRY_CANONICAL_MAX_PATH];
         if (!path_join2(source, sizeof(source), dir, e->d_name)) continue;
+        char ready_dir[OXIMETRY_CANONICAL_MAX_PATH];
+        if (resolve_recording_internal(name, NULL, ready_dir, sizeof(ready_dir)) == ESP_OK) {
+            ox_store_index_mark_converted(device_id, name, true, NULL);
+            continue;
+        }
         if (!source_complete_format_a(source)) {
             ESP_LOGI(TAG, "legacy migration skipped %s (not a complete OxyII Format A file; retained)", source);
             continue;
@@ -1690,6 +1701,11 @@ esp_err_t oximetry_canonical_migrate_legacy(const char *device_id)
         memcpy(name, e->d_name, id_len); name[id_len] = '\0';
         char source[OXIMETRY_CANONICAL_MAX_PATH];
         if (!path_join2(source, sizeof(source), dir, e->d_name)) continue;
+        char ready_dir[OXIMETRY_CANONICAL_MAX_PATH];
+        if (resolve_recording_internal(name, NULL, ready_dir, sizeof(ready_dir)) == ESP_OK) {
+            ox_store_index_mark_converted(device_id, e->d_name, true, NULL);
+            continue;
+        }
         if (!source_complete_vld3(source)) {
             ESP_LOGI(TAG, "vld3 migration skipped %s (not a complete VLD3 file; retained)", source);
             continue;
@@ -1877,6 +1893,38 @@ static void repair_live_source_bin_trailer(const char *record_path,
     free(rp);
 }
 
+static void reconcile_index_converted_flags(void)
+{
+    char *diag = ox_store_conversion_diagnostics_json();
+    if (!diag) return;
+    cJSON *arr = cJSON_Parse(diag);
+    cJSON_free(diag);
+    if (!cJSON_IsArray(arr)) {
+        cJSON_Delete(arr);
+        return;
+    }
+    char ready_dir[OXIMETRY_CANONICAL_MAX_PATH];
+    cJSON *entry;
+    cJSON_ArrayForEach(entry, arr) {
+        cJSON *ser = cJSON_GetObjectItem(entry, "serial");
+        cJSON *nm = cJSON_GetObjectItem(entry, "name");
+        if (!cJSON_IsString(ser) || !cJSON_IsString(nm)) continue;
+        char rec_id[OXIMETRY_CANONICAL_MAX_COMPONENT];
+        strlcpy(rec_id, nm->valuestring, sizeof(rec_id));
+        size_t rlen = strlen(rec_id);
+        if (rlen > 4 && (strcmp(rec_id + rlen - 4, ".bin") == 0 ||
+                         strcmp(rec_id + rlen - 4, ".vld") == 0)) {
+            rec_id[rlen - 4] = '\0';
+        }
+        if (valid_recording_id(rec_id) &&
+            resolve_recording_internal(rec_id, NULL, ready_dir, sizeof(ready_dir)) == ESP_OK) {
+            ox_store_index_mark_converted(ser->valuestring, nm->valuestring, true, NULL);
+        }
+        vTaskDelay(1);
+    }
+    cJSON_Delete(arr);
+}
+
 esp_err_t oximetry_canonical_reconcile(void)
 {
     if (oximetry_canonical_ensure_dirs() != ESP_OK) return ESP_ERR_INVALID_STATE;
@@ -1939,6 +1987,7 @@ esp_err_t oximetry_canonical_reconcile(void)
         closedir(records);
     }
     closedir(days);
+    reconcile_index_converted_flags();
     oximetry_http_invalidate_days_cache();
     return ESP_OK;
 }

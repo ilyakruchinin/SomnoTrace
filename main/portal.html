@@ -5914,6 +5914,15 @@ function hypnogramHook(u) {
   ctx.restore();
 }
 
+function oxDiagNoonDay(name) {
+  var m = String(name || '').match(/^(\d{4})(\d{2})(\d{2})(\d{2})/);
+  if (!m) return '';
+  var y = Number(m[1]), mo = Number(m[2]) - 1, d = Number(m[3]), hh = Number(m[4]);
+  var dt = new Date(y, mo, d);
+  if (hh < 12) dt.setDate(dt.getDate() - 1);
+  return dt.getFullYear() + String(dt.getMonth() + 1).padStart(2, '0') + String(dt.getDate()).padStart(2, '0');
+}
+
 function loadOximetryData(noonDay) {
   var seq = ++oxLoadSeq;
   var status = document.getElementById('oximetry-status');
@@ -5955,7 +5964,13 @@ function loadOximetryData(noonDay) {
       var warnings = records.filter(function(r){ return r.warning; }).length;
       if (warnings) parts.push(warnings + ' with time warning');
       if (parseFailures) parts.push(parseFailures + ' canonical track parse failure' + (parseFailures === 1 ? '' : 's'));
-      if (oxDiagnostics.length) parts.push(oxDiagnostics.length + ' downloaded but awaiting conversion');
+      var dayDiag = noonDay
+        ? oxDiagnostics.filter(function(d){ return oxDiagNoonDay(d && d.name) === noonDay; })
+        : oxDiagnostics;
+      var pendingDiag = dayDiag.filter(function(d){ return !d.conversion_error; });
+      var failedDiag = dayDiag.filter(function(d){ return !!d.conversion_error; });
+      if (pendingDiag.length) parts.push(pendingDiag.length + ' downloaded, awaiting conversion');
+      if (failedDiag.length) parts.push(failedDiag.length + ' failed conversion');
       status.textContent = parts.join(' · ');
     }
     /* If charts already exist and match active oximetry/sleep requirements,
