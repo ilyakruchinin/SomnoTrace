@@ -2567,6 +2567,21 @@ static void oxyii_handle_off_finger_sync(const char *cand_addr,
     }
 }
 
+/* Stop ring-side 0x10 auto-streaming cleanly before dropping out of auto-stream
+ * mode or falling back to 0x04/0x05 polling. Keep s_auto_stream_active set while
+ * OP_SETUP(0x00) is in flight so incoming 0x11/0x13/0x14 frames continue routing
+ * to s_auto_q rather than racing with s_resp_sem. */
+static void oxyii_stop_auto_stream(void)
+{
+    if (!s_auto_stream_active) return;
+    if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        uint8_t off_mask = 0x00;
+        oxyii_request(OP_SETUP, &off_mask, 1, true, 1000);
+    }
+    s_auto_stream_active = false;
+    auto_q_reset();
+}
+
 /* ── Background watch: scan-only, connect only in the END window ──── */
 static void pull_task(void *arg)
 {
@@ -2702,7 +2717,7 @@ static void pull_task(void *arg)
             while (s_paired && (s_probe_mode == OX_PROBE_PERSISTENT || s_probe_mode == OX_PROBE_LIVE_PPG) && !pulled) {
                 bool mode_live = (s_probe_mode == OX_PROBE_LIVE_PPG);
                 if (!mode_live && s_live_rec.active) {
-                    s_auto_stream_active = false;
+                    oxyii_stop_auto_stream();
                     live_rec_pause(&s_live_rec);
                     break;
                 }
@@ -2767,11 +2782,11 @@ static void pull_task(void *arg)
                         TickType_t now_t = xTaskGetTickCount();
                         if (!auto_seen && (now_t - auto_start_tick) > pdMS_TO_TICKS(3000)) {
                             ESP_LOGW(TAG, "live PPG: auto-stream 0x10(0x0D) silent — falling back to 0x04/0x05 polling");
-                            s_auto_stream_active = false;
+                            oxyii_stop_auto_stream();
                             off = live_rec_step(&s_live_rec);
                         } else if (auto_seen && (now_t - auto_last_tick) > pdMS_TO_TICKS(5000)) {
                             ESP_LOGW(TAG, "live PPG: auto-stream stalled — falling back to 0x04/0x05 polling");
-                            s_auto_stream_active = false;
+                            oxyii_stop_auto_stream();
                             off = live_rec_step(&s_live_rec);
                         } else if (off_since_tick != 0) {
                             off = 1;
@@ -2786,10 +2801,7 @@ static void pull_task(void *arg)
                         if (s_auto_stream_active && s_live_rec.metrics_rows == 0) {
                             /* 0x11 may report state=0 before locking or use a different flag;
                              * double-check with 0x04 and fall back to polling if still worn. */
-                            uint8_t off_mask = 0x00;
-                            oxyii_request(OP_SETUP, &off_mask, 1, true, 1000);
-                            s_auto_stream_active = false;
-                            auto_q_reset();
+                            oxyii_stop_auto_stream();
                             if (oxyii_off_finger() == 0) {
                                 ESP_LOGW(TAG, "live PPG: 0x11 reported state=0 while 0x04 is worn — falling back to 0x04/0x05 polling");
                                 off_since_tick = 0;
@@ -2818,12 +2830,7 @@ static void pull_task(void *arg)
                                 continue;
                             }
                         }
-                        if (s_auto_stream_active) {
-                            uint8_t off_mask = 0x00;
-                            oxyii_request(OP_SETUP, &off_mask, 1, true, 1000);
-                            s_auto_stream_active = false;
-                            auto_q_reset();
-                        }
+                        oxyii_stop_auto_stream();
                         live_rec_pause(&s_live_rec);
                         do_disconnect();
                         if (live_rec_finalize_fallback(&s_live_rec)) {
@@ -2887,6 +2894,7 @@ static void pull_task(void *arg)
                 /* Pause (flush+fsync+close) without discarding s_live_rec.resumable,
                  * so a toilet break or BLE drop seamlessly appends to the same night's CSVs.
                  * If unpairing requested this exit, discard the live session too. */
+                oxyii_stop_auto_stream();
                 if (!s_paired)
                     live_rec_reset(&s_live_rec);
                 else
