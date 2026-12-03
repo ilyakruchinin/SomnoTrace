@@ -488,10 +488,11 @@ static void resolve_day_dir(httpd_req_t *req, const char *session_id,
                             char *day_dir, size_t day_dir_len);
 
 /* GET /api/days — list noon-days that have session data, with a session count.
- * Backed by a PSRAM cache with per-day dirty invalidation and 60s background
- * stale-while-revalidate refresh so HTTP responses return in <2 ms without
- * scanning 150+ FATFS folders per request. */
-#define DAYS_CACHE_REVALIDATE_US (60LL * 1000000LL)
+ * Backed by a PSRAM cache with per-day dirty invalidation and 300s background
+ * stale-while-revalidate refresh (delayed 5s via esp_timer so follow-up data
+ * requests on httpd_defer never stall behind a background refresh). */
+#define DAYS_CACHE_REVALIDATE_US (300LL * 1000000LL)
+#define DAYS_CACHE_REVAL_DELAY_US (5LL * 1000000LL)
 #define DAYS_CACHE_DIRTY_MAX     8
 
 typedef struct {
@@ -499,8 +500,9 @@ typedef struct {
     uint16_t sessions;
 } day_entry_t;
 
-static SemaphoreHandle_t s_days_mux = NULL;
-static day_entry_t      *s_days_entries = NULL;
+static SemaphoreHandle_t  s_days_mux = NULL;
+static esp_timer_handle_t s_days_reval_timer = NULL;
+static day_entry_t       *s_days_entries = NULL;
 static int               s_days_count = 0;
 static int               s_days_cap = 0;
 static char             *s_days_json = NULL;
@@ -730,7 +732,21 @@ static bool days_cache_refresh_now(bool force_full)
 
     qsort(days, n, sizeof(char *), cmp_str);
 
-    int entry_cap = n > 0 ? n : 1;
+    /* Walk backwards only while trailing folders are empty so latestDay can
+     * never land on an incomplete/empty folder, avoiding O(N) subfolder scans
+     * across years of history. */
+    int last_nonempty = -1;
+    int last_sessions = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        int s = count_day_sessions(days[i]);
+        if (s > 0) {
+            last_nonempty = i;
+            last_sessions = s;
+            break;
+        }
+    }
+
+    int entry_cap = last_nonempty >= 0 ? (last_nonempty + 1) : 1;
     day_entry_t *entries = sg_alloc_psram((size_t)entry_cap * sizeof(day_entry_t));
     if (!entries) {
         for (int i = 0; i < n; i++) free(days[i]);
@@ -738,13 +754,14 @@ static bool days_cache_refresh_now(bool force_full)
         return false;
     }
     int entry_count = 0;
+    for (int i = 0; i <= last_nonempty; i++) {
+        memcpy(entries[entry_count].day, days[i], 9);
+        entries[entry_count].sessions = (i == last_nonempty)
+            ? ((last_sessions > 65535) ? 65535u : (uint16_t)last_sessions)
+            : 1u;
+        entry_count++;
+    }
     for (int i = 0; i < n; i++) {
-        int sessions = count_day_sessions(days[i]);
-        if (sessions > 0) {
-            memcpy(entries[entry_count].day, days[i], 9);
-            entries[entry_count].sessions = (sessions > 65535) ? 65535u : (uint16_t)sessions;
-            entry_count++;
-        }
         free(days[i]);
         days[i] = NULL;
     }
@@ -782,6 +799,17 @@ static void days_bg_refresh_cb(void *arg)
     if (s_days_mux) xSemaphoreTake(s_days_mux, portMAX_DELAY);
     s_days_refresh_queued = false;
     if (s_days_mux) xSemaphoreGive(s_days_mux);
+}
+
+static void days_reval_timer_cb(void *arg)
+{
+    (void)arg;
+    if (!httpd_defer_post(days_bg_refresh_cb, (void *)1)) {
+        if (s_days_mux && xSemaphoreTake(s_days_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+            s_days_refresh_queued = false;
+            xSemaphoreGive(s_days_mux);
+        }
+    }
 }
 
 static esp_err_t send_days_json_from_cache(httpd_req_t *req)
@@ -830,9 +858,9 @@ esp_err_t days_list_handler(httpd_req_t *req)
                 memcpy(copy, s_days_json, s_days_json_len + 1);
                 len = s_days_json_len;
                 int64_t age = esp_timer_get_time() - s_days_built_us;
-                if (age >= DAYS_CACHE_REVALIDATE_US && !s_days_refresh_queued) {
+                if (age >= DAYS_CACHE_REVALIDATE_US && !s_days_refresh_queued && s_days_reval_timer) {
                     s_days_refresh_queued = true;
-                    if (!httpd_defer_post(days_bg_refresh_cb, (void *)1)) {
+                    if (esp_timer_start_once(s_days_reval_timer, DAYS_CACHE_REVAL_DELAY_US) != ESP_OK) {
                         s_days_refresh_queued = false;
                     }
                 }
@@ -1605,6 +1633,16 @@ void session_graph_init(void)
     if (!s_days_mux) {
         s_days_mux = xSemaphoreCreateMutex();
         if (!s_days_mux) ESP_LOGE(TAG, "failed to create days cache mutex");
+    }
+    if (!s_days_reval_timer) {
+        const esp_timer_create_args_t targs = {
+            .callback = days_reval_timer_cb,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "days_reval",
+        };
+        if (esp_timer_create(&targs, &s_days_reval_timer) != ESP_OK) {
+            ESP_LOGW(TAG, "failed to create days reval timer");
+        }
     }
     if (s_download_queue) return;
     s_download_queue = xQueueCreate(SNT_QUEUE_DEPTH, sizeof(session_file_async_t *));

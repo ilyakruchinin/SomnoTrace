@@ -84,10 +84,12 @@ static esp_err_t oximetry_recordings_handler(httpd_req_t *req)
     return httpd_defer_dispatch(req, oximetry_recordings_impl);
 }
 
-#define OX_DAYS_REVALIDATE_US (60LL * 1000000LL)
+#define OX_DAYS_REVALIDATE_US  (300LL * 1000000LL)
+#define OX_DAYS_REVAL_DELAY_US (5LL * 1000000LL)
 
-static SemaphoreHandle_t s_ox_days_mux = NULL;
-static char             *s_ox_days_json = NULL;
+static SemaphoreHandle_t  s_ox_days_mux = NULL;
+static esp_timer_handle_t s_ox_days_reval_timer = NULL;
+static char              *s_ox_days_json = NULL;
 static size_t            s_ox_days_len = 0;
 static int64_t           s_ox_days_built_us = 0;
 static uint32_t          s_ox_days_gen = 0;
@@ -154,6 +156,17 @@ static void ox_days_bg_refresh_cb(void *arg)
     }
 }
 
+static void ox_days_reval_timer_cb(void *arg)
+{
+    (void)arg;
+    if (!httpd_defer_post(ox_days_bg_refresh_cb, NULL)) {
+        if (s_ox_days_mux && xSemaphoreTake(s_ox_days_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+            s_ox_days_refresh_queued = false;
+            xSemaphoreGive(s_ox_days_mux);
+        }
+    }
+}
+
 static esp_err_t oximetry_days_impl(httpd_req_t *req)
 {
     ox_days_refresh_now();
@@ -192,9 +205,9 @@ static esp_err_t oximetry_days_handler(httpd_req_t *req)
                 memcpy(copy, s_ox_days_json, s_ox_days_len + 1);
                 len = s_ox_days_len;
                 int64_t age = esp_timer_get_time() - s_ox_days_built_us;
-                if (age >= OX_DAYS_REVALIDATE_US && !s_ox_days_refresh_queued) {
+                if (age >= OX_DAYS_REVALIDATE_US && !s_ox_days_refresh_queued && s_ox_days_reval_timer) {
                     s_ox_days_refresh_queued = true;
-                    if (!httpd_defer_post(ox_days_bg_refresh_cb, NULL)) {
+                    if (esp_timer_start_once(s_ox_days_reval_timer, OX_DAYS_REVAL_DELAY_US) != ESP_OK) {
                         s_ox_days_refresh_queued = false;
                     }
                 }
@@ -375,6 +388,16 @@ void oximetry_http_register_handlers(httpd_handle_t server)
     if (!s_ox_days_mux) {
         s_ox_days_mux = xSemaphoreCreateMutex();
         if (!s_ox_days_mux) ESP_LOGE(TAG, "failed to create ox days cache mutex");
+    }
+    if (!s_ox_days_reval_timer) {
+        const esp_timer_create_args_t targs = {
+            .callback = ox_days_reval_timer_cb,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "ox_days_reval",
+        };
+        if (esp_timer_create(&targs, &s_ox_days_reval_timer) != ESP_OK) {
+            ESP_LOGW(TAG, "failed to create ox days reval timer");
+        }
     }
     httpd_uri_t list = {
         .uri = "/api/oximetry/recordings", .method = HTTP_GET,
