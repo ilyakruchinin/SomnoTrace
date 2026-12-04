@@ -60,6 +60,7 @@ static uint32_t snt4_crc32(uint32_t crc, const uint8_t *buf, size_t len)
 /* ── Shared mutex-guarded compressor ──────────────────────────────── */
 
 #ifndef SNT4_HOST
+static StaticSemaphore_t s_comp_mutex_buf;
 static SemaphoreHandle_t s_comp_mutex = NULL;
 static portMUX_TYPE s_comp_init_mux = portMUX_INITIALIZER_UNLOCKED;
 static tdefl_compressor *s_tdefl = NULL;
@@ -68,7 +69,7 @@ static void comp_lock(void)
 {
     if (!s_comp_mutex) {
         taskENTER_CRITICAL(&s_comp_init_mux);
-        if (!s_comp_mutex) s_comp_mutex = xSemaphoreCreateMutex();
+        if (!s_comp_mutex) s_comp_mutex = xSemaphoreCreateMutexStatic(&s_comp_mutex_buf);
         taskEXIT_CRITICAL(&s_comp_init_mux);
     }
     if (s_comp_mutex) xSemaphoreTake(s_comp_mutex, portMAX_DELAY);

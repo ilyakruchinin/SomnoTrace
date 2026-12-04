@@ -1855,7 +1855,7 @@ esp_err_t session_writer_init(void)
     /* Persistent workers, created once.  If either cannot be created the
      * caller disables recording visibly, rather than discovering the
      * problem at TherapyStop when the night is already lost. */
-    s_storage_task = psram_task_create(sw_storage_task, "sw_storage", 8192,
+    s_storage_task = psram_task_create(sw_storage_task, "sw_storage", 24 * 1024,
                                        NULL, 8, tskNO_AFFINITY, NULL, NULL);
     if (!s_storage_task) {
         ESP_LOGE(TAG, "storage worker creation failed");

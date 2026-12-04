@@ -2202,7 +2202,11 @@ static esp_err_t live_rec_open_or_resume(oxyii_live_rec_t *rec)
             }
             ppg_writer_close(s_ppg_writer);
         }
-        ESP_LOGW(TAG, "live PPG resume failed (%s) — starting fresh", strerror(errno));
+        ESP_LOGW(TAG, "live PPG resume failed (%s) — finalizing previous segment before starting fresh",
+                 strerror(errno));
+        if (rec->metrics_rows >= 10 && rec->metrics_path[0]) {
+            live_rec_finalize_fallback(rec);
+        }
         live_rec_reset(rec);
     }
 
@@ -2329,7 +2333,11 @@ static int live_rec_step(oxyii_live_rec_t *rec)
      * Draining BEFORE emitting the metrics row gives optical PI% for this second. */
     uint16_t total = 0;
     bool hit_drain_cap = false;
+    TickType_t drain_t0 = xTaskGetTickCount();
     for (int d = 0; d < OX_OXYII_PPG_MAX_DRAIN; d++) {
+        if (d > 0 && (xTaskGetTickCount() - drain_t0) >= pdMS_TO_TICKS(750)) {
+            break;
+        }
         if (oxyii_request(OP_RT_PPG, NULL, 0, true, 2000) != ESP_OK ||
             s_resp_payload_len < 11) {
             break;
@@ -2587,7 +2595,7 @@ static void pull_task(void *arg)
         if (xSemaphoreTake(s_ops_mtx, 0) != pdTRUE)
             continue;
 
-        if (!sd_storage_is_ready()) {
+        if (!sd_storage_is_ready() || as11_ble_is_gap_busy() || ble_gap_conn_active()) {
             xSemaphoreGive(s_ops_mtx);
             continue;
         }
@@ -2686,6 +2694,7 @@ static void pull_task(void *arg)
 
             bool session_opened = false;
             bool auto_seen = false;
+            bool auto_rearmed = false;
             TickType_t auto_start_tick = 0;
             TickType_t auto_last_tick = 0;
             TickType_t off_since_tick = 0;
@@ -2707,8 +2716,30 @@ static void pull_task(void *arg)
                         break;
                     }
                     session_opened = true;
-                    /* Confirm wear state via 0x04 before enabling auto-stream. */
+                    /* Confirm wear state via 0x04 before enabling auto-stream.
+                     * When resuming a paused live night, debounce off-finger for 12 s
+                     * so a brief hand-wash / ring adjustment doesn't split the night. */
                     int worn_chk = oxyii_off_finger();
+                    if (worn_chk == 1 && s_live_rec.resumable && s_live_rec.metrics_rows > 0) {
+                        ESP_LOGI(TAG, "live PPG: 0x04 reports off-finger on resume — debouncing %ds before finalizing",
+                                 OX_LIVE_OFF_FINGER_DEBOUNCE);
+                        TickType_t deb_start = xTaskGetTickCount();
+                        while (s_paired && s_probe_mode == OX_PROBE_LIVE_PPG &&
+                               s_conn_handle != BLE_HS_CONN_HANDLE_NONE &&
+                               (xTaskGetTickCount() - deb_start) < pdMS_TO_TICKS(OX_LIVE_OFF_FINGER_DEBOUNCE * 1000)) {
+                            vTaskDelay(pdMS_TO_TICKS(1000));
+                            if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) break;
+                            int rc2 = oxyii_off_finger();
+                            if (rc2 == 0) {
+                                worn_chk = 0;
+                                break;
+                            }
+                            if (rc2 < 0) worn_chk = -1;
+                        }
+                    }
+                    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+                        break;
+                    }
                     if (worn_chk == 1) {
                         ESP_LOGI(TAG, "live PPG: 0x04 reports off-finger at connect");
                         do_disconnect();
@@ -2728,6 +2759,7 @@ static void pull_task(void *arg)
                         oxyii_request(OP_SETUP, &auto_mask, 1, true, 2000) == ESP_OK) {
                         s_auto_stream_active = true;
                         auto_seen = false;
+                        auto_rearmed = false;
                         auto_start_tick = xTaskGetTickCount();
                         auto_last_tick = auto_start_tick;
                         ESP_LOGI(TAG, "live PPG: enabled auto-stream 0x10(0x%02x) -> 0x11+0x13+0x14",
@@ -2746,13 +2778,11 @@ static void pull_task(void *arg)
                         off = drc;
                     } else if (any_auto) {
                         auto_seen = true;
+                        auto_rearmed = false;
                         auto_last_tick = xTaskGetTickCount();
                         if (auto_worn_seen) {
                             off_since_tick = 0;
                         } else if (off_seen || off_since_tick != 0) {
-                            if (off_since_tick == 0) {
-                                off_since_tick = xTaskGetTickCount();
-                            }
                             off = 1;
                         }
                     } else {
@@ -2762,9 +2792,18 @@ static void pull_task(void *arg)
                             oxyii_stop_auto_stream();
                             off = live_rec_step(&s_live_rec);
                         } else if (auto_seen && (now_t - auto_last_tick) > pdMS_TO_TICKS(5000)) {
-                            ESP_LOGW(TAG, "live PPG: auto-stream stalled — falling back to 0x04/0x05 polling");
-                            oxyii_stop_auto_stream();
-                            off = live_rec_step(&s_live_rec);
+                            uint8_t auto_mask = OX_AUTO_MASK_PPG_ACC;
+                            if (!auto_rearmed &&
+                                oxyii_request(OP_SETUP, &auto_mask, 1, true, 2000) == ESP_OK) {
+                                auto_rearmed = true;
+                                auto_last_tick = xTaskGetTickCount();
+                                ESP_LOGW(TAG, "live PPG: auto-stream stalled >5s — re-enabled 0x10(0x%02x)",
+                                         OX_AUTO_MASK_PPG_ACC);
+                            } else {
+                                ESP_LOGW(TAG, "live PPG: auto-stream stalled — falling back to 0x04/0x05 polling");
+                                oxyii_stop_auto_stream();
+                                off = live_rec_step(&s_live_rec);
+                            }
                         } else if (off_since_tick != 0) {
                             off = 1;
                         }
@@ -2836,8 +2875,9 @@ static void pull_task(void *arg)
                         } else {
                             TickType_t elapsed = xTaskGetTickCount() - tick_start;
                             TickType_t target = pdMS_TO_TICKS(OX_LIVE_PPG_POLL_MS);
-                            TickType_t wait_ticks = (elapsed < target) ? (target - elapsed) : pdMS_TO_TICKS(100);
-                            vTaskDelay(wait_ticks);
+                            if (elapsed < target) {
+                                vTaskDelay(target - elapsed);
+                            }
                         }
                     } else {
                         for (int w = 0;

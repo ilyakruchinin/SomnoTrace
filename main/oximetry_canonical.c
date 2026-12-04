@@ -1528,6 +1528,8 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
     bool ok = fwrite(hdr10, 1, sizeof(hdr10), bin) == sizeof(hdr10);
     uint32_t count = 0;
     int64_t prev_sec = -1;
+    uint8_t prev_rec3[3] = { 0xff, 0xff, 0x00 };
+    int16_t prev_pi_x100 = OXIMETRY_CANONICAL_SNT_MISSING;
     char line[256];
     bool first = true;
     while (ok && fgets(line, sizeof(line), csv)) {
@@ -1543,14 +1545,21 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
                         &mot2_u, &pi_raw_u, &bat_u, &ppg_cnt_u);
         if (nf < 7) continue;
         int64_t cur_sec = (int64_t)ts;
+        if (prev_sec >= 0 && cur_sec <= prev_sec) continue;
         if (prev_sec >= 0 && cur_sec > prev_sec + 1) {
             int64_t gap = cur_sec - prev_sec - 1;
             if (gap > 3600) gap = 3600;
-            uint8_t miss[3] = { 0xff, 0xff, 0x00 };
-            int16_t pi_miss = OXIMETRY_CANONICAL_SNT_MISSING;
+            uint8_t pad[3] = { 0xff, 0xff, 0x00 };
+            int16_t pi_pad = OXIMETRY_CANONICAL_SNT_MISSING;
+            if (gap == 1) {
+                /* Hold SpO2/HR/PI across a single-second BLE poll slip; zero motion. */
+                pad[0] = prev_rec3[0];
+                pad[1] = prev_rec3[1];
+                pi_pad = prev_pi_x100;
+            }
             for (int64_t g = 0; g < gap; g++) {
-                if (fwrite(miss, 1, sizeof(miss), bin) != sizeof(miss) ||
-                    fwrite(&pi_miss, sizeof(pi_miss), 1, pi_f) != 1) {
+                if (fwrite(pad, 1, sizeof(pad), bin) != sizeof(pad) ||
+                    fwrite(&pi_pad, sizeof(pi_pad), 1, pi_f) != 1) {
                     ok = false;
                     break;
                 }
@@ -1558,7 +1567,6 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
             }
             if (!ok) break;
         }
-        if (cur_sec > prev_sec) prev_sec = cur_sec;
         uint8_t rec3[3];
         rec3[0] = (spo2_u > 0 && spo2_u <= 100) ? (uint8_t)spo2_u : 0xff;
         rec3[1] = (hr_u > 0 && hr_u <= 250) ? (uint8_t)hr_u : 0xff;
@@ -1574,6 +1582,9 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
             ok = false;
             break;
         }
+        prev_sec = cur_sec;
+        memcpy(prev_rec3, rec3, sizeof(prev_rec3));
+        prev_pi_x100 = pi_x100;
         count++;
     }
     fclose(csv);
