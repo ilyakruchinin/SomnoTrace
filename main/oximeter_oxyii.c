@@ -2329,7 +2329,11 @@ static int live_rec_step(oxyii_live_rec_t *rec)
      * Draining BEFORE emitting the metrics row gives optical PI% for this second. */
     uint16_t total = 0;
     bool hit_drain_cap = false;
+    TickType_t drain_t0 = xTaskGetTickCount();
     for (int d = 0; d < OX_OXYII_PPG_MAX_DRAIN; d++) {
+        if (d > 0 && (xTaskGetTickCount() - drain_t0) >= pdMS_TO_TICKS(750)) {
+            break;
+        }
         if (oxyii_request(OP_RT_PPG, NULL, 0, true, 2000) != ESP_OK ||
             s_resp_payload_len < 11) {
             break;
@@ -2836,8 +2840,9 @@ static void pull_task(void *arg)
                         } else {
                             TickType_t elapsed = xTaskGetTickCount() - tick_start;
                             TickType_t target = pdMS_TO_TICKS(OX_LIVE_PPG_POLL_MS);
-                            TickType_t wait_ticks = (elapsed < target) ? (target - elapsed) : pdMS_TO_TICKS(100);
-                            vTaskDelay(wait_ticks);
+                            if (elapsed < target) {
+                                vTaskDelay(target - elapsed);
+                            }
                         }
                     } else {
                         for (int w = 0;

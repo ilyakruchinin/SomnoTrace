@@ -736,7 +736,7 @@ static esp_err_t do_connect_and_discover(ble_addr_t *target)
             .scan_itvl = 0x0010,
             .scan_window = 0x0010,
             .itvl_min = 12,  /* 15.0 ms */
-            .itvl_max = 24,  /* 30.0 ms */
+            .itvl_max = 16,  /* 20.0 ms */
             .latency = 0,
             .supervision_timeout = 400, /* 4000 ms */
             .min_ce_len = 0,
@@ -1823,12 +1823,12 @@ static void legacy_negotiate_fast_link(void)
 {
     if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
     struct ble_gap_conn_desc desc;
-    if (ble_gap_conn_find(s_conn_handle, &desc) == 0 && desc.conn_itvl > 24) {
-        /* Request 15-30 ms BLE connection interval (compatible with O2Ring &
-         * Oxyfit alongside CPAP BLE sync) if the link opened slower than 30 ms. */
+    if (ble_gap_conn_find(s_conn_handle, &desc) == 0 && desc.conn_itvl > 16) {
+        /* Request 15-20 ms BLE connection interval (preserves 15 ms AS11 coexistence
+         * floor while finishing 0x17 + 0x1C inside 1 s). */
         struct ble_gap_upd_params params = {
             .itvl_min = 12,
-            .itvl_max = 24,
+            .itvl_max = 16,
             .latency  = 0,
             .supervision_timeout = 400,
             .min_ce_len = 0,
@@ -1875,7 +1875,8 @@ static int legacy_poll_rt_param(uint8_t *spo2_out, uint16_t *hr_out,
  * Writes any samples to .ppg.gz.  Returns:
  *   >=0: last packet sample count (0..50; <50 means FIFO drained cleanly),
  *    -1: BLE/protocol error, -2: SD write error. */
-static int legacy_drain_rt_ppg(legacy_live_rec_t *rec, TickType_t metrics_deadline_tick)
+static int legacy_drain_rt_ppg(legacy_live_rec_t *rec, TickType_t metrics_deadline_tick,
+                               TickType_t *est_pkt_ticks)
 {
     if (!rec || !rec->active || rec->raw_ppg_unsupported)
         return 0;
@@ -1884,11 +1885,15 @@ static int legacy_drain_rt_ppg(legacy_live_rec_t *rec, TickType_t metrics_deadli
     int last_cnt = 0;
     bool hit_cap = false;
     uint8_t mode_arg = 0x00;
+    TickType_t margin = (est_pkt_ticks && *est_pkt_ticks > 0)
+                            ? *est_pkt_ticks
+                            : pdMS_TO_TICKS(150);
 
     for (int d = 0; d < LEGACY_PPG_MAX_DRAIN; d++) {
-        if (d > 0 && (int32_t)(xTaskGetTickCount() - metrics_deadline_tick) >= 0)
+        if (d > 0 && (int32_t)(metrics_deadline_tick - xTaskGetTickCount()) < (int32_t)margin)
             break;
         s_resp_status = 0xFF;
+        TickType_t req_t0 = xTaskGetTickCount();
         esp_err_t rc = legacy_request(CMD_PPG_RT, 0, &mode_arg, 1, true, 2000);
         if (rc != ESP_OK) {
             if (d == 0 && s_conn_handle != BLE_HS_CONN_HANDLE_NONE &&
@@ -1901,6 +1906,14 @@ static int legacy_drain_rt_ppg(legacy_live_rec_t *rec, TickType_t metrics_deadli
             if (total > 0)
                 break;
             return -1;
+        }
+        TickType_t req_dt = xTaskGetTickCount() - req_t0;
+        if (est_pkt_ticks) {
+            TickType_t ema = (*est_pkt_ticks * 3u + req_dt) / 4u;
+            if (ema < pdMS_TO_TICKS(100)) ema = pdMS_TO_TICKS(100);
+            if (ema > pdMS_TO_TICKS(700)) ema = pdMS_TO_TICKS(700);
+            *est_pkt_ticks = ema;
+            margin = ema;
         }
         if (s_resp_payload_len < 2) {
             last_cnt = 0;
@@ -2091,21 +2104,25 @@ static void pull_task(void *arg)
 
             bool live_off_finger = false;
             bool need_metrics = true;
-            TickType_t last_metrics_tick = 0;
+            bool has_metrics_grid = false;
+            TickType_t next_metrics_tick = 0;
+            TickType_t est_pkt_ticks = pdMS_TO_TICKS(350);
             int consec_err = 0;
             int off_finger_streak = 0;
 
             while (s_paired && s_probe_mode == OX_PROBE_LIVE_PPG &&
                    s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
                 TickType_t now_t = xTaskGetTickCount();
-                if (!need_metrics &&
-                    (now_t - last_metrics_tick) >= pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS)) {
+                if (!need_metrics && has_metrics_grid &&
+                    (int32_t)(now_t - next_metrics_tick) >= 0) {
                     need_metrics = true;
                 }
 
+                bool just_polled = false;
                 if (need_metrics) {
                     uint8_t spo2 = 0, bat = 0, motion = 0, pi_raw = 0, st_b = 0;
                     uint16_t hr = 0;
+                    TickType_t poll_start = xTaskGetTickCount();
                     int pstat = legacy_poll_rt_param(&spo2, &hr, &bat, &motion, &pi_raw, &st_b);
                     if (pstat < 0) {
                         if (s_live_rec.resumable) legacy_live_pause(&s_live_rec);
@@ -2114,9 +2131,19 @@ static void pull_task(void *arg)
                         vTaskDelay(pdMS_TO_TICKS(300));
                         continue;
                     }
-                    last_metrics_tick = xTaskGetTickCount();
+                    if (!has_metrics_grid) {
+                        next_metrics_tick = poll_start + pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS);
+                        has_metrics_grid = true;
+                    } else {
+                        next_metrics_tick += pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS);
+                        TickType_t now2 = xTaskGetTickCount();
+                        if ((int32_t)(now2 - next_metrics_tick) >= (int32_t)pdMS_TO_TICKS(2 * LEGACY_LIVE_METRICS_MS)) {
+                            next_metrics_tick = now2 + pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS);
+                        }
+                    }
                     need_metrics = false;
                     consec_err = 0;
+                    just_polled = true;
 
                     if (pstat == 1) {
                         if (s_live_rec.metrics_rows > 0 &&
@@ -2127,6 +2154,7 @@ static void pull_task(void *arg)
                             }
                             vTaskDelay(pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS));
                             need_metrics = true;
+                            has_metrics_grid = false;
                             continue;
                         }
                         live_off_finger = true;
@@ -2142,6 +2170,7 @@ static void pull_task(void *arg)
                         if (oe == ESP_ERR_INVALID_STATE) {
                             vTaskDelay(pdMS_TO_TICKS(1000));
                             need_metrics = true;
+                            has_metrics_grid = false;
                             continue;
                         }
                         if (oe != ESP_OK) {
@@ -2173,8 +2202,13 @@ static void pull_task(void *arg)
                     }
                 }
 
-                int drc = legacy_drain_rt_ppg(&s_live_rec,
-                                              last_metrics_tick + pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS));
+                int32_t rem_before = (int32_t)(next_metrics_tick - xTaskGetTickCount());
+                if (!just_polled && rem_before < (int32_t)est_pkt_ticks) {
+                    if (rem_before > 0) vTaskDelay((TickType_t)rem_before);
+                    continue;
+                }
+
+                int drc = legacy_drain_rt_ppg(&s_live_rec, next_metrics_tick, &est_pkt_ticks);
                 if (drc == -2) {
                     legacy_live_pause(&s_live_rec);
                     break;
@@ -2188,16 +2222,16 @@ static void pull_task(void *arg)
                 }
                 consec_err = 0;
 
-                if (drc == LEGACY_PPG_PKT_CAP) {
+                int32_t met_rem = (int32_t)(next_metrics_tick - xTaskGetTickCount());
+                if (drc == LEGACY_PPG_PKT_CAP && met_rem >= (int32_t)est_pkt_ticks) {
                     vTaskDelay(pdMS_TO_TICKS(10));
-                } else {
-                    TickType_t elapsed = xTaskGetTickCount() - last_metrics_tick;
-                    TickType_t met_rem = (elapsed < pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS))
-                        ? (pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS) - elapsed)
-                        : 0;
-                    TickType_t sleep_t = pdMS_TO_TICKS(LEGACY_LIVE_DRAIN_SLEEP_MS);
-                    if (met_rem < sleep_t) sleep_t = met_rem;
-                    if (sleep_t > 0) vTaskDelay(sleep_t);
+                } else if (met_rem > 0) {
+                    TickType_t sleep_t = (TickType_t)met_rem;
+                    if (met_rem >= (int32_t)est_pkt_ticks) {
+                        TickType_t cap_t = pdMS_TO_TICKS(LEGACY_LIVE_DRAIN_SLEEP_MS);
+                        if (cap_t < sleep_t) sleep_t = cap_t;
+                    }
+                    vTaskDelay(sleep_t);
                 }
             }
 
