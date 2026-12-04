@@ -1741,7 +1741,11 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
             }
             ppg_writer_close(s_ppg_writer);
         }
-        ESP_LOGW(TAG, "live PPG resume failed (%s) — starting fresh", strerror(errno));
+        ESP_LOGW(TAG, "live PPG resume failed (%s) — finalizing previous segment before starting fresh",
+                 strerror(errno));
+        if (rec->metrics_rows >= 10 && rec->metrics_path[0]) {
+            legacy_live_finalize_fallback(rec);
+        }
         legacy_live_reset(rec);
     }
 
@@ -2076,10 +2080,15 @@ static void pull_task(void *arg)
              * this, we hammer the ring every ~15s, keeping it awake and
              * stuck in a bad state indefinitely. */
             if (++s_connect_fail_count >= OX_CONNECT_MAX_RETRIES) {
-                ESP_LOGW(TAG, "connect failed %d times — curfew %ds (let ring reset)",
-                         s_connect_fail_count, OX_END_WINDOW_MS / 1000);
-                s_presence_served = true;
-                s_served_at = xTaskGetTickCount();
+                if (s_probe_mode == OX_PROBE_LIVE_PPG && s_live_rec.resumable) {
+                    ESP_LOGW(TAG, "live PPG: connect failed %d times while resuming — continuing retries",
+                             s_connect_fail_count);
+                } else {
+                    ESP_LOGW(TAG, "connect failed %d times — curfew %ds (let ring reset)",
+                             s_connect_fail_count, OX_END_WINDOW_MS / 1000);
+                    s_presence_served = true;
+                    s_served_at = xTaskGetTickCount();
+                }
                 s_connect_fail_count = 0;
             }
             set_state(OX_STATUS_PAIRED);
@@ -2125,9 +2134,9 @@ static void pull_task(void *arg)
                     TickType_t poll_start = xTaskGetTickCount();
                     int pstat = legacy_poll_rt_param(&spo2, &hr, &bat, &motion, &pi_raw, &st_b);
                     if (pstat < 0) {
-                        if (s_live_rec.resumable) legacy_live_pause(&s_live_rec);
                         if (++consec_err >= 3 || s_conn_handle == BLE_HS_CONN_HANDLE_NONE)
                             break;
+                        has_metrics_grid = false;
                         vTaskDelay(pdMS_TO_TICKS(300));
                         continue;
                     }
@@ -2214,7 +2223,6 @@ static void pull_task(void *arg)
                     break;
                 }
                 if (drc < 0) {
-                    if (s_live_rec.resumable) legacy_live_pause(&s_live_rec);
                     if (++consec_err >= 3 || s_conn_handle == BLE_HS_CONN_HANDLE_NONE)
                         break;
                     vTaskDelay(pdMS_TO_TICKS(100));
