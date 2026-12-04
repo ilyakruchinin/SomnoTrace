@@ -662,7 +662,8 @@ static esp_err_t imp_snt4_open(imp_snt4_w_t *w, const char *final_path,
 static esp_err_t imp_snt4_flush_batch(imp_snt4_w_t *w)
 {
     if (!w->w4 || w->fill == 0) return ESP_OK;
-    const void *ptrs[12];
+    if (w->n_ch > 12) return ESP_FAIL;
+    const void *ptrs[12] = {0};
     for (uint8_t c = 0; c < w->n_ch; c++) {
         ptrs[c] = w->backing + (size_t)c * IMP_SNT4_BATCH;
     }
