@@ -26,7 +26,11 @@ jobs:
     # 30, not 20: on as10-somnobridge the check now takes 18-20 min on a hosted runner, so the
     # old limit cancelled it by runner speed alone. Measured: 18m03s and 18m44s (success),
     # 19m47s (success), then 20m10s, 20m16s and 20m56s (cancelled by the limit, no failing mutant).
-    timeout-minutes: 30
+    #
+    # 45, not 30: with the SNTv4 suites the check now takes 26-29 min, so the same thing
+    # happened again. Measured on main on 2026-12-03/04: 27, 28 and 28 min (success), and
+    # four runs cancelled at 30 min with no failing mutant.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
