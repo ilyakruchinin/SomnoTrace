@@ -21,22 +21,22 @@ components/snt4/snt4_codec.c:124:relational:<→<=     # for (int i = 0; i < 8; 
 components/snt4/snt4_codec.c:157:relational:>=→>     # if (pos >= cap) return 0;
 components/snt4/snt4_codec.c:171:relational:<→<=     # for (size_t n = 0; n < max_bytes; n++) {
 components/snt4/snt4_codec.c:172:relational:>=→>     # if (p >= len) return -1;
-components/snt4/snt4_gzip.c:92:relational:<=→<       # if (len <= 0) return MZ_TRUE;
-components/snt4/snt4_gzip.c:93:relational:>→>=       # if (s->len + (size_t)len > s->cap) {
-components/snt4/snt4_gzip.c:97:arithmetic:+→-        # memcpy(s->buf + s->len, pBuf, (size_t)len);
-components/snt4/snt4_gzip.c:112:relational:<→<=      # if (!raw || raw_len == 0 || raw_len > UINT32_MAX || !out || out_cap <
-components/snt4/snt4_gzip.c:116:arithmetic:-→+       # size_t max_deflate = out_cap - 18u;
-components/snt4/snt4_gzip.c:139:arithmetic:+→-       # .buf = out + 10,
-components/snt4/snt4_gzip.c:145:equality:!=→==       # TDEFL_GREEDY_PARSING_FLAG | 4) != TDEFL_STATUS_OKAY)
-components/snt4/snt4_gzip.c:147:equality:!=→==       # if (tdefl_compress_buffer(s_tdefl, raw, raw_len, TDEFL_FINISH) != TDEF
-components/snt4/snt4_gzip.c:155:arithmetic:+→-       # snt4_write_u32_le(trailer + 0, crc);
-components/snt4/snt4_gzip.c:178:arithmetic:+→-       # size_t need_cap = raw_len + (raw_len >> 12) + 256u;
-components/snt4/snt4_gzip.c:183:relational:>→>=      # if (need_cap > s_shared_comp_cap) {
-components/snt4/snt4_gzip.c:184:relational:<→<=      # size_t new_cap = (need_cap < 32768u) ? 32768u : need_cap;
-components/snt4/snt4_gzip.c:255:arithmetic:-→+       # - (uint64_t)(gz->pb_len - gz->pb_pos);
-components/snt4/snt4_gzip.c:263:relational:>→>=      # if (extra > sizeof(gz->pb_buf)) extra = sizeof(gz->pb_buf);
-components/snt4/snt4_gzip.c:267:relational:<→<=      # for (uint32_t i = 0; i < extra; i++) {
-components/snt4/snt4_gzip.c:268:arithmetic:*→/       # gz->pb_buf[gz->pb_len++] = (uint8_t)((rem >> (8u * i)) & 0xFFu);
+components/snt4/snt4_gzip.c:93:relational:<=→<       # if (len <= 0) return MZ_TRUE;
+components/snt4/snt4_gzip.c:94:relational:>→>=       # if (s->len + (size_t)len > s->cap) {
+components/snt4/snt4_gzip.c:98:arithmetic:+→-        # memcpy(s->buf + s->len, pBuf, (size_t)len);
+components/snt4/snt4_gzip.c:113:relational:<→<=      # if (!raw || raw_len == 0 || raw_len > UINT32_MAX || !out || out_cap <
+components/snt4/snt4_gzip.c:117:arithmetic:-→+       # size_t max_deflate = out_cap - 18u;
+components/snt4/snt4_gzip.c:140:arithmetic:+→-       # .buf = out + 10,
+components/snt4/snt4_gzip.c:146:equality:!=→==       # TDEFL_GREEDY_PARSING_FLAG | 4) != TDEFL_STATUS_OKAY)
+components/snt4/snt4_gzip.c:148:equality:!=→==       # if (tdefl_compress_buffer(s_tdefl, raw, raw_len, TDEFL_FINISH) != TDEF
+components/snt4/snt4_gzip.c:156:arithmetic:+→-       # snt4_write_u32_le(trailer + 0, crc);
+components/snt4/snt4_gzip.c:179:arithmetic:+→-       # size_t need_cap = raw_len + (raw_len >> 12) + 256u;
+components/snt4/snt4_gzip.c:184:relational:>→>=      # if (need_cap > s_shared_comp_cap) {
+components/snt4/snt4_gzip.c:185:relational:<→<=      # size_t new_cap = (need_cap < 32768u) ? 32768u : need_cap;
+components/snt4/snt4_gzip.c:256:arithmetic:-→+       # - (uint64_t)(gz->pb_len - gz->pb_pos);
+components/snt4/snt4_gzip.c:264:relational:>→>=      # if (extra > sizeof(gz->pb_buf)) extra = sizeof(gz->pb_buf);
+components/snt4/snt4_gzip.c:268:relational:<→<=      # for (uint32_t i = 0; i < extra; i++) {
+components/snt4/snt4_gzip.c:269:arithmetic:*→/       # gz->pb_buf[gz->pb_len++] = (uint8_t)((rem >> (8u * i)) & 0xFFu);
 components/snt4/snt4_reader.c:77:arithmetic:+→-      # int r = snt4_gz_read(gz, dst + got, n - got);
 components/snt4/snt4_reader.c:94:logical:||→&&       # if (!gz_read_exact_stream(gz, pre, sizeof(pre), NULL) ||
 components/snt4/snt4_reader.c:114:relational:<→<=    # for (int i = 0; i < r->n_streams; i++)
