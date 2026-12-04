@@ -14,6 +14,68 @@
 #
 # Format:  <path>:<line>:<operator>      # the line as it stands today
 
+components/snt4/snt4_codec.c:62:logical:||→&&        # if (!name || !out) return false;
+components/snt4/snt4_codec.c:74:relational:<→<=      # for (size_t i = 0; i < sizeof(k_map) / sizeof(k_map[0]); i++) {
+components/snt4/snt4_codec.c:99:relational:<→<=      # for (int i = 0; i < 8; i++)
+components/snt4/snt4_codec.c:124:relational:<→<=     # for (int i = 0; i < 8; i++)
+components/snt4/snt4_codec.c:157:relational:>=→>     # if (pos >= cap) return 0;
+components/snt4/snt4_codec.c:171:relational:<→<=     # for (size_t n = 0; n < max_bytes; n++) {
+components/snt4/snt4_codec.c:172:relational:>=→>     # if (p >= len) return -1;
+components/snt4/snt4_gzip.c:93:relational:<=→<       # if (len <= 0) return MZ_TRUE;
+components/snt4/snt4_gzip.c:94:relational:>→>=       # if (s->len + (size_t)len > s->cap) {
+components/snt4/snt4_gzip.c:98:arithmetic:+→-        # memcpy(s->buf + s->len, pBuf, (size_t)len);
+components/snt4/snt4_gzip.c:113:relational:<→<=      # if (!raw || raw_len == 0 || raw_len > UINT32_MAX || !out || out_cap <
+components/snt4/snt4_gzip.c:117:arithmetic:-→+       # size_t max_deflate = out_cap - 18u;
+components/snt4/snt4_gzip.c:140:arithmetic:+→-       # .buf = out + 10,
+components/snt4/snt4_gzip.c:146:equality:!=→==       # TDEFL_GREEDY_PARSING_FLAG | 4) != TDEFL_STATUS_OKAY)
+components/snt4/snt4_gzip.c:148:equality:!=→==       # if (tdefl_compress_buffer(s_tdefl, raw, raw_len, TDEFL_FINISH) != TDEF
+components/snt4/snt4_gzip.c:156:arithmetic:+→-       # snt4_write_u32_le(trailer + 0, crc);
+components/snt4/snt4_gzip.c:179:arithmetic:+→-       # size_t need_cap = raw_len + (raw_len >> 12) + 256u;
+components/snt4/snt4_gzip.c:184:relational:>→>=      # if (need_cap > s_shared_comp_cap) {
+components/snt4/snt4_gzip.c:185:relational:<→<=      # size_t new_cap = (need_cap < 32768u) ? 32768u : need_cap;
+components/snt4/snt4_gzip.c:256:arithmetic:-→+       # - (uint64_t)(gz->pb_len - gz->pb_pos);
+components/snt4/snt4_gzip.c:264:relational:>→>=      # if (extra > sizeof(gz->pb_buf)) extra = sizeof(gz->pb_buf);
+components/snt4/snt4_gzip.c:268:relational:<→<=      # for (uint32_t i = 0; i < extra; i++) {
+components/snt4/snt4_gzip.c:269:arithmetic:*→/       # gz->pb_buf[gz->pb_len++] = (uint8_t)((rem >> (8u * i)) & 0xFFu);
+components/snt4/snt4_reader.c:77:arithmetic:+→-      # int r = snt4_gz_read(gz, dst + got, n - got);
+components/snt4/snt4_reader.c:94:logical:||→&&       # if (!gz_read_exact_stream(gz, pre, sizeof(pre), NULL) ||
+components/snt4/snt4_reader.c:114:relational:<→<=    # for (int i = 0; i < r->n_streams; i++)
+components/snt4/snt4_reader.c:122:relational:<→<=    # for (int i = 0; i < r->n_streams; i++) {
+components/snt4/snt4_reader.c:126:relational:>=→>    # if (r->n_streams >= SNT4_MAX_STREAMS) return NULL;
+components/snt4/snt4_reader.c:138:relational:>=→>    # if (len >= cap) len = cap - 1u;
+components/snt4/snt4_reader.c:181:relational:>→>=    # if (cJSON_IsNumber(p1) && (int64_t)p1->valuedouble > 0)
+components/snt4/snt4_reader.c:190:relational:>=→>    # if (s->n_channels >= SNT4_MAX_CHANNELS) break;
+components/snt4/snt4_reader.c:233:relational:>=→>    # if (r->n_adjs >= SNT4_MAX_TIME_ADJUSTMENTS) break;
+components/snt4/snt4_reader.c:237:logical:&&→||      # if (cJSON_IsNumber(fr) && cJSON_IsNumber(to) && cJSON_IsNumber(of)) {
+components/snt4/snt4_reader.c:250:logical:||→&&      # if (!r || !r->gz || !out) return SNT4_ITER_ERR;
+components/snt4/snt4_reader.c:266:relational:>→>=    # if (out->payload_len > SNT4_READER_MAX_REC) {
+components/snt4/snt4_writer.c:72:logical:||→&&       # if (!path || !path[0]) return NULL;
+components/snt4/snt4_writer.c:79:relational:>→>=     # if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+components/snt4/snt4_writer.c:81:relational:>→>=     # stat(path, &st) == 0 && st.st_size > 0) {
+components/snt4/snt4_writer.c:104:arithmetic:+→-     # snt4_write_u32_le(w->staged + 0, SNT4_MAGIC_U32);
+components/snt4/snt4_writer.c:114:logical:&&→||      # return w && w->fresh;
+components/snt4/snt4_writer.c:120:relational:<=→<    # if (need <= w->staged_cap) return 0;
+components/snt4/snt4_writer.c:134:relational:>→>=    # if (!w || w->failed || (!payload && payload_len > 0)) return -1;
+components/snt4/snt4_writer.c:137:relational:>→>=    # if (w->has_tlv && (w->staged_len + rec_len > SNT4_FLUSH_TARGET_BYTES))
+components/snt4/snt4_writer.c:150:relational:>→>=    # if (payload_len > 0) memcpy(dst + SNT4_TLV_HDR_SIZE, payload, payload_
+components/snt4/snt4_writer.c:171:relational:<=→<    # if (!w || w->failed || !channels || !ch_ptrs || n_channels <= 0 || n_c
+components/snt4/snt4_writer.c:176:relational:>=→>    # uint8_t enc = channels[c].encoding_override >= 0
+components/snt4/snt4_writer.c:180:relational:>→>=    # if (b == 0 && n_samples > 0) return -1;
+components/uploader/projects_key.c:34:relational:<=→< # if (c >= '0' && c <= '9') return 52 + (c - '0');
+components/uploader/projects_key.c:44:relational:>→>= # while (in_len > 0 && in[in_len - 1] == '=') in_len--;
+components/uploader/projects_key.c:50:arithmetic:-→+ # size_t rem = in_len - i;
+components/uploader/projects_key.c:53:relational:<→<= # if (v0 < 0 || v1 < 0) return false;
+components/uploader/projects_key.c:56:relational:>=→> # if (pos + 1 >= out_cap) return false;
+components/uploader/projects_key.c:59:relational:>=→> # if (rem >= 3) {
+components/uploader/projects_key.c:61:relational:<→<= # if (v2 < 0) return false;
+components/uploader/projects_key.c:63:relational:>=→> # if (pos + 1 >= out_cap) return false;
+components/uploader/projects_key.c:68:relational:<→<= # if (v3 < 0) return false;
+components/uploader/projects_key.c:70:relational:>=→> # if (pos + 1 >= out_cap) return false;
+components/uploader/projects_key.c:82:relational:>→>= # if (len == 0 || len > 127) return false;
+components/uploader/projects_key.c:89:equality:==→!= # if (c == '.') has_dot = true;
+components/uploader/projects_key.c:90:relational:<=→< # if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+components/uploader/projects_key.c:91:relational:<=→< # (c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':')) {
+components/uploader/projects_key.c:101:relational:<→<= # if (len < 16 || len > 96) return false;
 components/uploader/upload_stage.c:111:relational:>→>= # if (al + bl + 2 > n) return false;
 components/uploader/upload_stage.c:121:relational:<=→< # if (size <= 0 || size > 16 * 1024) { fclose(f); return NULL; }
 components/uploader/upload_stage.c:159:relational:>→>= # while (*pp && strcmp((*pp)->day, u->day) > 0)
@@ -21,39 +83,41 @@ components/uploader/upload_stage.c:168:equality:==→!= # if (*pp == u) {
 main/bridge_indicator.c:29:logical:&&→||             # if (!paired && (s->paired || s->connected)) {
 main/edf_annotations.c:65:relational:<→<=            # for (size_t i = 0; i + 1 < count; i++) {
 main/edf_annotations.c:69:relational:<→<=            # before = strcmp(ev[j].label, ev[i].label) < 0;
-main/edf_annotations.c:122:logical:&&→||             # if (data_id && cJSON_IsString(data_id)) {
-main/edf_annotations.c:125:logical:&&→||             # if (events && cJSON_IsArray(events)) {
-main/edf_annotations.c:127:relational:<→<=           # for (int i = 0; i < n; i++) {
-main/edf_annotations.c:131:logical:||→&&             # if (!label_j || !cJSON_IsString(label_j)) continue;
-main/edf_annotations.c:136:logical:||→&&             # if (!rt_j || !cJSON_IsString(rt_j)) continue;
-main/edf_annotations.c:139:relational:<→<=           # if (as11_ts_ms < 0) continue;
-main/edf_annotations.c:145:logical:&&→||             # if (bd_j && cJSON_IsNumber(bd_j)) {
-main/edf_annotations.c:147:relational:<→<=           # if (backdate_sec < 0) backdate_sec = 0;
-main/edf_annotations.c:153:logical:&&→||             # if (dur_j && cJSON_IsNumber(dur_j)) {
-main/edf_annotations.c:155:relational:<→<=           # if (dur_sec < 0) dur_sec = 0;
-main/edf_annotations.c:159:arithmetic:+→-            # int64_t event_ntp_ms = as11_ts_ms + clock_drift_ms - (backdate_sec * 1
-main/edf_annotations.c:161:relational:<→<=           # if (onset_sec < 0) onset_sec = 0;
-main/edf_gen.c:47:logical:&&→||                      # if (j && cJSON_IsString(j)) srn = j->valuestring;
-main/edf_gen.c:83:equality:!=→==                     # if (!root) return errno != ENOENT;
-main/edf_gen.c:86:equality:!=→==                     # while ((day = readdir(root)) != NULL && !found) {
-main/edf_gen.c:87:equality:==→!=                     # if (day->d_name[0] == '.') continue;
-main/edf_gen.c:115:equality:==→!=                    # if (str_stat != 0 && str_errno == ENOENT && !exported_datalog_exists()
-main/edf_gen.c:139:logical:&&→||                     # bool match = cJSON_IsString(existing) && existing->valuestring &&
-main/edf_gen.c:140:logical:&&→||                     # cJSON_IsString(expected) && expected->valuestring &&
-main/edf_gen.c:141:logical:&&→||                     # !strcmp(existing->valuestring, expected->valuestring) &&
-main/edf_gen.c:155:relational:<=→<                   # if (size <= 0 || size > 65536 || fseek(f, 0, SEEK_SET) != 0) {
+main/edf_annotations.c:106:logical:&&→||             # if (rt_j && cJSON_IsString(rt_j)) {
+main/edf_annotations.c:114:logical:&&→||             # if (bd_j && cJSON_IsNumber(bd_j)) {
+main/edf_annotations.c:116:relational:<→<=           # if (backdate_sec < 0) backdate_sec = 0;
+main/edf_annotations.c:122:logical:&&→||             # if (dur_j && cJSON_IsNumber(dur_j)) {
+main/edf_annotations.c:127:relational:<→<=           # if (dur_sec < 0) dur_sec = 0;
+main/edf_annotations.c:131:relational:>=→>           # if (as11_ts_ms >= 0) {
+main/edf_annotations.c:132:arithmetic:+→-            # event_ntp_ms = as11_ts_ms + clock_drift_ms - (backdate_sec * 1000);
+main/edf_annotations.c:140:relational:<→<=           # if (onset_sec < 0) onset_sec = 0;
+main/edf_annotations.c:142:relational:>=→>           # if (*count >= *capacity) {
+main/edf_gen.c:40:arithmetic:-→+                     # double pspan = sig->phys_max - sig->phys_min;
+main/edf_gen.c:41:arithmetic:-→+                     # double dspan = (double)sig->dig_max - (double)sig->dig_min;
+main/edf_gen.c:44:relational:<→<=                    # int idig = (int)(dig < 0 ? dig - 0.5 : dig + 0.5);
+main/edf_gen.c:68:relational:>→>=                    # rec.stream->period_num_us > 0 && rec.stream->period_den > 0) {
+main/edf_gen.c:69:arithmetic:*→/                     # uint32_t hz_x10 = (uint32_t)((10000000LL * rec.stream->period_den) /
+main/edf_gen.c:71:relational:>→>=                    # if (hz_x10 > 0) spr = (hz_x10 * 60u) / 10u;
+main/edf_gen.c:79:relational:>→>=                    # uint32_t skip = (skip_samples > 0) ? (uint32_t)skip_samples : 0;
+main/edf_gen.c:80:relational:>→>=                    # if (skip > total) skip = total;
+main/edf_gen.c:81:arithmetic:-→+                     # uint32_t rem = total - skip;
+main/edf_gen.c:82:relational:<→<=                    # if (max_samples > 0 && (uint32_t)max_samples < rem) rem = (uint32_t)ma
+main/edf_gen.c:83:relational:>→>=                    # uint32_t scan = (spr > 0) ? (rem / spr) * spr : 0;
+main/edf_gen.c:91:relational:>→>=                    # while (buf && scan > 0 && !(*has_tgt && *has_ie && *has_ti) &&
+main/edf_gen.c:92:relational:>→>=                    # snt4_reader_next(r4, &rec) > 0) {
+main/edf_gen.c:98:relational:>=→>                    # if (skip >= ns) { skip -= ns; continue; }
 main/edf_header.c:86:relational:<→<=                 # if (n < 0 || (size_t)n >= backup_len) { errno = ENAMETOOLONG; return -
 main/edf_header.c:106:relational:<→<=                # if (written < 0 || (size_t)written >= tmp_path_len) {
 main/edf_header.c:147:equality:!=→==                 # if (rename(backup, path) != 0)
 main/edf_header.c:168:logical:||→&&                  # if (!path || !out) return ESP_ERR_INVALID_ARG;
-main/edf_import.c:95:relational:>→>=                 # return p || sz > 4096 ? p : malloc(sz);
-main/edf_import.c:99:relational:>→>=                 # if (n && sz > SIZE_MAX / n) return NULL;
-main/edf_import.c:101:relational:>→>=                # return p || n * sz > 4096 ? p : calloc(n, sz);
-main/edf_import.c:106:relational:>→>=                # return r || sz > 4096 ? r : realloc(p, sz);
-main/edf_import.c:160:relational:>=→>                # const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-main/edf_import.c:162:arithmetic:+→-                 # const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) /
-main/edf_import.c:211:relational:<→<=                # if (n < 0 || (size_t)n >= backup_len) { errno = ENAMETOOLONG; return -
-main/edf_import.c:215:equality:==→!=                 # if (stat(dst, &st) == 0) {
+main/edf_import.c:99:relational:>→>=                 # return p || sz > 4096 ? p : malloc(sz);
+main/edf_import.c:103:relational:>→>=                # if (n && sz > SIZE_MAX / n) return NULL;
+main/edf_import.c:105:relational:>→>=                # return p || n * sz > 4096 ? p : calloc(n, sz);
+main/edf_import.c:110:relational:>→>=                # return r || sz > 4096 ? r : realloc(p, sz);
+main/edf_import.c:164:relational:>=→>                # const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+main/edf_import.c:166:arithmetic:+→-                 # const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) /
+main/edf_import.c:215:relational:<→<=                # if (n < 0 || (size_t)n >= backup_len) { errno = ENAMETOOLONG; return -
+main/edf_import.c:219:equality:==→!=                 # if (stat(dst, &st) == 0) {
 main/edf_summary.c:89:relational:>=→>                # if (shift >= 64) break;
 main/edf_summary.c:107:relational:>→>=               # (pos - tag_start == 10 && buf[pos - 1] > 1) ||
 main/edf_summary.c:108:relational:>→>=               # (tag >> 3) > 0x1fffffff) return -1;
@@ -63,9 +127,17 @@ main/edf_summary.c:124:arithmetic:-→+                # f.len = vpos - pos;
 main/edf_summary.c:140:relational:>→>=               # (lpos - pos == 10 && buf[lpos - 1] > 1)) return -1;
 main/edf_summary.c:169:logical:||→&&                 # if (!f || !f->data) return 0;
 main/edf_summary.c:171:relational:>→>=               # return (int64_t)pb_decode_varint(f->data, f->len > 0 ? f->len : 10, &p
-main/edf_waveform.c:124:relational:<=→<              # if (!events_snt_path || !out || max_windows <= 0) return 0;
-main/edf_waveform.c:143:relational:<→<=              # for (int i = 0; i < n; i++) {
-main/edf_waveform.c:147:logical:||→&&                # if (!val || !cJSON_IsNumber(val)) continue;
+main/edf_waveform.c:64:logical:||→&&                 # if (!events_snt_path || !cb) return;
+main/edf_waveform.c:130:relational:>=→>              # if (mc->stop_on_first && mc->result_ms >= 0) return;
+main/edf_waveform.c:144:relational:>=→>              # if (mc->stop_on_first && mc->result_ms >= 0) return;
+main/ppg_writer.c:97:relational:<→<=                 # for (int i = 0; i < 8; i++)
+main/ppg_writer.c:135:relational:>=→>                # if (*pos >= cap) return false;
+main/ppg_writer.c:139:relational:>=→>                # if (*pos >= cap) return false;
+main/ppg_writer.c:147:relational:<→<=                # for (int shift = 0; shift < 35; shift += 7) {
+main/ppg_writer.c:148:relational:>=→>                # if (*pos >= len) return false;
+main/ppg_writer.c:164:relational:>→>=                # if (*pos + 4u > cap) return false;
+main/ppg_writer.c:190:relational:>→>=                # if (*pos + 4u > len) return false;
+main/ppg_writer.c:214:relational:>→>=                # if (*pos + 2u > cap) return false;
 main/sb_proto.c:99:arithmetic:-→+                    # const uint32_t produced = dst_len - zs.avail_out;
 main/sb_proto.c:128:equality:!=→==                   # if (st != TINFL_STATUS_DONE || out != dst_len || in != src_len)
 main/sb_proto.c:132:equality:==→!=                   # return st == TINFL_STATUS_DONE && out == dst_len && in == src_len;

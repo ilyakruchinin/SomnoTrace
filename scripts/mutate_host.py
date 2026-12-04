@@ -75,6 +75,17 @@ INC = [os.path.join(ROOT, "main"), os.path.join(HERE, "test_include"), ROOT]
 # host test executes, so they are targeted and counted; they are just not passed to the
 # compiler. Before this marker existed they were invisible: five files the suite has exercised
 # since v2.0.0 were reported as untested, because the map is what the harness believes.
+#
+# SNT4 below is the SNTv4 container of v4.1 (codec, gzip, writer, reader). The EDF modules, the
+# EDF importer and the stage worker read and write it now, so every test that reaches them links
+# these four files, exactly as run_host_tests.sh does. They are measured once, by their own
+# snt4_test; in the other tests they carry "~" (linked so the test builds, not measured there).
+# snt4_gzip.c #includes <zlib.h> on the host, hence "@zlib" travels with them.
+SNT4 = ["components/snt4/snt4_codec.c", "components/snt4/snt4_gzip.c",
+        "components/snt4/snt4_writer.c", "components/snt4/snt4_reader.c"]
+SNT4_LINKED = ["~" + f for f in SNT4] + ["@zlib"]
+SNT4_FLAGS = ["-Icomponents/snt4/include", "-DSNT4_HOST"]
+
 TESTS = {
     "as11_time_test":       ["main/as11_time.c"],
     "as11_events_test":     ["main/as11_events.c", "main/as11_time.c", "@cjson"],
@@ -82,17 +93,17 @@ TESTS = {
                              "~main/settings_resolver.c", "@cjson",
                              "#main/edf_header.c", "#main/edf_waveform.c",
                              "#main/edf_annotations.c", "#main/edf_summary.c",
-                             "#main/edf_gen.c"],
+                             "#main/edf_gen.c", *SNT4_LINKED],
     "edf_properties_test":  ["main/as11_time.c", "main/settings_provenance.c",
                              "~main/settings_resolver.c", "main/edf_data_dict.h", "@cjson",
-                             "#main/edf_summary.c"],
+                             "#main/edf_summary.c", *SNT4_LINKED],
     "edf_import_test":      ["main/edf_import.c", "~main/source_store.c", "main/as11_time.c",
-                             "main/settings_provenance.c", "@cjson"],
+                             "main/settings_provenance.c", "@cjson", *SNT4_LINKED],
     "edf_roundtrip_test":   ["main/edf_import.c", "~main/source_store.c", "main/as11_time.c",
                              "main/settings_provenance.c", "~main/settings_resolver.c", "@cjson",
                              "#main/edf_header.c", "#main/edf_waveform.c",
                              "#main/edf_annotations.c", "#main/edf_summary.c",
-                             "#main/edf_gen.c"],
+                             "#main/edf_gen.c", *SNT4_LINKED],
     "vld3_decoder_test":    ["main/oximetry_vld3.c"],
     "as11_reconnect_test":  ["main/as11_reconnect.c"],
     "as11_adv_test":        ["main/as11_adv.c"],
@@ -102,7 +113,7 @@ TESTS = {
     "upload_stage_test":    ["components/uploader/upload_stage.c", "@cjson"],
     "somno_worker_test":    ["~components/somno_ml/somno_ml_features.c",
                              "components/somno_ml/somno_stage_csv.c", "@cjson",
-                             "#components/somno_ml/somno_ml_worker.c"],
+                             "#components/somno_ml/somno_ml_worker.c", *SNT4_LINKED],
     # "~" = linked so the test builds, NOT measured: somno_worker_test wraps somno_feat_create(),
     # so the feature extractor never runs there and its canary would (rightly) VOID the sweep.
     # The SomnoBridge and settings-provenance modules of v4.0: wire helpers, the transaction log,
@@ -118,6 +129,11 @@ TESTS = {
     "bridge_indicator_test": ["main/bridge_indicator.c"],
     "sdcard_api_test":      ["main/sdcard_api_core.c"],
     "ws_clients_test":      ["main/ws_clients.c"],
+    # v4.1: the SNTv4 container itself, the PPG writer that records through it, and the
+    # per-project upload key store. run_host_tests.sh builds and runs all three.
+    "snt4_test":            [*SNT4, "@cjson", "@zlib"],
+    "ppg_writer_test":      ["main/ppg_writer.c", "@cjson", *SNT4_LINKED],
+    "projects_key_test":    ["components/uploader/projects_key.c"],
 }
 
 # Per-test compiler and linker flags, exactly as scripts/run_host_tests.sh passes them. They live
@@ -129,9 +145,15 @@ FLAGS = {
     "source_store_test":    ["-DSOURCE_STORE_HOST"],
     "somno_stage_csv_test": ["-Icomponents/somno_ml", "-Icomponents/somno_ml/include"],
     "upload_stage_test":    ["-Icomponents/uploader"],
-    "edf_import_test":      ["-DEDF_IMPORT_HOST", "-DSOURCE_STORE_HOST", "-Wl,--wrap=fopen"],
-    "edf_roundtrip_test":   ["-DEDF_IMPORT_HOST", "-DSOURCE_STORE_HOST"],
-    "somno_worker_test":    ["-Icomponents/somno_ml", "-Icomponents/somno_ml/include",
+    "edf_gen_test":         [*SNT4_FLAGS],
+    "edf_properties_test":  [*SNT4_FLAGS],
+    "edf_import_test":      ["-DEDF_IMPORT_HOST", "-DSOURCE_STORE_HOST", "-Wl,--wrap=fopen",
+                             *SNT4_FLAGS],
+    "edf_roundtrip_test":   ["-DEDF_IMPORT_HOST", "-DSOURCE_STORE_HOST", *SNT4_FLAGS],
+    "snt4_test":            [*SNT4_FLAGS, "-Werror=frame-larger-than=3072"],
+    "ppg_writer_test":      ["-DPPG_WRITER_HOST", *SNT4_FLAGS, "-Werror=frame-larger-than=3072"],
+    "projects_key_test":    ["-Icomponents/uploader"],
+    "somno_worker_test":    ["-Icomponents/somno_ml", "-Icomponents/somno_ml/include", *SNT4_FLAGS,
                              "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                              "-Wl,--wrap=somno_feat_create", "-Wl,--wrap=somno_feat_destroy"],
 }
