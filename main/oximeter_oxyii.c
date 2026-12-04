@@ -2595,7 +2595,7 @@ static void pull_task(void *arg)
         if (xSemaphoreTake(s_ops_mtx, 0) != pdTRUE)
             continue;
 
-        if (!sd_storage_is_ready()) {
+        if (!sd_storage_is_ready() || as11_ble_is_gap_busy() || ble_gap_conn_active()) {
             xSemaphoreGive(s_ops_mtx);
             continue;
         }

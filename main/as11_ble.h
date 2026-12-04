@@ -49,6 +49,8 @@ bool as11_ble_is_host_ready(void);
  * Shared with the oximeter module. */
 uint8_t as11_ble_get_own_addr_type(void);
 
+bool as11_ble_is_gap_busy(void);
+
 /* Start an active BLE scan for AirSense 11 devices.
  * Results are collected internally; retrieve with as11_ble_get_scan_results().
  * timeout_sec: scan duration in seconds (typically 5–10). */

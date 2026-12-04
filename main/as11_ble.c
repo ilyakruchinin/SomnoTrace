@@ -151,6 +151,7 @@ static SemaphoreHandle_t s_scan_done;
 /*  Connection / RPC state                                            */
 /* ------------------------------------------------------------------ */
 static volatile bool s_host_ready;
+static volatile bool s_gap_busy;
 static uint8_t s_own_addr_type;
 
 static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -1857,13 +1858,39 @@ static esp_err_t do_connect_and_discover(void)
     s_devname_handle = s_appearance_handle = 0;
     s_steehl_handles[0] = s_steehl_handles[1] = s_steehl_handles[2] = 0;
 
+    if (ble_gap_disc_active()) {
+        ble_gap_disc_cancel();
+    }
+    for (int w = 0; w < 30 && ble_gap_conn_active(); w++) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    while (xSemaphoreTake(s_connect_sem, 0) == pdTRUE) { }
+
     int rc = ble_gap_connect(s_own_addr_type, &s_target_addr, 30000, NULL,
                              gap_event, NULL);
-    if (rc != 0) { set_error("connect start failed"); return ESP_FAIL; }
-    if (xSemaphoreTake(s_connect_sem, pdMS_TO_TICKS(31000)) != pdTRUE) {
-        set_error("connect timeout"); return ESP_FAIL;
+    if (rc == BLE_HS_EBUSY) {
+        if (ble_gap_disc_active()) ble_gap_disc_cancel();
+        vTaskDelay(pdMS_TO_TICKS(200));
+        rc = ble_gap_connect(s_own_addr_type, &s_target_addr, 30000, NULL,
+                             gap_event, NULL);
     }
-    if (s_connect_status != 0) { set_error("connection failed"); return ESP_FAIL; }
+    if (rc != 0) {
+        char errbuf[48];
+        snprintf(errbuf, sizeof(errbuf), "connect start failed (rc=%d)", rc);
+        set_error(errbuf);
+        return ESP_FAIL;
+    }
+    if (xSemaphoreTake(s_connect_sem, pdMS_TO_TICKS(31000)) != pdTRUE) {
+        ble_gap_conn_cancel();
+        set_error("connect timeout");
+        return ESP_FAIL;
+    }
+    if (s_connect_status != 0) {
+        char errbuf[48];
+        snprintf(errbuf, sizeof(errbuf), "connection failed (status=%d)", s_connect_status);
+        set_error(errbuf);
+        return ESP_FAIL;
+    }
     ESP_LOGI(TAG, "Connected, conn_handle=%d", s_conn_handle);
 
     /* 1. Exchange MTU.
@@ -1985,7 +2012,10 @@ static void pair_task(void *arg)
     
     set_state(AS11_STATUS_CONNECTING);
 
-    if (do_connect_and_discover() != ESP_OK) {
+    s_gap_busy = true;
+    esp_err_t conn_err = do_connect_and_discover();
+    s_gap_busy = false;
+    if (conn_err != ESP_OK) {
         if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
             ble_gap_terminate(s_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
         }
@@ -2479,6 +2509,7 @@ static void reconnect_task(void *arg)
          *   at boot means the ST never connects to the AS11 until manually
          *   rebooted. */
         bool connected = false;
+        s_gap_busy = true;
         for (int attempt = 1; attempt <= AS11_RECONNECT_FAST_ATTEMPTS && !connected; attempt++) {
             int delay_s = as11_reconnect_delay_s(attempt);
             if (delay_s > 0) {
@@ -2487,6 +2518,7 @@ static void reconnect_task(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(delay_s * 1000));
             }
             if (!s_pair_cache.valid || s_manual_disconnect) {
+                s_gap_busy = false;
                 ESP_LOGI(TAG, "reconnect: aborted (pairing=%d manual=%d)",
                          s_pair_cache.valid, s_manual_disconnect);
                 set_state(AS11_STATUS_IDLE);
@@ -2504,6 +2536,7 @@ static void reconnect_task(void *arg)
                 s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
             }
         }
+        s_gap_busy = false;
 
         /* Phase 2: slow retry loop — AS11 may not be powered yet. */
         int slow_attempt = 0;
@@ -2534,7 +2567,10 @@ static void reconnect_task(void *arg)
             }
             set_state(AS11_STATUS_CONNECTING);
             ESP_LOGI(TAG, "reconnect: slow retry %d connecting...", slow_attempt);
-            if (do_connect_and_discover() == ESP_OK) {
+            s_gap_busy = true;
+            esp_err_t slow_err = do_connect_and_discover();
+            s_gap_busy = false;
+            if (slow_err == ESP_OK) {
                 connected = true;
                 break;
             }
@@ -3052,10 +3088,16 @@ uint8_t as11_ble_get_own_addr_type(void)
     return s_own_addr_type;
 }
 
+bool as11_ble_is_gap_busy(void)
+{
+    return s_gap_busy;
+}
+
 esp_err_t as11_ble_scan(int timeout_sec)
 {
     if (!s_host_ready) return ESP_ERR_INVALID_STATE;
     s_scan_count = 0;
+    s_gap_busy = true;
     set_state(AS11_STATUS_SCANNING);
 
     struct ble_gap_disc_params dp = {
@@ -3066,15 +3108,22 @@ esp_err_t as11_ble_scan(int timeout_sec)
         .passive = 0,          /* active scan to collect names */
         .filter_duplicates = 0,  /* need both ADV_IND (name) and SCAN_RSP (UUID) */
     };
+    if (ble_gap_disc_active()) {
+        ble_gap_disc_cancel();
+    }
     /* drain stale completion signal */
-    xSemaphoreTake(s_scan_done, 0);
+    while (xSemaphoreTake(s_scan_done, 0) == pdTRUE) { }
 
     int rc = ble_gap_disc(s_own_addr_type, timeout_sec * 1000, &dp, gap_event, NULL);
     if (rc != 0) {
-        set_error("scan start failed");
+        s_gap_busy = false;
+        char errbuf[48];
+        snprintf(errbuf, sizeof(errbuf), "scan start failed (rc=%d)", rc);
+        set_error(errbuf);
         return ESP_FAIL;
     }
     xSemaphoreTake(s_scan_done, pdMS_TO_TICKS(timeout_sec * 1000 + 2000));
+    s_gap_busy = false;
     set_state(AS11_STATUS_IDLE);
     return ESP_OK;
 }
