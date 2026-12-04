@@ -507,6 +507,13 @@ static upload_result_t br_put_oximetry(const upload_ox_ref_t *ref)
             return UPLOAD_ERR_TRANSIENT;
         }
         if (res.n_rejected > 0) {
+            if (res.first_reason[0] &&
+                strstr(res.first_reason, "recording too short")) {
+                ESP_LOGI(TAG, "  oximetry %s skipped (%s)",
+                         ref->recording_id, res.first_reason);
+                free(body);
+                return UPLOAD_OK;
+            }
             ESP_LOGW(TAG, "  oximetry %s rejected: %s",
                      ref->recording_id,
                      res.first_reason[0] ? res.first_reason : "?");

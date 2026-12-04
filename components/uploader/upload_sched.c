@@ -1158,6 +1158,9 @@ esp_err_t upload_sched_progress_json(char **out_json)
 
         int units_done  = cpap_done + ox_done + st_done;
         int units_total = cpap_total + ox_total + st_total;
+        int pending = upload_index_backend_pending(r->slot, max_days);
+        if (sup_ox) pending += upload_ox_cached_pending(r->slot);
+        if (sup_st) pending += upload_stage_cached_pending(r->slot);
 
         cJSON_AddNumberToObject(o, "days_done", cpap_done);
         cJSON_AddNumberToObject(o, "days_total", cpap_total);
@@ -1170,6 +1173,7 @@ esp_err_t upload_sched_progress_json(char **out_json)
         cJSON_AddNumberToObject(o, "stage_total", st_total);
         cJSON_AddNumberToObject(o, "units_done", units_done);
         cJSON_AddNumberToObject(o, "units_total", units_total);
+        cJSON_AddNumberToObject(o, "pending", pending);
 
         if (r->last_ok_s) cJSON_AddNumberToObject(o, "last_ok_s", r->last_ok_s);
 

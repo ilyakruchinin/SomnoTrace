@@ -76,8 +76,8 @@ MUTANTS = [
      "return SNT_MISSING_V1;",
      "reader forgets that SNT v2 changed the missing-data sentinel"),
     ("passthrough-off", "edf_waveform.c",
-     "if (passthrough && stored == snt_missing) {",
-     "if (false) {",
+     "\n                if (passthrough && stored == snt_missing) {",
+     "\n                if (false) {",
      "sentinel goes through the physical->digital scaling"),
     ("sentinel-as-zero", "edf_waveform.c",
      "record_buf[ch * samples_per_record + s] = -1;\n                        continue;",
@@ -104,8 +104,12 @@ MUTANTS = [
     # Recording-name time.  The first is the OxyII driver's old parser, which had
     # no range: a ring whose clock was never set filed its night under 2000.
     ("oximetry-time-no-year-floor", "oximetry_time.c",
-     "year < 2015",
-     "year < 1970",
+     "if (year < 2015 || year > 2099 || mon < 1 || mon > 12 || day < 1 || day > 31 ||\n"
+     "        hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59 ||\n"
+     "        day > days_in_month(year, mon))",
+     "if (year < 1970 || year > 2099 || mon < 1 || mon > 12 || day < 1 || day > 31 ||\n"
+     "        hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59 ||\n"
+     "        day > days_in_month(year, mon))",
      "a recording named from an unset ring clock (2000-01-01) is accepted and filed under that day"),
     ("oximetry-time-no-calendar", "oximetry_time.c",
      "if (day > days_in_month(year, mon))",
@@ -201,8 +205,8 @@ MUTANTS = [
      "if (max_samples > 0 && max_samples > total_samples) {",
      "export runs past MaskOff, filling the night with post-therapy data"),
     ("zle-drift-sign", "edf_waveform.c",
-     "cand = as11_ms + clock_drift_ms;",
-     "cand = as11_ms - clock_drift_ms;",
+     "cand = as11_ms + zc->drift_ms;",
+     "cand = as11_ms - zc->drift_ms;",
      "AS11->NTP drift subtracted, so the gate lands on the wrong second"),
     ("offset-ignored", "as11_time.c",
      "noon_day_with_offset(as11_epoch_ms, off, out, out_len);",

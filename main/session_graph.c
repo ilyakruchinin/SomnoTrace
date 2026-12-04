@@ -801,10 +801,19 @@ static void days_bg_refresh_cb(void *arg)
     if (s_days_mux) xSemaphoreGive(s_days_mux);
 }
 
+static void days_bg_refresh_full_cb(void *arg)
+{
+    (void)arg;
+    days_cache_refresh_now(true);
+    if (s_days_mux) xSemaphoreTake(s_days_mux, portMAX_DELAY);
+    s_days_refresh_queued = false;
+    if (s_days_mux) xSemaphoreGive(s_days_mux);
+}
+
 static void days_reval_timer_cb(void *arg)
 {
     (void)arg;
-    if (!httpd_defer_post(days_bg_refresh_cb, (void *)1)) {
+    if (!httpd_defer_post(days_bg_refresh_full_cb, NULL)) {
         if (s_days_mux && xSemaphoreTake(s_days_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
             s_days_refresh_queued = false;
             xSemaphoreGive(s_days_mux);
