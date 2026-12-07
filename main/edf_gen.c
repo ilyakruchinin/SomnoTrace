@@ -452,15 +452,23 @@ static bool day_metadata_fallback(const char *session_dir, const char *session_i
         /* Skip the session's own (missing) file if it somehow appears. */
         if (session_id && strncmp(ent->d_name, session_id, strlen(session_id)) == 0)
             continue;
-        if (!best[0] || strcmp(ent->d_name, best) > 0) {
-            strlcpy(best, ent->d_name, sizeof(best));
-        }
+        if (best[0] && strcmp(ent->d_name, best) <= 0) continue;
+
+        char cand_path[512];
+        int n = snprintf(cand_path, sizeof(cand_path), "%s/%s", session_dir, ent->d_name);
+        if (n < 0 || (size_t)n >= sizeof(cand_path)) continue;
+        cJSON *doc = edf_read_json_file(cand_path);
+        bool valid = cJSON_IsObject(doc);
+        cJSON_Delete(doc);
+        if (!valid) continue;
+
+        strlcpy(best, ent->d_name, sizeof(best));
     }
     closedir(d);
 
     if (!best[0]) return false;
-    snprintf(out_path, out_len, "%s/%s", session_dir, best);
-    return true;
+    int n = snprintf(out_path, out_len, "%s/%s", session_dir, best);
+    return n >= 0 && (size_t)n < out_len;
 }
 
 static const char *ident_get_serial(const cJSON *ident)
@@ -546,6 +554,12 @@ static bool cross_day_metadata_fallback(const char *streams_root,
         if (!parse_8digit_day(ent->d_name, &cand_val)) continue;
         if (current_day && strcmp(ent->d_name, current_day) == 0) continue;
 
+        int dist = have_cur ? abs(cand_val - cur_val) : 0;
+        if (best_day_val >= 0 && (dist > best_dist ||
+            (dist == best_dist && cand_val <= best_day_val))) {
+            continue;
+        }
+
         char cand_dir[360];
         int n = snprintf(cand_dir, sizeof(cand_dir), "%s/%s",
                          streams_root, ent->d_name);
@@ -572,7 +586,6 @@ static bool cross_day_metadata_fallback(const char *streams_root,
             }
         }
 
-        int dist = have_cur ? abs(cand_val - cur_val) : 0;
         if (best_day_val < 0 || dist < best_dist ||
             (dist == best_dist && cand_val > best_day_val)) {
             best_dist = dist;

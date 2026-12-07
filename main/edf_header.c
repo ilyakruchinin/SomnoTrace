@@ -201,18 +201,26 @@ cJSON *edf_read_json_file(const char *path)
 
 esp_err_t edf_write_json_file(const char *path, const cJSON *json)
 {
+    if (!path || !json) return ESP_ERR_INVALID_ARG;
     char *str = cJSON_Print(json);
     if (!str) return ESP_FAIL;
-    FILE *f = fopen(path, "w");
+
+    char tmp_path[512];
+    FILE *f = edf_open_atomic_file(path, tmp_path, sizeof(tmp_path));
     if (!f) {
         free(str);
         return ESP_FAIL;
     }
-    fputs(str, f);
-    fputc('\n', f);
-    fclose(f);
+
+    size_t len = strlen(str);
+    bool write_ok = (len == 0 || fwrite(str, 1, len, f) == len) &&
+                    fputc('\n', f) != EOF && !ferror(f);
     free(str);
-    return ESP_OK;
+    if (!write_ok) {
+        edf_discard_atomic_file(f, tmp_path);
+        return ESP_FAIL;
+    }
+    return edf_finalize_atomic_file(f, tmp_path, path);
 }
 
 uint8_t *edf_read_bin_file(const char *path, size_t *out_len)

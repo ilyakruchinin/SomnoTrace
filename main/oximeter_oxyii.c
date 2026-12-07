@@ -303,7 +303,7 @@ static volatile ox_probe_mode_t s_probe_mode = OX_PROBE_PERSISTENT;
  * Continued advertising after pull+130s triggers a wear-state check; it is
  * not by itself evidence that the ring is being worn. */
 #define OX_END_WINDOW_MS  130000
-#define OX_WORN_PROBE_MS  60000  /* LIVE_B interval while worn; END lasts ~120s */
+#define OX_WORN_PROBE_MS  30000  /* LIVE_B interval while worn in LEGACY mode */
 #define OX_F1_MAX_RETRIES 3      /* give up on F1 after N consecutive timeouts */
 
 /* Some rings (seen on SHQO2Pro fw 2D010003) ignore F1 for the whole END
@@ -320,7 +320,7 @@ static bool s_f1_reset_pending = false; /* reset sent, no file list served since
 
 /* Persistent-mode polling: one held connection, unauthenticated LIVE_B.
  * See .ai/OXIMETRY2.md for the experiment that established this value. */
-#define OX_PERSISTENT_POLL_MS       30000
+#define OX_PERSISTENT_POLL_MS       10000
 #define OX_LIVE_PPG_POLL_MS         1000
 #define OX_OXYII_PPG_PKT_CAP        102
 #define OX_OXYII_PPG_MAX_DRAIN      8
@@ -2466,8 +2466,52 @@ static int live_rec_drain_auto(oxyii_live_rec_t *rec, bool *out_any_auto,
     return 0;
 }
 
-static bool oxyii_try_off_finger_pull(const char *cand_addr, bool *pulled_any)
+static bool oxyii_wait_connected(int total_ms)
 {
+    for (int w = 0; w < total_ms; w += 500) {
+        if (!s_paired || s_conn_handle == BLE_HS_CONN_HANDLE_NONE)
+            return false;
+        int step = (total_ms - w < 500) ? (total_ms - w) : 500;
+        vTaskDelay(pdMS_TO_TICKS(step));
+    }
+    return s_paired && s_conn_handle != BLE_HS_CONN_HANDLE_NONE;
+}
+
+/* Wait past the ring's ~10s off-finger countdown + flash flush before
+ * concluding no new files exist.  Sets *reworn if contact returns mid-wait. */
+static bool oxyii_finalize_pull_loop(bool *pulled_any, bool was_worn, bool *reworn)
+{
+    if (reworn) *reworn = false;
+    if (pulled_any) *pulled_any = false;
+    ESP_LOGI(TAG, "watch: off-finger — waiting 3s for ring to finalize recording");
+    if (!oxyii_wait_connected(3000)) return false;
+
+    bool any = false;
+    bool pull_ok = do_pull_and_mark(&any);
+    int max_retries = was_worn ? 3 : 2;
+    for (int r = 0; r < max_retries && pull_ok && !any; r++) {
+        ESP_LOGI(TAG, "watch: no new files yet — waiting 5s for ring to finalize (%d/%d)",
+                 r + 1, max_retries);
+        if (!oxyii_wait_connected(5000)) {
+            pull_ok = false;
+            break;
+        }
+        if (oxyii_off_finger() == 0) {
+            ESP_LOGI(TAG, "watch: ring re-worn during finalize wait — resuming monitoring");
+            if (reworn) *reworn = true;
+            pull_ok = false;
+            break;
+        }
+        pull_ok = do_pull_and_mark(&any);
+    }
+    if (pulled_any) *pulled_any = any;
+    return pull_ok;
+}
+
+static bool oxyii_try_off_finger_pull(const char *cand_addr, bool *pulled_any,
+                                      bool was_worn, bool *reworn)
+{
+    if (reworn) *reworn = false;
     char serial[32] = {0}, firmware[16] = {0};
     esp_err_t info_rc = oxyii_get_info(serial, sizeof(serial), firmware, sizeof(firmware));
     if (info_rc != ESP_OK) {
@@ -2485,26 +2529,17 @@ static bool oxyii_try_off_finger_pull(const char *cand_addr, bool *pulled_any)
         ESP_LOGW(TAG, "watch: file prep failed");
         return false;
     }
-    ESP_LOGI(TAG, "watch: off-finger — waiting 3s for ring to finalize recording");
-    vTaskDelay(pdMS_TO_TICKS(3000));
-    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) return false;
-    bool pull_ok = do_pull_and_mark(pulled_any);
-    if (pull_ok && !*pulled_any && s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
-        ESP_LOGI(TAG, "watch: no new files yet — waiting 5s for ring to finalize");
-        vTaskDelay(pdMS_TO_TICKS(5000));
-        if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE)
-            pull_ok = do_pull_and_mark(pulled_any);
-    }
-    return pull_ok;
+    return oxyii_finalize_pull_loop(pulled_any, was_worn, reworn);
 }
 
 /* Shared off-finger pull tail for OX_PROBE_PERSISTENT and OX_PROBE_LIVE_PPG. */
 static void oxyii_handle_off_finger_sync(const char *cand_addr,
                                          const ble_addr_t *target,
                                          bool session_already_open,
-                                         const oxyii_live_rec_t *live_rec)
+                                         const oxyii_live_rec_t *live_rec,
+                                         bool was_worn)
 {
-    if (s_synced_this_idle && (!live_rec || live_rec->metrics_rows == 0)) {
+    if (s_synced_this_idle && !was_worn && (!live_rec || live_rec->metrics_rows == 0)) {
         ESP_LOGI(TAG, "watch: ring off-finger / charging (already synced) — standby");
         do_disconnect();
         s_presence_served = true;
@@ -2521,23 +2556,30 @@ static void oxyii_handle_off_finger_sync(const char *cand_addr,
 
     bool pulled_any = false;
     bool pull_ok = false;
+    bool reworn = false;
     if (session_already_open || oxyii_session_open() == ESP_OK) {
-        pull_ok = oxyii_try_off_finger_pull(cand_addr, &pulled_any);
+        pull_ok = oxyii_try_off_finger_pull(cand_addr, &pulled_any, was_worn, &reworn);
     } else {
         ESP_LOGW(TAG, "watch: session open failed after off-finger");
     }
 
-    if (!pull_ok && session_already_open && target != NULL) {
-        ESP_LOGI(TAG, "watch: off-finger link lost — reconnecting once to pull ring file");
+    if (!pull_ok && !reworn && target != NULL && s_paired) {
+        ESP_LOGI(TAG, "watch: off-finger pull interrupted — reconnecting once to pull ring file");
         do_disconnect();
-        vTaskDelay(pdMS_TO_TICKS(500));
-        if (do_connect_and_discover((ble_addr_t *)target, true) == ESP_OK &&
+        vTaskDelay(pdMS_TO_TICKS(1500));
+        if (s_paired &&
+            do_connect_and_discover((ble_addr_t *)target, true) == ESP_OK &&
             oxyii_session_open() == ESP_OK) {
-            pull_ok = oxyii_try_off_finger_pull(cand_addr, &pulled_any);
+            pull_ok = oxyii_try_off_finger_pull(cand_addr, &pulled_any, false, &reworn);
         }
     }
 
     do_disconnect();
+
+    if (reworn) {
+        s_synced_this_idle = false;
+        return;
+    }
 
     /* If live PPG mode recorded >=10s of vitals and no ring file was pulled
      * (e.g. short session or ring didn't flush), synthesize SNTv3 from metrics CSV. */
@@ -2602,7 +2644,7 @@ static void pull_task(void *arg)
 
     while (true) {
         uint32_t scan_wait_ms = (s_probe_mode == OX_PROBE_LIVE_PPG && s_live_rec.resumable)
-            ? 5000 : 15000;
+            ? 5000 : (s_presence_served ? 15000 : 8000);
         vTaskDelay(pdMS_TO_TICKS(scan_wait_ms));
 
         if (!s_paired || s_serial[0] == '\0')
@@ -2713,6 +2755,7 @@ static void pull_task(void *arg)
             TickType_t auto_start_tick = 0;
             TickType_t auto_last_tick = 0;
             TickType_t off_since_tick = 0;
+            bool was_worn = false;
             bool pulled = false;
             int consec_err = 0;
             while (s_paired && (s_probe_mode == OX_PROBE_PERSISTENT || s_probe_mode == OX_PROBE_LIVE_PPG) && !pulled) {
@@ -2881,11 +2924,12 @@ static void pull_task(void *arg)
                         break;
                     }
                     oxyii_handle_off_finger_sync(cand_addr, &s_scan[idx].addr,
-                                                 session_opened, NULL);
+                                                 session_opened, NULL, was_worn);
                     pulled = true;
                     break;
                 } else if (off == 0 || off == -2) {
                     consec_err = 0;
+                    if (off == 0) was_worn = true;
                     if (!s_auto_stream_active || auto_worn_seen)
                         off_since_tick = 0;
                     s_synced_this_idle = false;
@@ -3027,8 +3071,16 @@ static void pull_task(void *arg)
             continue;
         }
 
-        bool pull_ok = do_pull_and_mark(NULL);
+        bool pulled_any = false;
+        bool reworn = false;
+        bool pull_ok = oxyii_finalize_pull_loop(&pulled_any, false, &reworn);
         do_disconnect();
+        if (reworn) {
+            s_synced_this_idle = false;
+            set_state(OX_STATUS_PAIRED);
+            xSemaphoreGive(s_ops_mtx);
+            continue;
+        }
         if (pull_ok) {
             s_presence_served = true;
             s_synced_this_idle = true;

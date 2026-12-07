@@ -1973,7 +1973,58 @@ static int legacy_drain_rt_ppg(legacy_live_rec_t *rec, TickType_t metrics_deadli
 }
 
 /* ── Background watch task ─────────────────────────────────────────── */
-#define OX_END_WINDOW_MS  130000
+#define OX_END_WINDOW_MS          130000
+#define LEGACY_PERSISTENT_POLL_MS 10000
+#define LEGACY_WORN_PROBE_MS      30000
+
+static bool legacy_wait_connected(int total_ms)
+{
+    for (int w = 0; w < total_ms; w += 500) {
+        if (!s_paired || s_conn_handle == BLE_HS_CONN_HANDLE_NONE)
+            return false;
+        int step = (total_ms - w < 500) ? (total_ms - w) : 500;
+        vTaskDelay(pdMS_TO_TICKS(step));
+    }
+    return s_paired && s_conn_handle != BLE_HS_CONN_HANDLE_NONE;
+}
+
+/* Wait past the ring's ~10s off-finger countdown + flash flush before
+ * concluding no new files exist.  Sets *reworn if contact returns mid-wait. */
+static bool legacy_try_off_finger_pull(const char *cand_addr, bool *pulled_any,
+                                       bool was_worn, bool off_confirmed,
+                                       bool *reworn)
+{
+    if (reworn) *reworn = false;
+    if (pulled_any) *pulled_any = false;
+
+    /* Give the ring time to flush the recording */
+    if (!legacy_wait_connected(3000)) return false;
+
+    bool any = false;
+    bool pull_ok = do_pull_and_mark(&any, cand_addr);
+    int max_retries = was_worn ? 3 : 2;
+    for (int r = 0; r < max_retries && pull_ok && !any; r++) {
+        ESP_LOGI(TAG, "watch: no new files — waiting 5s for ring to finalize (%d/%d)",
+                 r + 1, max_retries);
+        if (!legacy_wait_connected(5000)) {
+            pull_ok = false;
+            break;
+        }
+        if (off_confirmed) {
+            uint8_t spo2 = 0, bat = 0, motion = 0, pi_raw = 0, st_b = 0;
+            uint16_t hr = 0;
+            if (legacy_poll_rt_param(&spo2, &hr, &bat, &motion, &pi_raw, &st_b) == 0) {
+                ESP_LOGI(TAG, "watch: ring re-worn during finalize wait — resuming monitoring");
+                if (reworn) *reworn = true;
+                pull_ok = false;
+                break;
+            }
+        }
+        pull_ok = do_pull_and_mark(&any, cand_addr);
+    }
+    if (pulled_any) *pulled_any = any;
+    return pull_ok;
+}
 
 static void pull_task(void *arg)
 {
@@ -1996,7 +2047,7 @@ static void pull_task(void *arg)
 
     while (true) {
         uint32_t scan_wait_ms = (s_probe_mode == OX_PROBE_LIVE_PPG && s_live_rec.resumable)
-            ? 5000 : 15000;
+            ? 5000 : (s_presence_served ? 15000 : 8000);
         vTaskDelay(pdMS_TO_TICKS(scan_wait_ms));
 
         if (!s_paired || s_serial[0] == '\0')
@@ -2100,15 +2151,10 @@ static void pull_task(void *arg)
         }
         s_connect_fail_count = 0;
 
-        /* Gen1 rings only advertise when in Standby Mode (off-finger,
-         * post-recording).  If the ring is visible during scan, it is
-         * already off-finger and ready for file download.  The curfew
-         * mechanism (130s no-reconnect after successful pull) ensures
-         * the ring can power off on its own (~2 min auto-off timeout).
-         * CMD_READ_SENSORS (0x17) returns live SpO2/HR data, not a
-         * reliable worn-state flag — its byte 11 interpretation is
-         * inconsistent across reference projects, so we skip the
-         * worn-state check entirely. */
+        /* Wait for take-off (CMD_RT_PARAM 0x17) instead of assuming every
+         * advertising Gen1 ring is in Standby: some Gen1 rings advertise
+         * continuously while worn, which previously caused repeated file-list
+         * polls and latched s_synced_this_idle=true before the night ended. */
 
         if (s_probe_mode == OX_PROBE_LIVE_PPG) {
             /* ── Live PPG mode (Gen1 Oxy 0x17 + 0x1C) ──────────────── */
@@ -2272,45 +2318,118 @@ static void pull_task(void *arg)
             set_state(OX_STATUS_PAIRED);
             xSemaphoreGive(s_ops_mtx);
             continue;
-        } else {
-            /* Standard Gen1 flow: rings only advertise when off-finger/Standby. */
-            if (s_synced_this_idle) {
-                ESP_LOGI(TAG, "watch: ring off-finger / charging (already synced) — standby");
+        }
+        bool was_worn = false;
+        bool off_confirmed = false;
+        if (s_probe_mode == OX_PROBE_PERSISTENT) {
+            int consec_err = 0;
+            bool link_lost = false;
+            while (s_paired && s_probe_mode == OX_PROBE_PERSISTENT &&
+                   s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+                uint8_t spo2 = 0, bat = 0, motion = 0, pi_raw = 0, st_b = 0;
+                uint16_t hr = 0;
+                int pstat = legacy_poll_rt_param(&spo2, &hr, &bat, &motion, &pi_raw, &st_b);
+                if (pstat == 1) {
+                    off_confirmed = true;
+                    break;
+                }
+                if (pstat == 0) {
+                    consec_err = 0;
+                    was_worn = true;
+                    s_synced_this_idle = false;
+                    set_state(OX_STATUS_MONITORING);
+                    for (int w = 0;
+                         w < LEGACY_PERSISTENT_POLL_MS && s_paired &&
+                         s_probe_mode == OX_PROBE_PERSISTENT &&
+                         s_conn_handle != BLE_HS_CONN_HANDLE_NONE;
+                         w += 500) {
+                        vTaskDelay(pdMS_TO_TICKS(500));
+                    }
+                    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+                        ESP_LOGI(TAG, "watch: persistent connection dropped — will reconnect");
+                        link_lost = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+                    link_lost = true;
+                    break;
+                }
+                if (!was_worn) {
+                    /* Ring may not support CMD_RT_PARAM (0x17); fail-open to file pull. */
+                    ESP_LOGI(TAG, "watch: CMD_RT_PARAM (0x17) unavailable — proceeding to file pull");
+                    break;
+                }
+                if (++consec_err >= 3) {
+                    ESP_LOGW(TAG, "watch: 0x17 error x3 while worn — dropping connection");
+                    link_lost = true;
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(500));
+            }
+            if (link_lost || !s_paired || s_probe_mode != OX_PROBE_PERSISTENT) {
                 do_disconnect();
-                s_presence_served = true;
-                s_served_at = xTaskGetTickCount();
                 set_state(OX_STATUS_PAIRED);
                 xSemaphoreGive(s_ops_mtx);
                 continue;
             }
+        } else {
+            uint8_t spo2 = 0, bat = 0, motion = 0, pi_raw = 0, st_b = 0;
+            uint16_t hr = 0;
+            int pstat = legacy_poll_rt_param(&spo2, &hr, &bat, &motion, &pi_raw, &st_b);
+            if (pstat == 0) {
+                s_synced_this_idle = false;
+                ESP_LOGI(TAG, "watch: ring worn (0x17) — disconnect, retry in %ds",
+                         LEGACY_WORN_PROBE_MS / 1000);
+                do_disconnect();
+                set_state(OX_STATUS_PAIRED);
+                xSemaphoreGive(s_ops_mtx);
+                vTaskDelay(pdMS_TO_TICKS(LEGACY_WORN_PROBE_MS));
+                continue;
+            }
+            if (pstat == 1) {
+                off_confirmed = true;
+            }
         }
 
-        /* Give the ring time to flush the recording */
-        vTaskDelay(pdMS_TO_TICKS(3000));
-        if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        if (s_synced_this_idle && !was_worn && off_confirmed) {
+            ESP_LOGI(TAG, "watch: ring off-finger / charging (already synced) — standby");
             do_disconnect();
+            s_presence_served = true;
+            s_served_at = xTaskGetTickCount();
             set_state(OX_STATUS_PAIRED);
             xSemaphoreGive(s_ops_mtx);
             continue;
         }
 
         bool pulled_any = false;
-        bool pull_ok = do_pull_and_mark(&pulled_any, cand_addr);
-
-        /* If no new files, wait and retry once */
-        if (pull_ok && !pulled_any &&
-            s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
-            ESP_LOGI(TAG, "watch: no new files — waiting 5s for ring to finalize");
-            vTaskDelay(pdMS_TO_TICKS(5000));
-            if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE)
-                pull_ok = do_pull_and_mark(&pulled_any, cand_addr);
+        bool reworn = false;
+        bool pull_ok = legacy_try_off_finger_pull(cand_addr, &pulled_any,
+                                                  was_worn, off_confirmed, &reworn);
+        if (!pull_ok && !reworn && s_paired) {
+            ESP_LOGI(TAG, "watch: off-finger pull interrupted — reconnecting once to pull ring file");
+            do_disconnect();
+            vTaskDelay(pdMS_TO_TICKS(1500));
+            if (s_paired && do_connect_and_discover(&s_scan[idx].addr) == ESP_OK) {
+                pull_ok = legacy_try_off_finger_pull(cand_addr, &pulled_any,
+                                                     false, off_confirmed, &reworn);
+            }
         }
 
         do_disconnect();
 
+        if (reworn) {
+            s_synced_this_idle = false;
+            set_state(OX_STATUS_PAIRED);
+            xSemaphoreGive(s_ops_mtx);
+            continue;
+        }
+
         if (pull_ok) {
             s_presence_served = true;
-            s_synced_this_idle = true;
+            if (pulled_any || off_confirmed)
+                s_synced_this_idle = true;
             s_served_at = xTaskGetTickCount();
             s_pull_fail_count = 0;
             ESP_LOGI(TAG, "sync window served — no reconnect; ring powers off on its own");

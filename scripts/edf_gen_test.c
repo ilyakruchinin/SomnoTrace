@@ -182,6 +182,14 @@ static void write_text(const char *path, const char *text)
     fclose(f);
 }
 
+static void write_bytes(const char *path, const void *data, size_t len)
+{
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    if (len > 0) assert(fwrite(data, 1, len, f) == len);
+    fclose(f);
+}
+
 /* Write an .snt file using the reader's own header struct.  `claimed` is what
  * the header says; `on_disk` is how many frames actually follow it (they
  * differ for a torn tail). */
@@ -2532,6 +2540,128 @@ static void test_cross_day_and_snapshot_metadata_fallback(void)
     free(brp);
 }
 
+/* Issue #370: corrupt (0-byte, NUL-filled, or truncated) metadata files from
+ * SD corruption or interrupted writes must be skipped rather than blocking
+ * fallback to an intact earlier session, another intact day, or
+ * device_metadata.json. */
+static void test_metadata_fallback_skips_corrupt_files(void)
+{
+    set_tz("UTC");
+    char p[600];
+    uint8_t nuls[64] = {0};
+
+    /* 1. Same-day fallback: newer corrupt _ident/_settings skipped for older valid one. */
+    {
+        char root[300], sd[400], out[400];
+        snprintf(root, sizeof(root), "%s/meta_corrupt_sameday", g_root);
+        build_session(root, 2, SA2_N, sd, sizeof(sd));
+        snprintf(p, sizeof(p), "%s/%s_ident.json", sd, SID);
+        unlink(p);
+        snprintf(p, sizeof(p), "%s/%s_settings.json", sd, SID);
+        unlink(p);
+
+        snprintf(p, sizeof(p), "%s/20260301_200000_ident.json", sd);
+        write_text(p, "{\"SerialNumber\":\"23241111111\",\"PlatformIdentifier\":46,\"VariantIdentifier\":3}\n");
+        snprintf(p, sizeof(p), "%s/20260301_200000_settings.json", sd);
+        write_text(p, "{\"SettingProfiles\":{\"ActiveProfiles\":{\"TherapyProfile\":\"CpapProfile\"}}}\n");
+
+        snprintf(p, sizeof(p), "%s/20260301_230000_ident.json", sd);
+        write_bytes(p, nuls, sizeof(nuls));
+        snprintf(p, sizeof(p), "%s/20260301_230000_settings.json", sd);
+        write_text(p, "{\"broken");
+
+        CHECK(generate(root, sd, out, sizeof(out)) == ESP_OK,
+              "same-day fallback should skip newer corrupt files");
+        snprintf(p, sizeof(p), "%s/DATALOG/20260301/%s_BRP.edf", out, SID);
+        size_t brp_len = 0;
+        uint8_t *brp = read_file(p, &brp_len);
+        CHECK(brp != NULL && brp_len >= 256, "BRP.edf missing after same-day fallback");
+        if (brp && brp_len >= 256) {
+            char rec_id[81];
+            memcpy(rec_id, brp + 88, 80);
+            rec_id[80] = '\0';
+            CHECK(strstr(rec_id, "SRN=23241111111 MID=46 VID=3") != NULL,
+                  "same-day BRP recording_id mismatch: '%s'", rec_id);
+        }
+        free(brp);
+    }
+
+    /* 2. Cross-day fallback: closer sibling day has 0-byte/NUL files; further day is valid. */
+    {
+        char root[300], sd[400], out[400];
+        snprintf(root, sizeof(root), "%s/meta_corrupt_crossday", g_root);
+        build_session(root, 2, SA2_N, sd, sizeof(sd));
+        snprintf(p, sizeof(p), "%s/%s_ident.json", sd, SID);
+        unlink(p);
+        snprintf(p, sizeof(p), "%s/%s_settings.json", sd, SID);
+        unlink(p);
+
+        mk("%s/streams/20260302", root);
+        snprintf(p, sizeof(p), "%s/streams/20260302/20260302_220000_ident.json", root);
+        write_bytes(p, "", 0);
+        snprintf(p, sizeof(p), "%s/streams/20260302/20260302_220000_settings.json", root);
+        write_bytes(p, nuls, sizeof(nuls));
+
+        mk("%s/streams/20260303", root);
+        snprintf(p, sizeof(p), "%s/streams/20260303/20260303_220000_ident.json", root);
+        write_text(p, "{\"SerialNumber\":\"23242222222\",\"PlatformIdentifier\":46,\"VariantIdentifier\":3}\n");
+        snprintf(p, sizeof(p), "%s/streams/20260303/20260303_220000_settings.json", root);
+        write_text(p, "{\"SettingProfiles\":{\"ActiveProfiles\":{\"TherapyProfile\":\"AutoSetProfile\"}}}\n");
+
+        CHECK(generate(root, sd, out, sizeof(out)) == ESP_OK,
+              "cross-day fallback should skip corrupt closer day");
+        snprintf(p, sizeof(p), "%s/DATALOG/20260301/%s_BRP.edf", out, SID);
+        size_t brp_len = 0;
+        uint8_t *brp = read_file(p, &brp_len);
+        CHECK(brp != NULL && brp_len >= 256, "BRP.edf missing after cross-day skip");
+        if (brp && brp_len >= 256) {
+            char rec_id[81];
+            memcpy(rec_id, brp + 88, 80);
+            rec_id[80] = '\0';
+            CHECK(strstr(rec_id, "SRN=23242222222 MID=46 VID=3") != NULL,
+                  "cross-day BRP recording_id mismatch: '%s'", rec_id);
+        }
+        free(brp);
+    }
+
+    /* 3. All sibling days corrupt -> falls through to device_metadata.json. */
+    {
+        char root[300], sd[400], out[400];
+        snprintf(root, sizeof(root), "%s/meta_corrupt_all_siblings", g_root);
+        build_session(root, 2, SA2_N, sd, sizeof(sd));
+        snprintf(p, sizeof(p), "%s/%s_ident.json", sd, SID);
+        unlink(p);
+        snprintf(p, sizeof(p), "%s/%s_settings.json", sd, SID);
+        unlink(p);
+
+        mk("%s/streams/20260302", root);
+        snprintf(p, sizeof(p), "%s/streams/20260302/20260302_220000_ident.json", root);
+        write_bytes(p, nuls, sizeof(nuls));
+        snprintf(p, sizeof(p), "%s/streams/20260302/20260302_220000_settings.json", root);
+        write_text(p, "{");
+
+        snprintf(p, sizeof(p), "%s/device_metadata.json", root);
+        write_text(p, "{\"serial\":\"23243333333\","
+                      "\"ident\":{\"SerialNumber\":\"23243333333\",\"PlatformIdentifier\":46,\"VariantIdentifier\":3},"
+                      "\"settings\":{\"SettingProfiles\":{\"ActiveProfiles\":{\"TherapyProfile\":\"CpapProfile\"}}}}\n");
+
+        CHECK(generate(root, sd, out, sizeof(out)) == ESP_OK,
+              "corrupt sibling days should still fall through to device_metadata.json");
+        snprintf(p, sizeof(p), "%s/DATALOG/20260301/%s_BRP.edf", out, SID);
+        size_t brp_len = 0;
+        uint8_t *brp = read_file(p, &brp_len);
+        CHECK(brp != NULL && brp_len >= 256, "BRP.edf missing after device_metadata fallback");
+        if (brp && brp_len >= 256) {
+            char rec_id[81];
+            memcpy(rec_id, brp + 88, 80);
+            rec_id[80] = '\0';
+            CHECK(strstr(rec_id, "SRN=23243333333 MID=46 VID=3") != NULL,
+                  "snapshot fallback BRP recording_id mismatch: '%s'", rec_id);
+        }
+        free(brp);
+    }
+}
+
 /* ── edf_waveform: the guards in the event-file readers ──────────────────────
  * Eighteen of the harness's thirty-three survivors lived in these three
  * functions, all of them the same shape: a guard whose false branch nothing
@@ -3743,6 +3873,160 @@ static void test_str_asvauto_min_epap_and_pruning(void)
     cJSON_Delete(ident);
 }
 
+static void test_str_skips_corrupt_and_empty_spools(void)
+{
+    set_tz("UTC");
+    mk("%s", SD_MOUNT_POINT);
+    mk("%s", SD_APP_DIR);
+    mk("%s", SD_SESSIONS_DIR);
+    mk("%s", SD_SUMMARIES_DIR);
+    mk("%s", SD_STREAMS_DIR);
+
+    static const char *const days[] = { "20260228", "20260301", "20260302", "20260303", "20260304" };
+    for (size_t i = 0; i < sizeof(days) / sizeof(days[0]); i++) {
+        char sp[400];
+        snprintf(sp, sizeof(sp), "%s/%s.spool", SD_SUMMARIES_DIR, days[i]);
+        unlink(sp);
+        reset_day_state(days[i]);
+    }
+    char native_ident[400];
+    snprintf(native_ident, sizeof(native_ident), "%s/native.ident.json", SD_SUMMARIES_DIR);
+    unlink(native_ident);
+
+    cJSON *ident = cJSON_Parse("{\"SerialNumber\":\"fixture-machine\",\"PlatformIdentifier\":46}");
+    CHECK(ident != NULL, "ident JSON");
+    if (!ident) return;
+
+    const char *d1 = "20260301";
+    const char *d2 = "20260302";
+    const char *d3 = "20260303";
+    const char *d4 = "20260304";
+    const char *s4 = "20260304_220000";
+    const int64_t start4 = START_MS + 3LL * 86400000LL;
+    char dir4[400], p[600];
+    snprintf(dir4, sizeof(dir4), "%s/%s", SD_STREAMS_DIR, d4);
+
+    /* Case A: historical NUL-filled (20260302) and 0-byte (20260303) spools
+     * skipped while keeping valid days (20260301, 20260304) and CRCs intact. */
+    {
+        uint8_t nuls[64] = {0};
+        snprintf(p, sizeof(p), "%s/%s.spool", SD_SUMMARIES_DIR, d1);
+        write_test_summary(p, START_MS - 10LL * 3600000);
+        snprintf(p, sizeof(p), "%s/%s.spool", SD_SUMMARIES_DIR, d2);
+        write_bytes(p, nuls, sizeof(nuls));
+        snprintf(p, sizeof(p), "%s/%s.spool", SD_SUMMARIES_DIR, d3);
+        write_bytes(p, "", 0);
+        write_live_day_fixture(d4, s4, start4,
+            "{\"SettingProfiles\":{\"ActiveProfiles\":{\"TherapyProfile\":\"CpapProfile\"},"
+            "\"TherapyProfiles\":{\"CpapProfile\":{\"SetPressure\":8}}}}");
+
+        char out[400];
+        snprintf(out, sizeof(out), "%s/str_corrupt_hist", g_root);
+        mk("%s", out);
+        CHECK(edf_generate_str_edf(out, "X X X X", "Startdate 04-MAR-2026 X X X",
+              "04.03.26", NULL, ident, dir4, s4, start4, start4 + 7200000, 0) == ESP_OK,
+              "STR.edf should succeed when historical spools are corrupt/empty");
+        snprintf(p, sizeof(p), "%s/STR.edf", out);
+        size_t len = 0;
+        uint8_t *b = read_file(p, &len);
+        edf_t e;
+        if (b && edf_parse(b, len, &e) && e.ndr == 4) {
+            check_edf_structure("corrupt historical STR", b, len, &e);
+            check_str_crcs(b, &e, "corrupt historical STR");
+            int s_dur = edf_find_signal(b, &e, "Duration");
+            CHECK(s_dur >= 0 && edf_sample(b, &e, 0, 0, 0) == as11_time_day_number(d1) &&
+                  edf_sample(b, &e, 0, s_dur, 0) == 120,
+                  "day 1 intact duration (got %d)", s_dur >= 0 ? edf_sample(b, &e, 0, s_dur, 0) : -999);
+            CHECK(edf_sample(b, &e, 1, 0, 0) == as11_time_day_number(d2) &&
+                  edf_sample(b, &e, 1, s_dur, 0) == -1,
+                  "day 2 corrupt spool becomes calendar gap (-1)");
+            CHECK(edf_sample(b, &e, 2, 0, 0) == as11_time_day_number(d3) &&
+                  edf_sample(b, &e, 2, s_dur, 0) == -1,
+                  "day 3 empty spool becomes calendar gap (-1)");
+            CHECK(edf_sample(b, &e, 3, 0, 0) == as11_time_day_number(d4) &&
+                  edf_sample(b, &e, 3, s_dur, 0) == 120,
+                  "day 4 intact duration (got %d)", s_dur >= 0 ? edf_sample(b, &e, 3, s_dur, 0) : -999);
+        } else {
+            CHECK(false, "corrupt historical STR parse failed (ndr=%d)", b ? e.ndr : -1);
+        }
+        free(b);
+    }
+
+    /* Case B: current-day spool is corrupt -> skipped and synthesized from live session. */
+    {
+        uint8_t nuls[64] = {0};
+        snprintf(p, sizeof(p), "%s/%s.spool", SD_SUMMARIES_DIR, d4);
+        write_bytes(p, nuls, sizeof(nuls));
+
+        char sess_json[128];
+        snprintf(sess_json, sizeof(sess_json),
+                 "{\"start_epoch_ms\":%lld,\"end_epoch_ms\":%lld}",
+                 (long long)start4, (long long)(start4 + 7200000LL));
+        snprintf(p, sizeof(p), "%s/%s_session.json", dir4, s4);
+        write_text(p, sess_json);
+
+        char out[400];
+        snprintf(out, sizeof(out), "%s/str_corrupt_cur", g_root);
+        mk("%s", out);
+        CHECK(edf_generate_str_edf(out, "X X X X", "Startdate 04-MAR-2026 X X X",
+              "04.03.26", NULL, ident, dir4, s4, start4, start4 + 7200000, 0) == ESP_OK,
+              "STR.edf should synthesize current day when current spool is corrupt");
+        snprintf(p, sizeof(p), "%s/STR.edf", out);
+        size_t len = 0;
+        uint8_t *b = read_file(p, &len);
+        edf_t e;
+        if (b && edf_parse(b, len, &e) && e.ndr == 4) {
+            check_edf_structure("corrupt current STR", b, len, &e);
+            check_str_crcs(b, &e, "corrupt current STR");
+            int s_dur = edf_find_signal(b, &e, "Duration");
+            CHECK(edf_sample(b, &e, 3, 0, 0) == as11_time_day_number(d4) &&
+                  s_dur >= 0 && edf_sample(b, &e, 3, s_dur, 0) == 120,
+                  "synthesized day 4 present with Duration=120 (got %d)",
+                  s_dur >= 0 ? edf_sample(b, &e, 3, s_dur, 0) : -999);
+        } else {
+            CHECK(false, "corrupt current STR parse failed (ndr=%d)", b ? e.ndr : -1);
+        }
+        free(b);
+    }
+
+    /* Case C: all spools corrupt + no current session -> n_records == 0 preserves existing STR.edf. */
+    {
+        snprintf(p, sizeof(p), "%s/%s.spool", SD_SUMMARIES_DIR, d1);
+        unlink(p);
+        snprintf(p, sizeof(p), "%s/%s.spool", SD_SUMMARIES_DIR, d4);
+        unlink(p);
+
+        write_text(native_ident,
+                   "{\"SerialNumber\":\"fixture-machine\",\"PlatformIdentifier\":46,"
+                   "\"_somnotrace_native_source\":\"native_str\"}");
+
+        char out[400];
+        snprintf(out, sizeof(out), "%s/str_all_corrupt", g_root);
+        mk("%s", out);
+        snprintf(p, sizeof(p), "%s/STR.edf", out);
+        write_text(p, "keep-existing-str");
+
+        CHECK(edf_generate_str_edf(out, "X X X X", "Startdate 04-MAR-2026 X X X",
+              "04.03.26", NULL, ident, NULL, NULL, 0, 0, 0) == ESP_FAIL,
+              "all-corrupt STR with no session should fail rather than clobbering");
+        size_t len = 0;
+        uint8_t *b = read_file(p, &len);
+        CHECK(b && len == strlen("keep-existing-str") &&
+              memcmp(b, "keep-existing-str", len) == 0,
+              "existing STR.edf preserved when zero valid records remain");
+        free(b);
+    }
+
+    unlink(native_ident);
+    for (size_t i = 0; i < sizeof(days) / sizeof(days[0]); i++) {
+        char sp[400];
+        snprintf(sp, sizeof(sp), "%s/%s.spool", SD_SUMMARIES_DIR, days[i]);
+        unlink(sp);
+        reset_day_state(days[i]);
+    }
+    cJSON_Delete(ident);
+}
+
 static void test_snt4_v2_differential(void)
 {
     char d2[360], d4[360], edf2[400], edf4[400], p[420];
@@ -3997,6 +4281,8 @@ int main(void)
         test_identification_missing_source_is_refused, NULL);
     run("cross-day and device_metadata.json fallbacks recover missing ident/settings",
         test_cross_day_and_snapshot_metadata_fallback, NULL);
+    run("metadata fallbacks skip corrupt or empty same-day and sibling files",
+        test_metadata_fallback_skips_corrupt_files, NULL);
 
     run("snt_available_samples refuses 0 channels and an empty file is 0",
         test_wf_available_samples_guards, NULL);
@@ -4040,6 +4326,8 @@ int main(void)
         test_pld_optional_channels, NULL);
     run("STR prunes unused mode blocks and mirrors ASV/ASVAuto MinEPAP",
         test_str_asvauto_min_epap_and_pruning, NULL);
+    run("STR skips corrupt or empty spools without wedging export",
+        test_str_skips_corrupt_and_empty_spools, NULL);
     run("SNTv4 produces byte-identical BRP/SA2/PLD EDFs to SNTv2",
         test_snt4_v2_differential, NULL);
 

@@ -2168,6 +2168,51 @@ static void str_select_active_signals(str_day_record_t *records, int n_records,
     }
 }
 
+/* Read a summary spool file while distinguishing a genuinely 0-byte empty
+ * file on disk (ESP_OK, *out_len == 0) from an unreadable/failing file
+ * (ESP_FAIL) or allocation failure (ESP_ERR_NO_MEM). */
+static esp_err_t read_spool_file_checked(const char *path, uint8_t **out_buf,
+                                         size_t *out_len)
+{
+    *out_buf = NULL;
+    *out_len = 0;
+
+    FILE *f = fopen(path, "rb");
+    if (!f) return ESP_FAIL;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return ESP_FAIL;
+    }
+    long fsize = ftell(f);
+    if (fsize < 0 || fsize > 1024 * 1024 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return ESP_FAIL;
+    }
+    if (fsize == 0) {
+        fclose(f);
+        return ESP_OK;
+    }
+
+    uint8_t *buf = heap_caps_malloc((size_t)fsize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf && fsize <= 4096) buf = malloc((size_t)fsize);
+    if (!buf) {
+        fclose(f);
+        return ESP_ERR_NO_MEM;
+    }
+
+    size_t rd = fread(buf, 1, (size_t)fsize, f);
+    bool ok = (rd == (size_t)fsize && !ferror(f));
+    if (fclose(f) != 0) ok = false;
+    if (!ok) {
+        free(buf);
+        return ESP_FAIL;
+    }
+
+    *out_buf = buf;
+    *out_len = rd;
+    return ESP_OK;
+}
+
 /* Generate multi-record STR.edf from per-day summary spool files.
  * Scans .somnotrace/sessions/summaries/ for *.spool files, parses each into a
  * daily STR record, and writes them all into a single STR.edf at
@@ -2301,7 +2346,7 @@ esp_err_t edf_generate_str_edf(const char *sdcard_dir,
 
     /* Second pass: parse spool files, newest first, until STR_MAX_DAYS
      * distinct days are held.  Records are sorted chronologically below. */
-    int n_records = 0, omitted_settings = 0, older_spools = 0;
+    int n_records = 0, omitted_settings = 0, older_spools = 0, corrupt_spools = 0;
     for (int si = n_spool - 1; si >= 0 && n_records < STR_MAX_DAYS; si--) {
         const char *nm = spool_names[si];
 
@@ -2316,13 +2361,24 @@ esp_err_t edf_generate_str_edf(const char *sdcard_dir,
             return ESP_FAIL;
         }
         size_t spool_len = 0;
-        uint8_t *spool_data = edf_read_bin_file(spool_path, &spool_len);
-        if (!spool_data || spool_len == 0) {
-            ESP_LOGE(TAG, "STR.edf: %s is empty or unreadable; preserving export", nm);
-            free(spool_data);
+        uint8_t *spool_data = NULL;
+        esp_err_t rerr = read_spool_file_checked(spool_path, &spool_data, &spool_len);
+        if (rerr != ESP_OK) {
+            ESP_LOGE(TAG, "STR.edf: %s is unreadable; preserving export", nm);
             free(spool_names); free(drift_index);
             free(records); free(ctx); free(str_sigs);
-            return ESP_FAIL;
+            return rerr;
+        }
+        if (spool_len == 0) {
+            if (native_only) {
+                ESP_LOGE(TAG, "STR.edf: %s is empty; preserving export", nm);
+                free(spool_names); free(drift_index);
+                free(records); free(ctx); free(str_sigs);
+                return ESP_FAIL;
+            }
+            ESP_LOGW(TAG, "STR.edf: %s is empty — skipping corrupt spool", nm);
+            corrupt_spools++;
+            continue;
         }
 
         /* Parse the spool file directly as a Summary record.
@@ -2340,10 +2396,15 @@ esp_err_t edf_generate_str_edf(const char *sdcard_dir,
         free(spool_data);
 
         if (parsed < 0 || ctx->malformed || !found_ps) {
-            ESP_LOGE(TAG, "STR.edf: %s is malformed or has no PeriodStart; preserving export", nm);
-            free(spool_names); free(drift_index);
-            free(records); free(ctx); free(str_sigs);
-            return ESP_FAIL;
+            if (native_only) {
+                ESP_LOGE(TAG, "STR.edf: %s is malformed or has no PeriodStart; preserving export", nm);
+                free(spool_names); free(drift_index);
+                free(records); free(ctx); free(str_sigs);
+                return ESP_FAIL;
+            }
+            ESP_LOGW(TAG, "STR.edf: %s is malformed or has no PeriodStart — skipping corrupt spool", nm);
+            corrupt_spools++;
+            continue;
         }
 
         /* Build the record */
@@ -2365,10 +2426,15 @@ esp_err_t edf_generate_str_edf(const char *sdcard_dir,
          * cannot appear twice in STR.edf. */
         int day_number = as11_time_day_number(as11_day_label);
         if (day_number <= 0 || day_number > INT16_MAX) {
-            ESP_LOGE(TAG, "STR.edf: %s has an invalid day; preserving export", nm);
-            free(spool_names); free(drift_index);
-            free(records); free(ctx); free(str_sigs);
-            return ESP_FAIL;
+            if (native_only) {
+                ESP_LOGE(TAG, "STR.edf: %s has an invalid day; preserving export", nm);
+                free(spool_names); free(drift_index);
+                free(records); free(ctx); free(str_sigs);
+                return ESP_FAIL;
+            }
+            ESP_LOGW(TAG, "STR.edf: %s has an invalid day — skipping corrupt spool", nm);
+            corrupt_spools++;
+            continue;
         }
         bool dup = false;
         for (int k = 0; k < n_records; k++) {
@@ -2446,6 +2512,8 @@ esp_err_t edf_generate_str_edf(const char *sdcard_dir,
     }
     free(spool_names);
     free(drift_index);
+    if (corrupt_spools > 0)
+        ESP_LOGW(TAG, "STR.edf: skipped %d corrupt/empty spool file(s)", corrupt_spools);
     if (older_spools)
         ESP_LOGW(TAG, "STR.edf: selected %d distinct days; %d older spool file(s) "
                  "not examined, evidence remains on the card", STR_MAX_DAYS, older_spools);

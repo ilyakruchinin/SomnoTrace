@@ -35,6 +35,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <errno.h>
+#include <unistd.h>
 
 #include "esp_log.h"
 #include "cJSON.h"
@@ -142,32 +143,73 @@ static esp_err_t write_bin_file(const char *path, const uint8_t *data, size_t le
         ESP_LOGE(TAG, "failed to open %s for writing: %s", path, strerror(errno));
         return ESP_FAIL;
     }
-    size_t written = fwrite(data, 1, len, f);
-    fclose(f);
-    if (written != len) {
-        ESP_LOGE(TAG, "short write to %s: %u/%u", path, (unsigned)written, (unsigned)len);
+    int saved_errno = 0;
+    size_t written = len > 0 ? fwrite(data, 1, len, f) : 0;
+    if (written != len || ferror(f)) {
+        saved_errno = errno ? errno : EIO;
+    }
+    if (!saved_errno && fflush(f) != 0) {
+        saved_errno = errno;
+    }
+    if (!saved_errno && fsync(fileno(f)) != 0) {
+        saved_errno = errno;
+    }
+    if (fclose(f) != 0 && !saved_errno) {
+        saved_errno = errno;
+    }
+    if (saved_errno) {
+        ESP_LOGE(TAG, "write failed for %s (%u/%u): %s",
+                 path, (unsigned)written, (unsigned)len, strerror(saved_errno));
         return ESP_FAIL;
     }
     return ESP_OK;
 }
 
 /* Atomic-ish write: write to temp file, then rename over target.
- * FAT32 rename() fails with EEXIST, so remove the target first. */
+ * FAT32 rename() fails with EEXIST, so rotate the previous file via .bak
+ * and restore it if replacing the target fails. */
 static esp_err_t write_bin_atomic(const char *path, const uint8_t *data, size_t len)
 {
-    char tmp_path[330];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    char tmp_path[384];
+    char bak_path[384];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    int bn = snprintf(bak_path, sizeof(bak_path), "%s.bak", path);
+    if (tn < 0 || (size_t)tn >= sizeof(tmp_path) ||
+        bn < 0 || (size_t)bn >= sizeof(bak_path)) {
+        ESP_LOGE(TAG, "path too long for atomic write: %s", path);
+        return ESP_FAIL;
+    }
 
-    if (write_bin_file(tmp_path, data, len) != ESP_OK) return ESP_FAIL;
-
-    remove(path);
-    if (rename(tmp_path, path) != 0) {
-        ESP_LOGE(TAG, "rename %s → %s failed: %s", tmp_path, path, strerror(errno));
+    if (write_bin_file(tmp_path, data, len) != ESP_OK) {
         remove(tmp_path);
         return ESP_FAIL;
     }
-    ESP_LOGD(TAG, "wrote %s (%u bytes)", path, (unsigned)len);
-    return ESP_OK;
+
+    if (rename(tmp_path, path) == 0) {
+        ESP_LOGD(TAG, "wrote %s (%u bytes)", path, (unsigned)len);
+        return ESP_OK;
+    }
+    if (errno == EEXIST) {
+        remove(bak_path);
+        if (rename(path, bak_path) != 0) {
+            ESP_LOGE(TAG, "backup rename %s → %s failed: %s", path, bak_path, strerror(errno));
+            remove(tmp_path);
+            return ESP_FAIL;
+        }
+        if (rename(tmp_path, path) != 0) {
+            ESP_LOGE(TAG, "rename %s → %s failed: %s", tmp_path, path, strerror(errno));
+            rename(bak_path, path);
+            remove(tmp_path);
+            return ESP_FAIL;
+        }
+        remove(bak_path);
+        ESP_LOGD(TAG, "wrote %s (%u bytes)", path, (unsigned)len);
+        return ESP_OK;
+    }
+
+    ESP_LOGE(TAG, "rename %s → %s failed: %s", tmp_path, path, strerror(errno));
+    remove(tmp_path);
+    return ESP_FAIL;
 }
 
 static esp_err_t write_json_file(const char *path, const cJSON *json)
@@ -175,16 +217,22 @@ static esp_err_t write_json_file(const char *path, const cJSON *json)
     char *str = cJSON_Print(json);
     if (!str) return ESP_FAIL;
 
-    FILE *f = fopen(path, "w");
-    if (!f) {
-        ESP_LOGE(TAG, "failed to open %s: %s", path, strerror(errno));
+    size_t len = strlen(str);
+    char *buf = malloc(len + 1);
+    if (!buf) {
         free(str);
         return ESP_FAIL;
     }
-    fputs(str, f);
-    fputc('\n', f);
-    fclose(f);
+    memcpy(buf, str, len);
+    buf[len] = '\n';
     free(str);
+
+    esp_err_t err = write_bin_atomic(path, (const uint8_t *)buf, len + 1);
+    free(buf);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "failed to write %s", path);
+        return ESP_FAIL;
+    }
     ESP_LOGI(TAG, "wrote %s", path);
     return ESP_OK;
 }
@@ -202,33 +250,11 @@ static void epoch_ms_to_iso_utc(int64_t epoch_ms, char *out, size_t out_len)
 
 /* ── Summary spool decode & per-day storage ─────────────────────────── */
 
-/* Pull Summary spool with 30-day lookback, decode into per-day files.
- * Each day record is written to .somnotrace/sessions/summaries/YYYYMMDD.spool
- * (atomic write — latest pull wins). */
-static esp_err_t collect_summary_spool(int64_t clock_drift_ms)
+/* Iterate top-level field-2 wrappers (each contains a day record) and persist
+ * each one atomically to <SD_SUMMARIES_DIR>/<YYYYMMDD>.spool. */
+static esp_err_t write_summary_spools(const uint8_t *data, size_t len, const char *op_name)
 {
-    /* Fixed 30-day lookback window — no state file needed. */
-    int64_t now_ms = (int64_t)time(NULL) * 1000;
-    int64_t from_ms = now_ms - 30LL * 86400 * 1000;
-    char from_dt[32];
-    epoch_ms_to_iso_utc(from_ms, from_dt, sizeof(from_dt));
-    ESP_LOGI(TAG, "Summary spool: fromDateTime=%s (30-day lookback)", from_dt);
-
-    uint8_t *data = NULL;
-    size_t len = 0;
-    esp_err_t ret = as11_ble_spool_pull("Summary", from_dt, &data, &len);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Summary spool pull failed: %s", esp_err_to_name(ret));
-        return ret;
-    }
-    if (!data || len == 0) {
-        ESP_LOGI(TAG, "Summary spool is empty");
-        free(data);
-        return ESP_OK;
-    }
-
-    /* Iterate top-level field-2 wrappers (each contains a day record) */
-    int days_written = 0;
+    int days_written = 0, write_errors = 0;
     size_t pos = 0;
     while (pos < len) {
         uint64_t tag = pb_decode_varint(data, len, &pos);
@@ -264,8 +290,10 @@ static esp_err_t collect_summary_spool(int64_t clock_drift_ms)
                 char spool_path[300];
                 snprintf(spool_path, sizeof(spool_path), "%s/%s.spool",
                          SD_SUMMARIES_DIR, day_label);
-                write_bin_atomic(spool_path, rec, rec_len);
-                days_written++;
+                if (write_bin_atomic(spool_path, rec, rec_len) == ESP_OK)
+                    days_written++;
+                else
+                    write_errors++;
             }
             pos += flen;
         } else if (wire == 2) {
@@ -283,9 +311,43 @@ static esp_err_t collect_summary_spool(int64_t clock_drift_ms)
         }
     }
 
-    free(data);
-    ESP_LOGI(TAG, "Summary spool: wrote %d day record(s) to %s", days_written, SD_SUMMARIES_DIR);
+    ESP_LOGI(TAG, "%s: wrote %d day record(s) to %s",
+             op_name, days_written, SD_SUMMARIES_DIR);
+    if (write_errors > 0) {
+        ESP_LOGW(TAG, "%s: %d write error(s)", op_name, write_errors);
+        return ESP_FAIL;
+    }
     return ESP_OK;
+}
+
+/* Pull Summary spool with 30-day lookback, decode into per-day files.
+ * Each day record is written to .somnotrace/sessions/summaries/YYYYMMDD.spool
+ * (atomic write — latest pull wins). */
+static esp_err_t collect_summary_spool(int64_t clock_drift_ms)
+{
+    /* Fixed 30-day lookback window — no state file needed. */
+    int64_t now_ms = (int64_t)time(NULL) * 1000;
+    int64_t from_ms = now_ms - 30LL * 86400 * 1000;
+    char from_dt[32];
+    epoch_ms_to_iso_utc(from_ms, from_dt, sizeof(from_dt));
+    ESP_LOGI(TAG, "Summary spool: fromDateTime=%s (30-day lookback)", from_dt);
+
+    uint8_t *data = NULL;
+    size_t len = 0;
+    esp_err_t ret = as11_ble_spool_pull("Summary", from_dt, &data, &len);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Summary spool pull failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+    if (!data || len == 0) {
+        ESP_LOGI(TAG, "Summary spool is empty");
+        free(data);
+        return ESP_OK;
+    }
+
+    esp_err_t write_ret = write_summary_spools(data, len, "Summary spool");
+    free(data);
+    return write_ret;
 }
 
 /* ── Spool collection (TherapyEvents) ───────────────────────────────── */
@@ -303,20 +365,16 @@ static esp_err_t collect_resp_events(const char *dir, const char *prefix,
         return ret;
     }
 
-    if (data && len > 0) {
-        char path[330];
-        snprintf(path, sizeof(path), "%s/%s_resp_events.bin", dir, prefix);
-        write_bin_file(path, data, len);
-    } else {
+    char path[330];
+    snprintf(path, sizeof(path), "%s/%s_resp_events.bin", dir, prefix);
+    if (!data || len == 0) {
         ESP_LOGI(TAG, "resp events spool is empty");
-        char path[330];
-        snprintf(path, sizeof(path), "%s/%s_resp_events.bin", dir, prefix);
-        FILE *f = fopen(path, "wb");
-        if (f) fclose(f);
     }
+    esp_err_t write_ret = write_bin_file(path, (data && len > 0) ? data : NULL,
+                                         (data && len > 0) ? len : 0);
 
     free(data);
-    return ESP_OK;
+    return write_ret;
 }
 
 /* ── Device identification via Get RPC ──────────────────────────────── */
@@ -688,58 +746,9 @@ static esp_err_t refresh_today_summary_spool(int64_t end_epoch_ms,
         return ESP_OK;
     }
 
-    /* Iterate top-level field-2 wrappers (each contains a day record) */
-    int days_written = 0;
-    size_t pos = 0;
-    while (pos < len) {
-        uint64_t tag = pb_decode_varint(data, len, &pos);
-        int field = (int)(tag >> 3);
-        int wire = (int)(tag & 0x07);
-        if (field == 0) break;
-
-        if (field == 2 && wire == 2) {
-            size_t lpos = pos;
-            uint64_t flen = pb_decode_varint(data, len, &lpos);
-            pos = lpos;
-            if (pos + flen > len) break;
-
-            const uint8_t *rec = data + pos;
-            size_t rec_len = (size_t)flen;
-
-            int64_t period_start = extract_period_start(rec, rec_len);
-            if (period_start > 0) {
-                char day_label[16];
-                /* Deriving variant: PeriodStart is a noon stamp, so this also
-                 * teaches as11_time the device's offset on the very first
-                 * record — before collect_settings() has run. */
-                as11_time_noon_day_for_period_start(period_start, day_label,
-                                                    sizeof(day_label));
-
-                char spool_path[300];
-                snprintf(spool_path, sizeof(spool_path), "%s/%s.spool",
-                         SD_SUMMARIES_DIR, day_label);
-                write_bin_atomic(spool_path, rec, rec_len);
-                days_written++;
-            }
-            pos += flen;
-        } else if (wire == 2) {
-            size_t lpos = pos;
-            uint64_t flen = pb_decode_varint(data, len, &lpos);
-            pos = lpos + flen;
-        } else if (wire == 0) {
-            pb_decode_varint(data, len, &pos);
-        } else if (wire == 1) {
-            pos += 8;
-        } else if (wire == 5) {
-            pos += 4;
-        } else {
-            break;
-        }
-    }
-
+    esp_err_t write_ret = write_summary_spools(data, len, "refresh_today");
     free(data);
-    ESP_LOGI(TAG, "refresh_today: wrote %d day record(s)", days_written);
-    return ESP_OK;
+    return write_ret;
 }
 
 /* ── Incident diagnostics (deferred spool pull, Phase C) ───────────────
@@ -984,7 +993,10 @@ esp_err_t post_therapy_collect(const char *session_dir, const char *file_prefix,
     cJSON_AddBoolToObject(manifest, "incident_diagnostics", had_incident);
     char mpath[330];
     snprintf(mpath, sizeof(mpath), "%s/%s_manifest.json", session_dir, file_prefix);
-    write_json_file(mpath, manifest);
+    if (write_json_file(mpath, manifest) != ESP_OK) {
+        ESP_LOGW(TAG, "failed to write %s", mpath);
+        errors++;
+    }
     cJSON_Delete(manifest);
 
     ESP_LOGI(TAG, "=== POST-THERAPY COLLECTION DONE (%d errors, spool %s) ===",
