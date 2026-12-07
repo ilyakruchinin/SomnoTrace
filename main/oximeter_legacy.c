@@ -453,7 +453,7 @@ static const char *hci_err_str(int reason)
     switch (reason & 0xFF) {
     case 0x08: return "Conn Already Exists";
     case 0x13: return "Remote User Terminated";
-    case 0x16: return "Supervision Timeout";
+    case 0x16: return "Terminated by Local Host";
     case 0x22: return "LMP Response Timeout";
     case 0x28: return "Instant Passed";
     case 0x3B: return "Unacceptable Connection Parameters";
@@ -2031,14 +2031,17 @@ static void pull_task(void *arg)
                 legacy_live_reset(&s_live_rec);
             }
             if (++s_absent_scans >= 3) {
-                if (s_ring_present)
-                    ESP_LOGI(TAG, "ring gone — next appearance is a new sync window");
-                s_ring_present = false;
-                if (s_presence_served)
+                bool curfew_active = s_presence_served &&
+                    (xTaskGetTickCount() - s_served_at) < pdMS_TO_TICKS(OX_END_WINDOW_MS);
+                if (!curfew_active) {
+                    if (s_ring_present)
+                        ESP_LOGI(TAG, "ring gone — next appearance is a new sync window");
+                    s_ring_present = false;
                     s_presence_served = false;
-                s_synced_this_idle = false;
-                s_pull_fail_count = 0;
-                s_connect_fail_count = 0;
+                    s_synced_this_idle = false;
+                    s_pull_fail_count = 0;
+                    s_connect_fail_count = 0;
+                }
             }
             xSemaphoreGive(s_ops_mtx);
             continue;

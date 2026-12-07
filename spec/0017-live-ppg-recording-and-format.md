@@ -52,7 +52,7 @@ Live measurements against real hardware (`Oxyfit 0677` FW `1.4.0` and `SHQO2Pro 
 - **MTU:** ATT MTU exchange (`517`) is performed when entering Live PPG mode.
 - **Auto-push streaming (`0x10` `AUTO_RT_SWITCH = 0x0D`):**
   - Bitmask `0x0D` (`0x01 | 0x04 | 0x08`) instructs the ring to push notifications autonomously without poll RTT:
-    - **`0x11` (`AUTO_RT_PARAM`, `len = 20`):** ~1.65 Hz vitals (`pkt_cnt` `u16 LE [0..1]`, `rec_flag [4]`, `state [5]`, `spo2 [6]`, `motion [7]`, `hr [8]`, `pi_raw [10]`, `motion_2 [11]`, `battery [13]`). Deduplicated to integer-second Unix boundaries (`1.00 Hz`) when written to `metrics_<id>.csv`.
+    - **`0x11` (`AUTO_RT_PARAM`, `len = 20`):** ~1.65 Hz vitals (`duration` `u32 LE [0..3]` / `pkt_cnt [0..1]`, `runStatus [4]`, `sensorState [5]`, `spo2 [6]`, `pi_raw [7]`, `hr u16 LE [8..9]`, `flag [10]`, `motion [11]`, `battery [13]`). Deduplicated to integer-second Unix boundaries (`1.00 Hz`) when written to `metrics_<id>.csv` (with `flag [10]` logged in the 8th `motion_2` column).
     - **`0x13` (`AUTO_RT_PPG`, `len = 920`):** `150 Hz` raw optical IR + Red pushed ~1.5×/s (`102` samples per frame).
     - **`0x14` (`AUTO_RT_ACC`, `len = 32..122`):** `u16 LE count` at `[0..1]`, followed by `count × 6` bytes (`ax: i16 LE, ay: i16 LE, az: i16 LE`). Delivered at **10 Hz** (`5` samples every ~0.5 s) from a ~2 Hz unique MEMS register update (~8192 LSB ≈ `1g`), lossless-archived in interleaved `ACC1` chunks inside `.ppg.gz`.
   - Notifications reassemble cleanly in PSRAM (`handle_notify_rx` multi-frame loop + dedicated `s_rx_scratch`) and feed a lockless PSRAM SPSC queue (`16 × 1024 B` slots) before disk compression so SD writes never stall BLE callbacks.

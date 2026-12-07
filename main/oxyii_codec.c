@@ -76,6 +76,7 @@ int oxyii_try_decode(const uint8_t *buf, int len, uint8_t *op, uint8_t *flag,
 
     int plen = buf[5] | (buf[6] << 8);
     int total = OXYII_HEADER_LEN + plen + 1;
+    if (total > OXYII_MAX_FRAME_LEN) return -2;
     if (len < total) return -1;
 
     if (oxyii_crc8(buf, total - 1) != buf[total - 1]) return -2;

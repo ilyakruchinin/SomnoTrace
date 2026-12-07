@@ -3084,6 +3084,33 @@ static void test_resolver_gates_daily_settings(void)
                                       &none, resolver_scratch) == ESP_OK && !none,
           "gate: no record stays unknown");
 
+    /* A day with more than RESOLVER_MAX_SESSIONS (e.g. crash stubs) must
+     * fail-closed for that day's settings without poisoning the entire
+     * STR.edf export for all future days. */
+    reset_day_state(day);
+    for (int i = 0; i < RESOLVER_MAX_SESSIONS + 5; i++) {
+        snprintf(path, sizeof(path), "%s/%s/overflow_%03d_session.json", SD_STREAMS_DIR, day, i);
+        write_text(path, "{}");
+    }
+    cJSON *overflow_native = cJSON_Parse(
+        "{\"SettingProfiles\":{\"ActiveProfiles\":{\"TherapyProfile\":\"CpapProfile\"}}}");
+    CHECK(overflow_native &&
+          settings_provenance_set(overflow_native, SETTINGS_SOURCE_IMPORTED_STR, day, NULL) &&
+          settings_provenance_set_serial(overflow_native, "fixture-machine") &&
+          settings_provenance_set_family(overflow_native, SETTINGS_FAMILY_AS11),
+          "gate: create overflow day daily settings");
+    authorised = true;
+    CHECK(resolver_authorises_day_checked(day, SETTINGS_FAMILY_AS11, "fixture-machine",
+                                         overflow_native, resolver_scratch, &authorised) == ESP_OK &&
+          !authorised,
+          "gate: >64 sessions withholds daily settings without returning an export-fatal error");
+    CHECK(resolver_gate_daily_checked(day, SETTINGS_FAMILY_AS11, "fixture-machine",
+                                      &overflow_native, resolver_scratch) == ESP_OK &&
+          overflow_native == NULL,
+          "gate: >64 sessions drops candidate daily settings and succeeds");
+    cJSON_Delete(overflow_native);
+    reset_day_state(day);
+
     snprintf(path, sizeof(path), "%s/%s/oom_session.json", SD_STREAMS_DIR, day);
     write_text(path, "{}");
     snprintf(path, sizeof(path), "%s/%s/oom.live.settings.json", SD_STREAMS_DIR, day);

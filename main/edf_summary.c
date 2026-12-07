@@ -1949,7 +1949,8 @@ static esp_err_t resolver_authorises_day_checked(const char *day, int family,
     if (n == SIZE_MAX) {
         ESP_LOGW(TAG, "resolver: day=%s has more than %d sessions; daily settings withheld",
                  day, RESOLVER_MAX_SESSIONS);
-        return ESP_ERR_INVALID_SIZE;
+        *authorised = false;
+        return ESP_OK;
     }
 
     resolver_input_t in;

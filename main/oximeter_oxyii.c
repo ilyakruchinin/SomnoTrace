@@ -96,7 +96,7 @@ bool ox_store_promote(const char *serial, const char *name);
 void ox_store_part_remove(const char *name);
 
 /* ── OxyII protocol constants ──────────────────────────────────────── */
-#define OXYII_MAX_FRAME    2048
+#define OXYII_MAX_FRAME    OXYII_MAX_FRAME_LEN
 
 #define OP_GET_CONFIG      0x00
 #define OP_LIVE_B          0x04
@@ -368,6 +368,7 @@ static volatile uint8_t s_auto_head;
 static volatile uint8_t s_auto_tail;
 static portMUX_TYPE s_auto_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_auto_stream_active = false;
+static volatile bool s_rx_reset_req = false;
 static uint32_t s_auto_drop_count = 0;
 
 static void auto_q_reset(void)
@@ -512,6 +513,10 @@ static int gap_event(struct ble_gap_event *event, void *arg);
 static void handle_notify_rx(const uint8_t *data, int len)
 {
     if (!s_resp_buf || !s_rx_scratch || !s_resp_payload || len <= 0) return;
+    if (s_rx_reset_req) {
+        s_rx_reset_req = false;
+        s_resp_len = 0;
+    }
     if (s_resp_len + len > OXYII_MAX_FRAME) {
         ESP_LOGW(TAG, "notify overflow: resp_len=%d + %d > %d",
                  s_resp_len, len, OXYII_MAX_FRAME);
@@ -833,6 +838,7 @@ static void do_disconnect(void)
     s_ring_drift_valid = false;
     s_ring_rtc_reset = false;
     s_auto_stream_active = false;
+    s_rx_reset_req = false;
     auto_q_reset();
     oxyii_crypto_reset();
 }
@@ -852,6 +858,7 @@ static esp_err_t do_connect_and_discover(ble_addr_t *target, bool do_mtu)
     s_write_handle = s_notify_handle = s_cccd_handle = 0;
     s_svc_start = s_svc_end = 0;
     s_resp_len = 0;
+    s_rx_reset_req = false;
     s_auto_stream_active = false;
     auto_q_reset();
     s_negotiated_mtu = 23;
@@ -1233,8 +1240,10 @@ static int oxyii_off_finger(void)
     if (s_resp_payload_len < 9) return -1;
     uint8_t state = s_resp_payload[5];
     uint8_t spo2  = s_resp_payload[6];
-    uint8_t hr    = s_resp_payload[8];
-    ESP_LOGI(TAG, "live_b: state=0x%02x spo2=%u hr=%u", state, spo2, hr);
+    uint16_t hr   = (s_resp_payload_len >= 10)
+                        ? ((uint16_t)s_resp_payload[8] | ((uint16_t)s_resp_payload[9] << 8))
+                        : (uint16_t)s_resp_payload[8];
+    ESP_LOGI(TAG, "live_b: state=0x%02x spo2=%u hr=%u", state, spo2, (unsigned)hr);
 
     /* 0x03 = leftover file handle from the ring's own recording
      * (README "F1 wedge": F1 silently hangs until F4). Closing it is
@@ -1247,9 +1256,11 @@ static int oxyii_off_finger(void)
         if (s_resp_payload_len < 9) return -1;
         state = s_resp_payload[5];
         spo2  = s_resp_payload[6];
-        hr    = s_resp_payload[8];
+        hr    = (s_resp_payload_len >= 10)
+                    ? ((uint16_t)s_resp_payload[8] | ((uint16_t)s_resp_payload[9] << 8))
+                    : (uint16_t)s_resp_payload[8];
         ESP_LOGI(TAG, "live_b after F4: state=0x%02x spo2=%u hr=%u",
-                 state, spo2, hr);
+                 state, spo2, (unsigned)hr);
     }
 
     if (state == 0x00) return 1;
@@ -2318,15 +2329,16 @@ static int live_rec_step(oxyii_live_rec_t *rec)
 
     struct timeval tv4;
     gettimeofday(&tv4, NULL);
-    uint16_t pkt_cnt = (uint16_t)s_resp_payload[0] | ((uint16_t)s_resp_payload[1] << 8);
-    uint8_t rec_flag = s_resp_payload[4];
-    uint8_t spo2     = s_resp_payload[6];
-    uint8_t motion   = s_resp_payload[7];
-    uint8_t hr       = s_resp_payload[8];
-    uint8_t pi_raw   = s_resp_payload[10];
-    uint8_t motion_2 = s_resp_payload[11];
-    uint8_t bat      = s_resp_payload[13];
-    uint16_t ppg_cnt = (uint16_t)s_resp_payload[24] | ((uint16_t)s_resp_payload[25] << 8);
+    uint16_t pkt_cnt  = (uint16_t)s_resp_payload[0] | ((uint16_t)s_resp_payload[1] << 8);
+    uint8_t  rec_flag = s_resp_payload[4];
+    uint8_t  spo2     = s_resp_payload[6];
+    uint8_t  pi_raw   = s_resp_payload[7];   /* RtParam [7]: PI * 10 (0.1% units) */
+    uint16_t hr_u16   = (uint16_t)s_resp_payload[8] | ((uint16_t)s_resp_payload[9] << 8);
+    uint8_t  hr       = (hr_u16 <= 255u) ? (uint8_t)hr_u16 : 255u;
+    uint8_t  flag_b   = s_resp_payload[10];  /* RtParam [10]: pulse/status flag */
+    uint8_t  motion   = s_resp_payload[11];  /* RtParam [11]: body motion */
+    uint8_t  bat      = s_resp_payload[13];
+    uint16_t ppg_cnt  = (uint16_t)s_resp_payload[24] | ((uint16_t)s_resp_payload[25] << 8);
 
     /* Burst-drain OP_RT_PPG (0x05): Gen2 generates 150 Hz raw IR+Red into a
      * ~600-sample FIFO while each 0x05 response caps at 102 samples (920..922 B).
@@ -2369,7 +2381,7 @@ static int live_rec_step(oxyii_live_rec_t *rec)
 
     if (!live_rec_emit_metrics_row(rec, (int64_t)tv4.tv_sec, (long)tv4.tv_usec,
                                    pkt_cnt, state, rec_flag, spo2, hr,
-                                   motion, motion_2, pi_raw, bat, ppg_cnt)) {
+                                   motion, flag_b, pi_raw, bat, ppg_cnt)) {
         ESP_LOGE(TAG, "live PPG SD metrics error — closing files");
         live_rec_pause(rec);
         return -1;
@@ -2396,15 +2408,16 @@ static int live_rec_drain_auto(oxyii_live_rec_t *rec, bool *out_any_auto,
         int64_t rx_us = s_auto_pop->rx_us;
 
         if (op == OP_AUTO_PARAM && len >= 14) {
-            uint16_t pkt_cnt = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
-            uint8_t rec_flag = buf[4];
-            uint8_t state    = buf[5];
-            uint8_t spo2     = buf[6];
-            uint8_t motion   = buf[7];
-            uint8_t hr       = buf[8];
-            uint8_t pi_raw   = buf[10];
-            uint8_t motion_2 = buf[11];
-            uint8_t bat      = buf[13];
+            uint16_t pkt_cnt  = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
+            uint8_t  rec_flag = buf[4];
+            uint8_t  state    = buf[5];
+            uint8_t  spo2     = buf[6];
+            uint8_t  pi_raw   = buf[7];   /* RtParam [7]: PI * 10 (0.1% units) */
+            uint16_t hr_u16   = (uint16_t)buf[8] | ((uint16_t)buf[9] << 8);
+            uint8_t  hr       = (hr_u16 <= 255u) ? (uint8_t)hr_u16 : 255u;
+            uint8_t  flag_b   = buf[10];  /* RtParam [10]: pulse/status flag */
+            uint8_t  motion   = buf[11];  /* RtParam [11]: body motion */
+            uint8_t  bat      = buf[13];
             uint16_t ppg_cnt = (len >= 26)
                                    ? ((uint16_t)buf[24] | ((uint16_t)buf[25] << 8))
                                    : (uint16_t)(rec->sec_ppg_cnt > 65535u ? 65535u : rec->sec_ppg_cnt);
@@ -2422,7 +2435,7 @@ static int live_rec_drain_auto(oxyii_live_rec_t *rec, bool *out_any_auto,
             if (sec > rec->last_metrics_sec) {
                 if (!live_rec_emit_metrics_row(rec, sec, (long)(rx_us % 1000000LL),
                                                pkt_cnt, state, rec_flag, spo2, hr,
-                                               motion, motion_2, pi_raw, bat, ppg_cnt)) {
+                                               motion, flag_b, pi_raw, bat, ppg_cnt)) {
                     ESP_LOGE(TAG, "live PPG SD metrics error — closing files");
                     live_rec_pause(rec);
                     return -1;
@@ -2560,10 +2573,12 @@ static void oxyii_stop_auto_stream(void)
 {
     if (!s_auto_stream_active) return;
     if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        s_rx_reset_req = true;
         uint8_t off_mask = 0x00;
         oxyii_request(OP_SETUP, &off_mask, 1, true, 1000);
     }
     s_auto_stream_active = false;
+    s_rx_reset_req = true;
     auto_q_reset();
 }
 
@@ -2793,12 +2808,18 @@ static void pull_task(void *arg)
                             off = live_rec_step(&s_live_rec);
                         } else if (auto_seen && (now_t - auto_last_tick) > pdMS_TO_TICKS(5000)) {
                             uint8_t auto_mask = OX_AUTO_MASK_PPG_ACC;
-                            if (!auto_rearmed &&
-                                oxyii_request(OP_SETUP, &auto_mask, 1, true, 2000) == ESP_OK) {
-                                auto_rearmed = true;
-                                auto_last_tick = xTaskGetTickCount();
-                                ESP_LOGW(TAG, "live PPG: auto-stream stalled >5s — re-enabled 0x10(0x%02x)",
-                                         OX_AUTO_MASK_PPG_ACC);
+                            if (!auto_rearmed) {
+                                s_rx_reset_req = true;
+                                if (oxyii_request(OP_SETUP, &auto_mask, 1, true, 2000) == ESP_OK) {
+                                    auto_rearmed = true;
+                                    auto_last_tick = xTaskGetTickCount();
+                                    ESP_LOGW(TAG, "live PPG: auto-stream stalled >5s — re-enabled 0x10(0x%02x)",
+                                             OX_AUTO_MASK_PPG_ACC);
+                                } else {
+                                    ESP_LOGW(TAG, "live PPG: auto-stream stalled — falling back to 0x04/0x05 polling");
+                                    oxyii_stop_auto_stream();
+                                    off = live_rec_step(&s_live_rec);
+                                }
                             } else {
                                 ESP_LOGW(TAG, "live PPG: auto-stream stalled — falling back to 0x04/0x05 polling");
                                 oxyii_stop_auto_stream();

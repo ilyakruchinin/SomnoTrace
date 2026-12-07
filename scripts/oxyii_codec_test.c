@@ -194,6 +194,13 @@ static void test_decode_rejects_bad_frames(void)
           "a frame one byte short is incomplete, not invalid");
     CHECK(oxyii_try_decode(f, 6, NULL, NULL, NULL, NULL, NULL, 0) == -1,
           "a partial header is incomplete");
+
+    /* A header whose declared payload length exceeds OXYII_MAX_FRAME_LEN must be
+     * rejected immediately as -2 (invalid) even when only 7 header bytes are
+     * present — otherwise the RX reassembly buffer wedges on -1 until overflow. */
+    uint8_t oversized[OXYII_HEADER_LEN] = { OXYII_LEAD, 0x04, (uint8_t)~0x04, 0x01, 0x00, 0x00, 0x08 };
+    CHECK(oxyii_try_decode(oversized, sizeof(oversized), NULL, NULL, NULL, NULL, NULL, 0) == -2,
+          "an oversized payload length is rejected immediately without buffering to overflow");
 }
 
 /* A caller with a small buffer still learns the frame's true payload length,

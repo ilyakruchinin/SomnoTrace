@@ -1528,6 +1528,8 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
     bool ok = fwrite(hdr10, 1, sizeof(hdr10), bin) == sizeof(hdr10);
     uint32_t count = 0;
     int64_t prev_sec = -1;
+    int64_t first_csv_sec = -1;
+    int64_t lead_skip_s = 0;
     uint8_t prev_rec3[3] = { 0xff, 0xff, 0x00 };
     int16_t prev_pi_x100 = OXIMETRY_CANONICAL_SNT_MISSING;
     char line[256];
@@ -1545,7 +1547,16 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
                         &mot2_u, &pi_raw_u, &bat_u, &ppg_cnt_u);
         if (nf < 7) continue;
         int64_t cur_sec = (int64_t)ts;
+        if (first_csv_sec < 0) first_csv_sec = cur_sec;
+        uint8_t rec3[3];
+        rec3[0] = (spo2_u > 0 && spo2_u <= 100) ? (uint8_t)spo2_u : 0xff;
+        rec3[1] = (hr_u > 0 && hr_u <= 250) ? (uint8_t)hr_u : 0xff;
+        rec3[2] = (mot_u <= 255) ? (uint8_t)mot_u : 255;
+        if (count == 0 && rec3[0] == 0xff && rec3[1] == 0xff) continue;
         if (prev_sec >= 0 && cur_sec <= prev_sec) continue;
+        if (count == 0 && first_csv_sec >= 0 && cur_sec > first_csv_sec) {
+            lead_skip_s = cur_sec - first_csv_sec;
+        }
         if (prev_sec >= 0 && cur_sec > prev_sec + 1) {
             int64_t gap = cur_sec - prev_sec - 1;
             if (gap > 3600) gap = 3600;
@@ -1567,10 +1578,6 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
             }
             if (!ok) break;
         }
-        uint8_t rec3[3];
-        rec3[0] = (spo2_u > 0 && spo2_u <= 100) ? (uint8_t)spo2_u : 0xff;
-        rec3[1] = (hr_u > 0 && hr_u <= 250) ? (uint8_t)hr_u : 0xff;
-        rec3[2] = (mot_u <= 255) ? (uint8_t)mot_u : 255;
 
         int16_t pi_x100 = OXIMETRY_CANONICAL_SNT_MISSING;
         if (nf >= 9 && pi_raw_u > 0 && pi_raw_u <= 255) {
@@ -1592,6 +1599,8 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
     if (ok && count > 0) {
         uint8_t trailer[OX_SOURCE_TRAILER];
         uint32_t wall_ts = oximetry_filename_wall_epoch_s(recording_id);
+        if (wall_ts > 0 && lead_skip_s > 0 && lead_skip_s <= 86400)
+            wall_ts += (uint32_t)lead_skip_s;
         oxyii_trailer_build(trailer, wall_ts, count, 1u);
         if (fwrite(trailer, 1, sizeof(trailer), bin) != sizeof(trailer) ||
             fflush(bin) != 0 || fsync(fileno(bin)) != 0 ||
@@ -1611,11 +1620,12 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
     }
 
     uint32_t expected_size = OX_SOURCE_HEADER + count * 3u + OX_SOURCE_TRAILER;
+    int64_t eff_start_utc_ms = start_utc_ms + lead_skip_s * 1000LL;
     esp_err_t ret = publish_format_a_package(p, device_id, recording_id, day,
                                              recording_id, metrics_csv_path,
                                              true, "live_ppg", p->pi_tmp,
                                              replace_existing,
-                                             start_utc_ms, 1000000u,
+                                             eff_start_utc_ms, 1000000u,
                                              expected_size);
     unlink(p->pi_tmp);
     free(p);

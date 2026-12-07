@@ -38,8 +38,9 @@ extern "C" {
  * vectors, and nothing held the fix.  scripts/oxyii_codec_test.c now links
  * this unit and asserts those frames byte for byte. */
 
-#define OXYII_LEAD         0xA5
-#define OXYII_HEADER_LEN   7     /* lead, op, ~op, flag, seq, len_lo, len_hi */
+#define OXYII_LEAD          0xA5
+#define OXYII_HEADER_LEN    7     /* lead, op, ~op, flag, seq, len_lo, len_hi */
+#define OXYII_MAX_FRAME_LEN 2048
 
 /* MD5("lepucloud") = c2a7cf50dafed885a8f8f7eac44335f3.  Shared with the
  * driver, which also XORs the ring's AUTH reply with it. */
