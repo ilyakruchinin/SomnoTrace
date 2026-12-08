@@ -102,6 +102,9 @@ SomnoTrace runs on a compact, affordable, all-in-one development board:
   - [SleepHQ](https://sleephq.com)
   - [Aerivue](https://aerivue.app)
   - [BreathingRoom](https://breathingroom.io)
+- **Also works with** (these partners support importing directly from SomnoTrace — no configuration needed on the device):
+  - [CPAPclarity](https://cpapclarity.com/for/somnotrace) — CPAP data analysis with a dedicated SomnoTrace import path
+  - [AirwayLab](https://airwaylab.app/analyze) — in-browser flow-limitation analysis; enter your SomnoTrace's address on their analyze page and the files stream straight from the device
 
 <br clear="right"/>
 
