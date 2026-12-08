@@ -4,7 +4,7 @@
 - **Author(s):** Ilya Kruchinin (@ilyakruchinin)
 - **Created:** 2026-12-01
 - **Last updated:** 2026-12-01
-- **Related specs:** `0003-o2ring-ble-sync.md`
+- **Related specs:** `0003-o2ring-ble-sync.md`, `0018-upload-projects.md`
 
 ## 1. Summary
 
@@ -66,7 +66,7 @@ Live measurements against real hardware (`Oxyfit 0677` FW `1.4.0` and `SHQO2Pro 
 - On BLE disconnect or SD pause while worn, `.ppg.gz` (`PPG1` + `ACC1`) and `metrics_*.csv` (11 columns including ring-reported 1 Hz `pi_raw` in `×0.1%` units) are flushed, `fsync()`ed, and kept resumable for **30 minutes** (`5 s` scan cadence). On reconnect within the window, `metrics_*.csv` appends (`"a"`) and `.ppg.gz` appends (`"ab"`) new gzip members marked with `PPG_FLAG_DISCONTINUITY`.
 - **Live-only sleep end (`OX_PROBE_LIVE_PPG`):** When off-finger is confirmed:
   1. SomnoTrace stops `0x10(0x00)` (if streaming), flushes/closes `.ppg.gz` & `metrics_*.csv`, and **disconnects immediately without downloading ring memory files** (`Format A` or `VLD3`).
-  2. `oximetry_canonical_convert_live_metrics()` converts `metrics_*.csv` into canonical Format A `source.bin` + **6-channel `SNTv4` `vitals.snt`** (`spo2`, `pulse_rate`, `motion`, `sample_status`, `source_status`, `pi_pct` scale `0.01`, unit `%`, populated directly from `pi_raw * 10`), sets `source_kind: "live_ppg"` in `recording.json`, and queues `somno_ml` + SleepHQ/SMB uploads.
+  2. `oximetry_canonical_convert_live_metrics()` converts `metrics_*.csv` into canonical Format A `source.bin` + **6-channel `SNTv4` `vitals.snt`** (`spo2`, `pulse_rate`, `motion`, `sample_status`, `source_status`, `pi_pct` scale `0.01`, unit `%`, populated directly from `pi_raw * 10`), sets `source_kind: "live_ppg"` in `recording.json`, and queues `somno_ml` + SleepHQ/SMB/Project S uploads. *(On SD card, files remain `data/vitals.snt` and `raw_ppg_<id>.snt` for local backwards compatibility; Project S upload renames them in transit to `<recording_id>_vitals.snt` and `<recording_id>_raw_ppg.snt` per `0018-upload-projects.md`.)*
   3. An active marker (`.active.json` / `.active_legacy.json`) recovers orphaned sessions into 6-channel `SNTv3` after an unexpected reboot.
 - Standard `OX_PROBE_PERSISTENT` and `OX_PROBE_LEGACY` modes remain 100% unchanged (downloading stored ring files into 5-channel `SNTv3`).
 

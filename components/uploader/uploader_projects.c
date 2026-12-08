@@ -588,9 +588,24 @@ static upload_result_t ps_ox_day_end(const char *day, bool any_uploaded)
     return UPLOAD_OK;
 }
 
+/* Upload one oximetry or live-PPG recording unit to Project S.
+ *
+ * On-SD files keep their legacy/canonical local layout so both old and new
+ * recordings remain readable in SomnoTrace without SD migration:
+ *   - vitals:  <root>/generations/<gen>/data/vitals.snt
+ *   - raw PPG: ref->ppg_path (typically raw_ppg_<recording_id>.snt)
+ *
+ * When uploaded to Project S, both files are named using the verbatim
+ * `<recording_id>_<kind>.snt` convention matching CPAP sessions
+ * (`<session_id>_overview.snt`, `<session_id>_flow.snt`):
+ *   - `<recording_id>_vitals.snt`
+ *   - `<recording_id>_raw_ppg.snt`
+ *
+ * This avoids S3 key collisions across multiple oximetry/PPG sessions on the
+ * same night with zero server-side file renaming or merging. */
 static upload_result_t ps_put_oximetry(const upload_ox_ref_t *ref)
 {
-    if (!ref) {
+    if (!ref || !ref->recording_id[0]) {
         return UPLOAD_ERR_UNIT_REJECTED;
     }
 
@@ -604,8 +619,15 @@ static upload_result_t ps_put_oximetry(const upload_ox_ref_t *ref)
         return UPLOAD_OK;
     }
 
+    char vitals_name[96];
+    int vn = snprintf(vitals_name, sizeof(vitals_name), "%s_vitals.snt", ref->recording_id);
+    if (vn <= 0 || vn >= (int)sizeof(vitals_name)) {
+        ESP_LOGW(TAG, "recording_id too long for vitals upload name: %s", ref->recording_id);
+        return UPLOAD_ERR_UNIT_REJECTED;
+    }
+
     const char *paths[2] = { vitals_path, NULL };
-    const char *names[2] = { "vitals.snt", NULL };
+    const char *names[2] = { vitals_name, NULL };
     int nf = 1;
     char ppg_name[96];
     if (ref->has_ppg && ref->ppg_path[0]) {
@@ -614,7 +636,11 @@ static upload_result_t ps_put_oximetry(const upload_ox_ref_t *ref)
             const char *bn = strrchr(ref->ppg_path, '/');
             const char *base = bn ? (bn + 1) : ref->ppg_path;
             if (ends_with(base, ".snt") && is_snt4_file(ref->ppg_path)) {
-                strlcpy(ppg_name, base, sizeof(ppg_name));
+                int pn = snprintf(ppg_name, sizeof(ppg_name), "%s_raw_ppg.snt", ref->recording_id);
+                if (pn <= 0 || pn >= (int)sizeof(ppg_name)) {
+                    ESP_LOGW(TAG, "recording_id too long for PPG upload name: %s", ref->recording_id);
+                    return UPLOAD_ERR_UNIT_REJECTED;
+                }
                 paths[nf] = ref->ppg_path;
                 names[nf] = ppg_name;
                 nf++;
@@ -627,7 +653,10 @@ static upload_result_t ps_put_oximetry(const upload_ox_ref_t *ref)
     const char *unit_type = (nf == 2) ? "ppg" : "ox";
     char unit_id[96];
     if (nf == 2) {
-        snprintf(unit_id, sizeof(unit_id), "raw_ppg_%s", ref->recording_id);
+        int un = snprintf(unit_id, sizeof(unit_id), "%s_raw_ppg", ref->recording_id);
+        if (un <= 0 || un >= (int)sizeof(unit_id)) {
+            return UPLOAD_ERR_UNIT_REJECTED;
+        }
     } else {
         strlcpy(unit_id, ref->recording_id, sizeof(unit_id));
     }
