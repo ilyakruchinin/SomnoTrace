@@ -954,6 +954,23 @@ Project S Upload <span class="badge badge-orange" style="margin-top:0;margin-lef
 <div>If you have a beta invite, paste your <code>ps1_…</code> setup key above. Live PPG recordings and SNTv2 CPAP streams are tracked independently from regular oximetry uploads.</div>
 </div>
 </div>
+<div class="card sta-only" id="partner-links-card" style="grid-column:1/-1">
+<div class="card-title">
+<svg viewBox="0 0 24 24"><path d="M3.9 12a3.1 3.1 0 0 1 3.1-3.1h4V7H7a5 5 0 0 0-5 5 5 5 0 0 0 5 5h4v-1.9H7A3.1 3.1 0 0 1 3.9 12zM8 13h8v-2H8v2zm9-6h-4v1.9h4a3.1 3.1 0 0 1 3.1 3.1 3.1 3.1 0 0 1-3.1 3.1h-4V17h4a5 5 0 0 0 5-5 5 5 0 0 0-5-5z"/></svg>
+Also works with
+</div>
+<p class="card-desc">These partners support importing directly from SomnoTrace — no configuration needed here.</p>
+<div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:10px">
+<a href="https://cpapclarity.com/for/somnotrace" target="_blank" rel="noopener" style="display:flex;align-items:center;gap:10px;padding:10px 14px;border:1px solid var(--card-border,rgba(148,163,184,.25));border-radius:10px;text-decoration:none;color:var(--text);flex:1 1 240px">
+<span class="card-logo"><svg viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg><img src="https://cpapclarity.com/icon.svg" alt="" loading="lazy" referrerpolicy="no-referrer" onload="this.parentNode.classList.add('on')" onerror="this.remove()"></span>
+<span><span style="font-weight:600;display:block">CPAPclarity</span><span style="font-size:.78rem;color:var(--text-muted)">CPAP data analysis with a SomnoTrace import path</span></span>
+</a>
+<a href="https://airwaylab.app/analyze" target="_blank" rel="noopener" style="display:flex;align-items:center;gap:10px;padding:10px 14px;border:1px solid var(--card-border,rgba(148,163,184,.25));border-radius:10px;text-decoration:none;color:var(--text);flex:1 1 240px">
+<span class="card-logo"><svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 14H9V8h2v8zm4 0h-2V8h2v8z"/></svg><img src="https://airwaylab.app/icon.svg" alt="" loading="lazy" referrerpolicy="no-referrer" onload="this.parentNode.classList.add('on')" onerror="this.remove()"></span>
+<span><span style="font-weight:600;display:block">AirwayLab</span><span style="font-size:.78rem;color:var(--text-muted)">In-browser flow-limitation analysis — imports straight from the device</span></span>
+</a>
+</div>
+</div>
 </div>
 
 <!-- Section 4: Remote File Access (FTP) -->
@@ -7243,16 +7260,19 @@ function renderSummary() {
   if (tb) {
     /* Always render all rows so the table layout is stable; cells read '--'
      * until the PLD stream is loaded. */
-    function statRow(label, g) {
-      return '<tr><td>' + label + '</td><td>' + num(g && g.median) + '</td><td>' + num(g && g.p95) +
-             '</td><td>' + num(g && g.max) + '</td></tr>';
+    function statRow(label, g, dec) {
+      return '<tr><td>' + label + '</td><td>' + num(g && g.median, dec) + '</td><td>' + num(g && g.p95, dec) +
+             '</td><td>' + num(g && g.max, dec) + '</td></tr>';
     }
     tb.innerHTML =
       statRow('Pressure (cmH\u2082O)', press) +
       statRow('EPAP (cmH\u2082O)', epap) +
       statRow('Leak (L/min)', leak) +
       statRow('Resp rate (bpm)', resp) +
-      statRow('Flow Limit', flowlim);
+      /* 2 decimals like OSCAR: flow limitation is a small 0-1 fraction and
+       * the median/95% are often a few hundredths — at 1 decimal they all
+       * render as "0.0"/"0.1" and the statistic carries no information. */
+      statRow('Flow Limit', flowlim, 2);
   }
   var panel = document.getElementById('dash-summary'); if (panel) panel.style.display = '';
 }
