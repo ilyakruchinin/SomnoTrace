@@ -6534,6 +6534,46 @@ function parseSntSa2V4(v4) {
   return { t: t, pulse: pulse, spo2: spo2, validCount: validCount, ready: true };
 }
 
+/* Repair compressed L1 (flow_mm/brp_mm) timelines from live-BLE recordings.
+ * Firmware before the session-writer decimation fix dropped the <25-sample
+ * remainder of every ~30 s batch, so the mm stream is self-consistent but
+ * missing time (~0.64% — up to ~1 min per 3 h session): it drifts linearly
+ * away from the true timeline that PLD/SA2/events share.  PLD is written 1:1
+ * (no decimation) and therefore tracks true time; when both streams start
+ * together but the mm span falls short, stretch the mm time axis linearly
+ * (anchored at the first sample) so the stage-1 overview matches reality and
+ * the later L0 (25 Hz) swap is visually seamless.  Guards make this a no-op
+ * for correct files and EDF imports (ratio ~1.0).  Runs once per session,
+ * only while brp still holds L1 data — after the L0 swap isL1 is false. */
+function rescaleCompressedL1(brp, pld) {
+  if (!brp || !brp.isL1 || brp.mmRescaled || !pld) return;
+  var bt = brp.t, pt = pld.t;
+  if (!bt || bt.length < 2 || !pt || pt.length < 2) return;
+  var bf = -1, bl = -1, i;
+  for (i = 0; i < bt.length; i++) {
+    if (isFinite(brp.flow[i])) { if (bf < 0) bf = i; bl = i; }
+  }
+  if (bf < 0 || bl <= bf) return;
+  var pf = -1, pl = -1;
+  for (i = 0; i < pt.length; i++) {
+    if (isFinite(pld.press[i]) || isFinite(pld.leak[i])) { if (pf < 0) pf = i; pl = i; }
+  }
+  if (pf < 0 || pl <= pf) return;
+  var bStep = (bt[bt.length - 1] - bt[0]) / (bt.length - 1);
+  var pStep = (pt[pt.length - 1] - pt[0]) / (pt.length - 1);
+  if (!(bStep > 0) || !(pStep > 0)) return;
+  var bSpan = (bt[bl] + bStep) - bt[bf];
+  var pSpan = (pt[pl] + pStep) - pt[pf];
+  if (bSpan <= 0 || pSpan <= 0) return;
+  if (Math.abs(bt[bf] - pt[pf]) > 5000) return;  /* different session spans — not a valid reference */
+  if ((pSpan - bSpan) <= 2000) return;           /* drift too small to matter */
+  var ratio = pSpan / bSpan;
+  if (!(ratio > 1.001 && ratio < 1.05)) return;  /* correct files / EDF imports: ratio ~1.0 → no-op */
+  var anchor = bt[bf];
+  for (i = 0; i < bt.length; i++) bt[i] = anchor + (bt[i] - anchor) * ratio;
+  brp.mmRescaled = true;
+}
+
 function parseSntBrp(buf) {
   if (typeof snt4MaybeGunzip === 'function') buf = snt4MaybeGunzip(buf);
   if (typeof parseSntV4 === 'function' && buf && buf.byteLength >= 8 &&
@@ -7932,6 +7972,7 @@ function loadDashboardData() {
             var parsed = gateTrim(rawPld, dashSessionData[idx].gate);
             if (parsed) {
               dashSessionData[idx].pld = parsed;
+              rescaleCompressedL1(dashSessionData[idx].brp, parsed);
             }
           }
           dashSessionData[idx].pldState = dashSessionData[idx].pld ? 'ready' : 'unavailable';
