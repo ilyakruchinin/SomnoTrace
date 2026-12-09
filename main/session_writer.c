@@ -86,6 +86,7 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <time.h>
+#include <sys/time.h>
 #include <errno.h>
 #include <unistd.h>
 
@@ -102,6 +103,16 @@
 #include "psram_task.h"
 
 static const char *TAG = "session";
+
+/* Millisecond-precision NTP wall-clock timestamp so CPAP session start/end
+ * align with gettimeofday()-stamped live PPG streams without 0..999 ms
+ * integer-second truncation jitter. */
+static int64_t sw_now_epoch_ms(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (int64_t)tv.tv_sec * 1000LL + (int64_t)(tv.tv_usec / 1000);
+}
 
 /* ── Recovery journal (.ckpt) ─────────────────────────────────────────
  * Fixed-size binary journal with two alternating slots.  A checkpoint is
@@ -1304,7 +1315,7 @@ static void sw_storage_task(void *arg)
                 ESP_LOGW(TAG, "no StreamData for %lld ms — closing orphaned session",
                          (long long)idle_ms);
                 sw_request_finalize(s, "timed_out",
-                                    (int64_t)time(NULL) * 1000, false);
+                                    sw_now_epoch_ms(), false);
             }
         } else if (s == NULL) {
             last_commit_us = now;
@@ -1393,7 +1404,7 @@ static void pending_export_mark(const char *day)
     }
     fprintf(f, "{\"day\":\"%s\",\"attempts\":0,\"reason\":\"recovered\","
                "\"first_seen_epoch_ms\":%lld}\n",
-            day, (long long)((int64_t)time(NULL) * 1000));
+            day, (long long)sw_now_epoch_ms());
     bool ok = (fflush(f) == 0) && (fsync(fileno(f)) == 0);
     if (fclose(f) != 0) ok = false;
     if (ok) ok = (rename(tmp, path) == 0);
@@ -1442,7 +1453,7 @@ static void pending_update(const char *day, int attempts, bool stalled,
     fprintf(f, "{\"day\":\"%s\",\"attempts\":%d,\"stalled\":%s,"
                "\"last_error\":\"%s\",\"last_try_epoch_ms\":%lld}\n",
             day, attempts, stalled ? "true" : "false", esp_err_to_name(err),
-            (long long)((int64_t)time(NULL) * 1000));
+            (long long)sw_now_epoch_ms());
     bool ok = (fflush(f) == 0) && (fsync(fileno(f)) == 0);
     if (fclose(f) != 0) ok = false;
     if (ok) {
@@ -1897,7 +1908,7 @@ session_writer_t *session_writer_start(void)
     if (prev) {
         ESP_LOGW(TAG, "session already active, rotating");
         prev->active = false;
-        sw_request_finalize(prev, "rotated", (int64_t)time(NULL) * 1000, true);
+        sw_request_finalize(prev, "rotated", sw_now_epoch_ms(), true);
     }
 
     session_writer_t *s = heap_caps_calloc(1, sizeof(session_writer_t), MALLOC_CAP_SPIRAM);
@@ -1917,7 +1928,7 @@ session_writer_t *session_writer_start(void)
     s->sa2_countdown = 1;
     s->clock_drift_source = "none";
     s->start_time_us = esp_timer_get_time();
-    s->start_epoch_ms = (int64_t)time(NULL) * 1000;
+    s->start_epoch_ms = sw_now_epoch_ms();
     s->last_stream_us = s->start_time_us;
 
     make_session_id(s->session_id, sizeof(s->session_id));
@@ -2029,7 +2040,7 @@ static void sw_request_finalize(session_writer_t *s, const char *state,
 esp_err_t session_writer_stop(session_writer_t *s)
 {
     if (!s) return ESP_OK;
-    sw_request_finalize(s, "completed", (int64_t)time(NULL) * 1000, true);
+    sw_request_finalize(s, "completed", sw_now_epoch_ms(), true);
     return ESP_OK;
 }
 
@@ -2363,7 +2374,7 @@ void session_writer_on_stream_data_raw(const char *json, int len)
         bsp_display_set_therapy_active(false);
         therapy_alert_on_therapy_stop();
         mqtt_manager_on_therapy_stop();
-        sw_request_finalize(s, wd_state, (int64_t)time(NULL) * 1000,
+        sw_request_finalize(s, wd_state, sw_now_epoch_ms(),
                             !abort_no_therapy);
         return;
     }
@@ -2473,7 +2484,7 @@ void session_writer_on_stream_data_raw(const char *json, int len)
          * path is mid-therapy and the new session must start streaming
          * immediately. */
         as11_ble_incident_mark("long_gap");
-        int64_t now_ms = (int64_t)time(NULL) * 1000;
+        int64_t now_ms = sw_now_epoch_ms();
         int64_t end_epoch_ms = now_ms - gap;
         if (end_epoch_ms < s->start_epoch_ms) {
             end_epoch_ms = s->start_epoch_ms;
@@ -2587,7 +2598,7 @@ void session_writer_on_notification(session_writer_t *s, const cJSON *msg)
             if (s && s->active) {
                 write_event(s, msg);
                 sw_request_finalize(s, "completed",
-                                    (int64_t)time(NULL) * 1000, true);
+                                    sw_now_epoch_ms(), true);
                 s = NULL;
             }
             return;
@@ -2621,7 +2632,7 @@ void session_writer_on_notification(session_writer_t *s, const cJSON *msg)
                 ESP_LOGW(TAG, "TherapyStart while session active — "
                          "missed TherapyStop, rotating session");
                 sw_request_finalize(s, "rotated",
-                                    (int64_t)time(NULL) * 1000, true);
+                                    sw_now_epoch_ms(), true);
                 s = NULL;
             } else if (duplicate && s && s->active) {
                 ESP_LOGI(TAG, "duplicate TherapyStart ignored (echo)");
@@ -2657,7 +2668,7 @@ void session_writer_on_notification(session_writer_t *s, const cJSON *msg)
                     ESP_LOGW(TAG, "aborting false session opened by Mask Fit airflow (%lld ms)",
                              (long long)dur_ms);
                     sw_request_finalize(s, "aborted_mask_fit",
-                                        (int64_t)time(NULL) * 1000, false);
+                                        sw_now_epoch_ms(), false);
                     s = NULL;
                 }
             }
@@ -2678,7 +2689,7 @@ void session_writer_on_notification(session_writer_t *s, const cJSON *msg)
                 ESP_LOGI(TAG, "finalizing therapy session on CooldownStarted");
                 write_event(s, msg);
                 sw_request_finalize(s, "completed",
-                                    (int64_t)time(NULL) * 1000, true);
+                                    sw_now_epoch_ms(), true);
                 s = NULL;
             }
             return;
@@ -2698,7 +2709,7 @@ void session_writer_on_notification(session_writer_t *s, const cJSON *msg)
                 mqtt_manager_on_therapy_stop();
                 write_event(s, msg);
                 sw_request_finalize(s, "completed",
-                                    (int64_t)time(NULL) * 1000, true);
+                                    sw_now_epoch_ms(), true);
                 s = NULL;
             }
             return;
@@ -2750,7 +2761,7 @@ void session_writer_on_notification(session_writer_t *s, const cJSON *msg)
                             if (ze && cJSON_IsArray(ze)) {
                                 cJSON *zev = cJSON_GetArrayItem(ze, 0);
                                 if (zev) {
-                                    int64_t ntp_ms = (int64_t)time(NULL) * 1000;
+                                    int64_t ntp_ms = sw_now_epoch_ms();
                                     cJSON_AddNumberToObject(zev, "ntpTimeMs",
                                                             (double)ntp_ms);
                                 }
