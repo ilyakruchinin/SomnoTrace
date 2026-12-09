@@ -234,8 +234,8 @@ typedef struct {
 /* ── Per-stream file state (storage worker only) ──────────────────── */
 
 typedef struct {
-    int16_t flow_min[BRP_CAP / 25];
-    int16_t flow_max[BRP_CAP / 25];
+    int16_t flow_min[BRP_CAP / 25 + 1];
+    int16_t flow_max[BRP_CAP / 25 + 1];
     int16_t pld_ch[12][PLD_CAP];
 } sw_planar_scratch_t;
 
@@ -299,6 +299,9 @@ struct session_writer {
     sw_planar_scratch_t *scratch;
     FILE    *f_ckpt;
     uint32_t flow_mm_count;
+    int16_t  flow_mm_rem_min;
+    int16_t  flow_mm_rem_max;
+    uint8_t  flow_mm_rem_fill;
     uint32_t ckpt_seq;
     int64_t  committed_elapsed_us;
     int64_t  committed_last_stream_us;
@@ -788,6 +791,9 @@ static void storage_open(session_writer_t *s)
     }
 
     s->files_open = true;
+    s->flow_mm_rem_min = INT16_MAX;
+    s->flow_mm_rem_max = INT16_MIN;
+    s->flow_mm_rem_fill = 0;
     s->committed_elapsed_us = 0;
     s->committed_last_stream_us = 0;
     ckpt_write(s);
@@ -825,22 +831,27 @@ static void storage_write_batch(session_writer_t *s, stream_batch_t *b)
             return;
         }
 
-        uint32_t n_sec = b->n_brp / 25u;
-        if (n_sec > 0) {
-            for (uint32_t sec = 0; sec < n_sec; sec++) {
-                uint32_t base = sec * 25u;
-                int16_t fmn = INT16_MAX, fmx = INT16_MIN;
-                for (int j = 0; j < 25; j++) {
-                    int16_t fv = b->brp_flow[base + j];
-                    if (fv != SNT_MISSING) {
-                        if (fv < fmn) fmn = fv;
-                        if (fv > fmx) fmx = fv;
-                    }
-                }
-                if (fmn == INT16_MAX) { fmn = fmx = SNT_MISSING; }
-                s->scratch->flow_min[sec] = fmn;
-                s->scratch->flow_max[sec] = fmx;
+        uint32_t n_sec = 0;
+        int16_t fmn = s->flow_mm_rem_min;
+        int16_t fmx = s->flow_mm_rem_max;
+        uint8_t fill = s->flow_mm_rem_fill;
+        for (uint32_t i = 0; i < b->n_brp; i++) {
+            int16_t fv = b->brp_flow[i];
+            if (fv != SNT_MISSING) {
+                if (fv < fmn) fmn = fv;
+                if (fv > fmx) fmx = fv;
             }
+            if (++fill == 25u) {
+                if (fmn == INT16_MAX) { fmn = fmx = SNT_MISSING; }
+                s->scratch->flow_min[n_sec] = fmn;
+                s->scratch->flow_max[n_sec] = fmx;
+                n_sec++;
+                fmn = INT16_MAX;
+                fmx = INT16_MIN;
+                fill = 0;
+            }
+        }
+        if (n_sec > 0) {
             int64_t mm_t0 = base_us + (int64_t)s->flow_mm_count * 1000000LL;
             uint64_t mm_dur = (uint64_t)n_sec * 1000000ULL;
             const void *mm_ptrs[2] = { s->scratch->flow_min, s->scratch->flow_max };
@@ -853,6 +864,9 @@ static void storage_write_batch(session_writer_t *s, stream_batch_t *b)
             }
             s->flow_mm_count += n_sec;
         }
+        s->flow_mm_rem_min = fmn;
+        s->flow_mm_rem_max = fmx;
+        s->flow_mm_rem_fill = fill;
         s->flow.sample_count += b->n_brp;
         s->press.sample_count += b->n_brp;
     }
