@@ -143,7 +143,8 @@ const raw = new Uint8Array(await new Response(
 
 - [x] `OX_PROBE_LIVE_PPG` is selectable in the Web UI and `/api/ox/pair` / `/api/ox/probe-mode` for both Gen1 and Gen2 rings.
 - [x] Gen2 enables `0x10(0x0D)` auto-push (`0x11` vitals + `0x13` 150 Hz PPG + `0x14` 3-axis ACC) with automatic fallback to `0x04` + burst-drained `0x05`; Gen1 uses `write-without-response` when advertised and burst-drains `0x1C(0x00)`.
-- [x] `OX_PROBE_LIVE_PPG` skips post-session ring file downloads, disconnects immediately on confirmed off-finger, and emits 6-channel `SNTv3` (`vitals.snt` + `perfusion_index`).
+- [x] `OX_PROBE_LIVE_PPG` skips post-session ring file downloads, disconnects immediately on confirmed off-finger, and emits 6-channel `SNTv3`/`SNTv4` (`vitals.snt` + `perfusion_index`).
+- [x] Duplicate flash downloads already covered `>= 80%` (or `< 30 s` uncovered) by a ready `live_ppg` recording are skipped in `oximetry_canonical.c`, while longer flash downloads following an early Live PPG BLE disconnect are preserved.
 - [x] Torn-tail `.ppg.gz` truncation preserves all prior `PPG1`/`ACC1` gzip members, and pause/resume appends cleanly with `PPG_FLAG_DISCONTINUITY`.
 - [x] Sample Python decoder (`scripts/ppg_decoder.py`) and host tests (`ppg_writer_test.c`, `ppg_contract_test.py`) pass for both `PPG1` and `ACC1`.
 
@@ -153,5 +154,6 @@ const raw = new Uint8Array(await new Response(
 
 ## 8. Changelog
 
+- 2026-12-09: Documented canonical duplicate-flash suppression when ready `live_ppg` recordings cover `>= 80%` (or leave `< 30 s` uncovered), preserving flash downloads after early mid-night Live PPG disconnects.
 - 2026-12-01: Added Gen2 `0x10(0x0D)`/`0x14` 3-axis ACC (`ACC1` chunks), fixed `0x05`/`0x13` offset-2 header layout, added Gen1 `write-no-rsp` + exhaustive ACC absence documentation, and switched `OX_PROBE_LIVE_PPG` to live-only 6-channel `SNTv3` (+ optical IR `PI%`) finalization.
 - 2026-12-01: Initial implementation covering Gen1 (`0x17`/`0x1C`), Gen2 (`0x04`/`0x05` burst-drain), and `PPG1` `.ppg.gz` binary format.

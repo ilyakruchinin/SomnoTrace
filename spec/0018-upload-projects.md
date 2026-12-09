@@ -40,6 +40,7 @@ On upload to Project S, SomnoTrace maps local SD-card files to standardized obje
 - **CPAP (`unit_type = "cpap"`):** `unit_id = <session_id>`. Only finalized sessions (`state != "active"`) with a valid SNTv4 `_overview.snt` are uploaded in `ps_day_end`.
 - **Oximetry (`unit_type = "ox"`):** `unit_id = <recording_id>`. Uploads `[<recording_id>_vitals.snt]`.
 - **Oximetry + Raw PPG (`unit_type = "ppg"`):** `unit_id = <recording_id>_raw_ppg`. Uploads `[<recording_id>_vitals.snt, <recording_id>_raw_ppg.snt]` atomically in a single upload batch.
+- **Canonical flash-vs-Live-PPG dedup:** Because the O2 Ring's onboard flash opens ~8–11 s later under a different `recording_id`, `oximetry_canonical.c` skips flash conversion when existing `live_ppg` recordings cover `>= 80%` of its window (or leave `< 30 s` uncovered), while still converting/uploading flash recordings that extend past an early mid-night BLE disconnect.
 - Legacy non-SNTv4 recordings fail `is_snt4_file()` and are skipped cleanly with `UPLOAD_OK`.
 
 ### 4.3 Protocol Flow
@@ -62,4 +63,5 @@ On upload to Project S, SomnoTrace maps local SD-card files to standardized obje
 
 ## 7. Changelog
 
+- 2026-12-09: Documented canonical `live_ppg` vs. ring flash (`>= 80%` / `< 30 s`) duplicate suppression to avoid uploading ~8–11 s offset duplicate `*_vitals.snt` sessions.
 - 2026-12-08: Documented standardized `<recording_id>_vitals.snt` and `<recording_id>_raw_ppg.snt` upload filenames while keeping SD-card paths unchanged.

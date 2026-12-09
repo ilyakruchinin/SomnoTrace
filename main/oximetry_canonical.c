@@ -105,6 +105,9 @@ _Static_assert(sizeof(ox_snt3_header_t) == OX_SNT_HEADER_BYTES,
                "oximetry SNT v3 header must be 64 bytes");
 
 static bool valid_recording_id(const char *id);
+static bool has_covering_live_ppg(const char *device_id, const char *day,
+                                  int64_t start_ms, int64_t end_ms);
+static void cleanup_superseded_staging(const char *recording_id);
 
 static bool safe_component(const char *s, size_t max_len)
 {
@@ -920,6 +923,15 @@ esp_err_t oximetry_canonical_convert_vld3(const char *device_id,
     uint32_t count = source_header.sample_count;
     int64_t end_ms = start_ms + (int64_t)(count - 1) * (int64_t)(period_us / 1000);
 
+    /* Skip ring flash VLD3 downloads already covered (>=80% or <30 s uncovered)
+     * by a richer Live PPG recording on the same day; see spec 0017 / 0018. */
+    if (has_covering_live_ppg(device_id, day, start_ms, end_ms)) {
+        ESP_LOGI(TAG, "vld3 convert skipped %s (covered by live_ppg recording on %s)",
+                 recording_id, day);
+        cleanup_superseded_staging(recording_id);
+        return ESP_OK;
+    }
+
     convert_ctx_t *p = heap_caps_malloc(sizeof(*p), MALLOC_CAP_SPIRAM);
     if (!p) p = malloc(sizeof(*p));
     if (!p) return ESP_ERR_NO_MEM;
@@ -1387,6 +1399,165 @@ static void retire_overlapping_live_fallbacks(const char *device_id, const char 
     closedir(d);
 }
 
+static void cleanup_superseded_staging(const char *recording_id)
+{
+    if (!recording_id || !recording_id[0]) return;
+    char stage_dir[OXIMETRY_CANONICAL_MAX_PATH];
+    if (path_join2(stage_dir, sizeof(stage_dir), OX_STAGING, recording_id)) {
+        rm_tree(stage_dir, 5);
+    }
+}
+
+/* Return true when existing Live PPG recording(s) on ``day`` already cover
+ * >= 80% of [start_ms, end_ms] (or leave < 30 s uncovered).
+ *
+ * The ring's internal flash file opens ~8-11 s later than BLE Live PPG and
+ * produces a different recording_id. Merging all overlapping Live PPG segments
+ * avoids double-counting multi-session coverage while still keeping the ring's
+ * flash copy whenever Live PPG dropped mid-night (<80% coverage). */
+static bool has_covering_live_ppg(const char *device_id, const char *day,
+                                  int64_t start_ms, int64_t end_ms)
+{
+    if (!device_id || !device_id[0] || !day || !day[0]) return false;
+    if (end_ms < start_ms) end_ms = start_ms;
+    int64_t incoming_dur_ms = end_ms - start_ms;
+
+    char day_path[OXIMETRY_CANONICAL_MAX_PATH];
+    if (!path_join2(day_path, sizeof(day_path), OX_RECORDINGS, day)) return false;
+    DIR *d = opendir(day_path);
+    if (!d) return false;
+
+    typedef struct { int64_t s; int64_t e; } span_ms_t;
+    enum { MAX_SPANS = 32 };
+    span_ms_t spans[MAX_SPANS];
+    size_t n_spans = 0;
+
+    char *cand_dir = malloc(OXIMETRY_CANONICAL_MAX_PATH);
+    char *ptr_path = malloc(OXIMETRY_CANONICAL_MAX_PATH);
+    if (cand_dir && ptr_path) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (!safe_component(e->d_name, OXIMETRY_CANONICAL_MAX_COMPONENT)) continue;
+            if (!path_join2(cand_dir, OXIMETRY_CANONICAL_MAX_PATH, day_path, e->d_name) ||
+                !path_join2(ptr_path, OXIMETRY_CANONICAL_MAX_PATH, cand_dir, "recording.json"))
+                continue;
+            cJSON *ptr = read_json_file(ptr_path);
+            if (!ptr) continue;
+            cJSON *st_j = cJSON_GetObjectItemCaseSensitive(ptr, "state");
+            cJSON *dk = cJSON_GetObjectItemCaseSensitive(ptr, "device_key");
+            cJSON *sk = cJSON_GetObjectItemCaseSensitive(ptr, "source_kind");
+            cJSON *js = cJSON_GetObjectItemCaseSensitive(ptr, "start_epoch_ms");
+            cJSON *je = cJSON_GetObjectItemCaseSensitive(ptr, "end_epoch_ms");
+            if (cJSON_IsString(st_j) && strcmp(st_j->valuestring, "ready") == 0 &&
+                cJSON_IsString(dk) && strcmp(dk->valuestring, device_id) == 0 &&
+                cJSON_IsString(sk) && strcmp(sk->valuestring, "live_ppg") == 0 &&
+                cJSON_IsNumber(js) && cJSON_IsNumber(je)) {
+                int64_t cs = (int64_t)js->valuedouble;
+                int64_t ce = (int64_t)je->valuedouble;
+                int64_t ov_s = cs > start_ms ? cs : start_ms;
+                int64_t ov_e = ce < end_ms ? ce : end_ms;
+                if (ov_e > ov_s && n_spans < MAX_SPANS) {
+                    spans[n_spans].s = ov_s;
+                    spans[n_spans].e = ov_e;
+                    n_spans++;
+                } else if (incoming_dur_ms <= 0 && cs == start_ms && n_spans < MAX_SPANS) {
+                    spans[n_spans].s = cs;
+                    spans[n_spans].e = ce;
+                    n_spans++;
+                }
+            }
+            cJSON_Delete(ptr);
+        }
+    }
+    free(cand_dir);
+    free(ptr_path);
+    closedir(d);
+
+    if (n_spans == 0) return false;
+    if (incoming_dur_ms <= 0) return true;
+
+    for (size_t i = 0; i < n_spans; i++) {
+        for (size_t j = i + 1; j < n_spans; j++) {
+            if (spans[j].s < spans[i].s ||
+                (spans[j].s == spans[i].s && spans[j].e < spans[i].e)) {
+                span_ms_t tmp = spans[i];
+                spans[i] = spans[j];
+                spans[j] = tmp;
+            }
+        }
+    }
+    int64_t cur_s = spans[0].s;
+    int64_t cur_e = spans[0].e;
+    int64_t covered_ms = 0;
+    for (size_t i = 1; i < n_spans; i++) {
+        if (spans[i].s <= cur_e) {
+            if (spans[i].e > cur_e) cur_e = spans[i].e;
+        } else {
+            covered_ms += (cur_e - cur_s);
+            cur_s = spans[i].s;
+            cur_e = spans[i].e;
+        }
+    }
+    covered_ms += (cur_e - cur_s);
+    return covered_ms * 100 >= incoming_dur_ms * 80 ||
+           (incoming_dur_ms - covered_ms) < 30000;
+}
+
+static void retire_overlapping_lower_fidelity(const char *device_id, const char *day,
+                                              const char *new_id,
+                                              int64_t new_start_ms, int64_t new_end_ms)
+{
+    char day_path[OXIMETRY_CANONICAL_MAX_PATH];
+    if (!path_join2(day_path, sizeof(day_path), OX_RECORDINGS, day)) return;
+    DIR *d = opendir(day_path);
+    if (!d) return;
+    char *cand_dir = malloc(OXIMETRY_CANONICAL_MAX_PATH);
+    char *ptr_path = malloc(OXIMETRY_CANONICAL_MAX_PATH);
+    if (cand_dir && ptr_path) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (!safe_component(e->d_name, OXIMETRY_CANONICAL_MAX_COMPONENT)) continue;
+            if (strcmp(e->d_name, new_id) == 0) continue;
+            if (!path_join2(cand_dir, OXIMETRY_CANONICAL_MAX_PATH, day_path, e->d_name) ||
+                !path_join2(ptr_path, OXIMETRY_CANONICAL_MAX_PATH, cand_dir, "recording.json"))
+                continue;
+            cJSON *ptr = read_json_file(ptr_path);
+            bool drop = false;
+            if (ptr) {
+                cJSON *sk = cJSON_GetObjectItemCaseSensitive(ptr, "source_kind");
+                bool is_live_ppg = cJSON_IsString(sk) && strcmp(sk->valuestring, "live_ppg") == 0;
+                cJSON *st_j = cJSON_GetObjectItemCaseSensitive(ptr, "state");
+                cJSON *dk = cJSON_GetObjectItemCaseSensitive(ptr, "device_key");
+                cJSON *js = cJSON_GetObjectItemCaseSensitive(ptr, "start_epoch_ms");
+                cJSON *je = cJSON_GetObjectItemCaseSensitive(ptr, "end_epoch_ms");
+                if (!is_live_ppg &&
+                    cJSON_IsString(st_j) && strcmp(st_j->valuestring, "ready") == 0 &&
+                    cJSON_IsString(dk) && strcmp(dk->valuestring, device_id) == 0 &&
+                    cJSON_IsNumber(js) && cJSON_IsNumber(je)) {
+                    int64_t cs = (int64_t)js->valuedouble;
+                    int64_t ce = (int64_t)je->valuedouble;
+                    if (ce < cs) ce = cs;
+                    int64_t cdur = ce - cs;
+                    int64_t ov_s = cs > new_start_ms ? cs : new_start_ms;
+                    int64_t ov_e = ce < new_end_ms ? ce : new_end_ms;
+                    int64_t cov = ov_e > ov_s ? (ov_e - ov_s) : 0;
+                    if (cdur <= 0 || (cov > 0 && (cov * 100 >= cdur * 80 || (cdur - cov) < 30000)))
+                        drop = true;
+                }
+                cJSON_Delete(ptr);
+            }
+            if (drop) {
+                ESP_LOGI(TAG, "live_ppg %s supersedes lower-fidelity recording %s — removing",
+                         new_id, e->d_name);
+                rm_tree(cand_dir, 5);
+            }
+        }
+    }
+    free(cand_dir);
+    free(ptr_path);
+    closedir(d);
+}
+
 bool oximetry_canonical_has_overlapping_recording(const char *device_id,
                                                   int64_t start_utc_ms,
                                                   int64_t end_utc_ms)
@@ -1465,6 +1636,15 @@ esp_err_t oximetry_canonical_convert_format_a(const char *device_id,
     }
 
     int64_t dur_ms = count > 1 ? (int64_t)(count - 1) * (int64_t)(period_us / 1000) : 0;
+    char chk_day[9];
+    if (day_for_epoch(start_utc_ms, chk_day) &&
+        has_covering_live_ppg(device_id, chk_day, start_utc_ms, start_utc_ms + dur_ms)) {
+        ESP_LOGI(TAG, "format_a convert skipped %s (covered by live_ppg recording on %s)",
+                 recording_id, chk_day);
+        cleanup_superseded_staging(recording_id);
+        return ESP_OK;
+    }
+
     char day[9];
     convert_ctx_t *p = NULL;
     bool already_ready = false;
@@ -1629,6 +1809,11 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
                                              expected_size);
     unlink(p->pi_tmp);
     free(p);
+    if (ret == ESP_OK) {
+        int64_t eff_end_ms = eff_start_utc_ms + (count > 1 ? (int64_t)(count - 1) * 1000LL : 0);
+        retire_overlapping_lower_fidelity(device_id, day, recording_id,
+                                          eff_start_utc_ms, eff_end_ms);
+    }
     return ret;
 }
 
