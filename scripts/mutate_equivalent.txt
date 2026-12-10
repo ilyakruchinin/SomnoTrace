@@ -89,3 +89,17 @@ components/somno_ml/somno_stage_csv.c:120:relational:>→>=    # zq == 150: clam
 components/somno_ml/somno_stage_csv.c:137:relational:<→<=    # fprintf returns 0 only when it writes nothing; the row is never shorter than its 19-char timestamp
 components/somno_ml/somno_stage_csv.c:147:relational:>→>=    # end == n_zeo: assigning n_zeo to end
 components/somno_ml/somno_stage_csv.c:211:logical:||→&&    # defence in depth: a flagged sidecar that passes this line is refused by sst_usable() before the write, with the same return value 1
+
+# SNTv4 codec and reader: survivors of a 400-mutant sweep per file that no input can separate.
+components/snt4/snt4_codec.c:361:arithmetic:+→-      # out + 0 and out - 0 are the same address
+components/snt4/snt4_codec.c:386:arithmetic:+→-      # payload + 0 and payload - 0 are the same address
+components/snt4/snt4_reader.c:77:arithmetic:+→-      # gz_read_exact_stream: got > 0 only after a short read, and snt4_gz_read
+#   is short only when gz_step() reported the end or an error. Both states are final: the next call copies
+#   nothing and returns 0 or -1, so the pointer formed from got is never written through or read.
+components/snt4/snt4_reader.c:270:relational:>→>=    # payload_len + 1 == payload_cap: the growth loop does not run and the
+#   buffer is reallocated at its own size; same bytes, same capacity.
+components/snt4/snt4_reader.c:272:relational:<→<=    # differs only when a doubling lands exactly on payload_len + 1, and then
+#   only in a buffer twice as large; no caller can see the capacity.
+components/snt4/snt4_reader.c:282:relational:>→>=    # payload_len == 0: gz_read_exact_stream(.., 0, ..) runs no loop and returns true
+components/snt4/snt4_reader.c:379:relational:<=→<    # n_channels == 0 reaches snt4_decode_block_payload(), which returns -1
+components/snt4/snt4_reader.c:396:relational:<=→<    #   for n_channels <= 0 itself (pinned in snt4_test.c): the same -1 either way.
