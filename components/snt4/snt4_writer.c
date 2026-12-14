@@ -182,7 +182,8 @@ int snt4_writer_write_block(snt4_writer_t *w, uint16_t stream_id,
     }
 
     size_t worst_rec = SNT4_TLV_HDR_SIZE + max_payload;
-    if (w->has_tlv && (w->staged_len + worst_rec > SNT4_FLUSH_TARGET_BYTES)) {
+    if (w->has_tlv && (w->staged_len >= SNT4_FLUSH_TARGET_BYTES ||
+                       w->staged_len + worst_rec > SNT4_WRITER_INIT_CAP)) {
         if (snt4_writer_flush(w, false) != 0) return -1;
     }
     if (ensure_space(w, worst_rec) != 0) {
@@ -206,6 +207,9 @@ int snt4_writer_write_block(snt4_writer_t *w, uint16_t stream_id,
     snt4_write_u32_le(dst + 4, (uint32_t)payload_len);
     w->staged_len += SNT4_TLV_HDR_SIZE + payload_len;
     w->has_tlv = true;
+    if (w->staged_len >= SNT4_FLUSH_TARGET_BYTES) {
+        if (snt4_writer_flush(w, false) != 0) return -1;
+    }
     return 0;
 }
 
@@ -228,6 +232,11 @@ int snt4_writer_write_summary(snt4_writer_t *w, const char *summary_json)
     if (!summary_json) return -1;
     return append_tlv_raw(w, SNT4_REC_SUMMARY, 0u, 0u,
                           (const uint8_t *)summary_json, (uint32_t)strlen(summary_json));
+}
+
+size_t snt4_writer_staged_len(const snt4_writer_t *w)
+{
+    return w ? w->staged_len : 0u;
 }
 
 int snt4_writer_flush(snt4_writer_t *w, bool do_fsync)

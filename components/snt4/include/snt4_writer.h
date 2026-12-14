@@ -67,6 +67,9 @@ int snt4_writer_write_summary(snt4_writer_t *w, const char *summary_json);
 /* Flush all staged records as one complete RFC 1952 gzip member. */
 int snt4_writer_flush(snt4_writer_t *w, bool do_fsync);
 
+/* Number of uncompressed bytes currently staged in the open gzip member. */
+size_t snt4_writer_staged_len(const snt4_writer_t *w);
+
 /* Flush, fsync, close file handle, and free writer state. */
 int snt4_writer_close(snt4_writer_t *w);
 

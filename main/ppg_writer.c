@@ -521,8 +521,10 @@ static int flush_ppg_chunk(ppg_writer_t *w, bool do_io)
     w->chunks_written++;
     w->count = 0;
     w->chunk_flags = 0;
-    if (do_io) {
-        if (snt4_writer_flush(w->w4, (w->chunks_written % 2u) == 0u) != 0)
+    /* Let snt4_writer_write_block() batch blocks up to SNT4_FLUSH_TARGET_BYTES (~24 KB,
+     * ~25-30 s of PPG+IMU); fsync once whenever a batched member flushes. */
+    if (do_io && snt4_writer_staged_len(w->w4) == 0u) {
+        if (snt4_writer_flush(w->w4, true) != 0)
             return -1;
     }
     return 0;
@@ -550,8 +552,8 @@ static int flush_acc_chunk(ppg_writer_t *w, bool do_io)
     w->chunks_written++;
     w->acc_count = 0;
     w->acc_chunk_flags = 0;
-    if (do_io) {
-        if (snt4_writer_flush(w->w4, (w->chunks_written % 2u) == 0u) != 0)
+    if (do_io && snt4_writer_staged_len(w->w4) == 0u) {
+        if (snt4_writer_flush(w->w4, true) != 0)
             return -1;
     }
     return 0;

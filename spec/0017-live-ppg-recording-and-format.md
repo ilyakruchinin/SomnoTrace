@@ -78,7 +78,7 @@ Live measurements against real hardware (`Oxyfit 0677` FW `1.4.0` and `SHQO2Pro 
 
 `[Gzip Member #1][Gzip Member #2]...[Gzip Member #K]`
 
-Each member holds either one `PPG1` chunk (up to **`750` samples**, ~5 s at 150 Hz) or one `ACC1` chunk (up to **`100` samples**, ~10 s at 10 Hz delivered rate, Gen2 only), uses the standard RFC 1952 10-byte header (`1F 8B 08 00 00 00 00 00 04 FF`), fast raw DEFLATE payload, and standard 8-byte trailer (`CRC-32 LE`, `ISIZE LE`), followed by `fflush()` (and `fsync()` every 2 chunks and on pause/close).
+In SNTv4 streaming mode (`/PPG/YYYYMMDD/raw_ppg_<YYYYMMDDHHMMSS>.snt`, wrapped as `raw_ppg_<id>.snt`), `snt4_writer_write_block()` batches `ppg.raw` blocks (`750` samples) and `imu.acc` blocks (`100` samples, Gen2 only) up to `SNT4_FLUSH_TARGET_BYTES` (`24,576 B`, ~25–30 s per member), flushing each complete RFC 1952 gzip member (10-byte header, fast raw DEFLATE payload, 8-byte trailer) with `fflush()` + `fsync()`, and flushing immediately on pause/close.
 
 ### 5.2 Uncompressed `PPG1` Chunk Layout (Little-Endian)
 
@@ -154,6 +154,7 @@ const raw = new Uint8Array(await new Response(
 
 ## 8. Changelog
 
+- 2026-12-14: Batched SNTv4 `ppg_writer` blocks up to `SNT4_FLUSH_TARGET_BYTES` (24 KB, ~25–30 s per gzip member) to cut member count and SD `fsync()` frequency ~10× while keeping immediate flush on pause/close.
 - 2026-12-14: Removed the manual O2 Ring Recording Mode selector from `portal.html`; mode is now derived automatically from Project S (SomnoClub) configuration (`OX_PROBE_LIVE_PPG` when `ps_enabled && ps_key != ""`, otherwise `OX_PROBE_PERSISTENT`).
 - 2026-12-09: Documented canonical duplicate-flash suppression when ready `live_ppg` recordings cover `>= 80%` (or leave `< 30 s` uncovered), preserving flash downloads after early mid-night Live PPG disconnects.
 - 2026-12-01: Added Gen2 `0x10(0x0D)`/`0x14` 3-axis ACC (`ACC1` chunks), fixed `0x05`/`0x13` offset-2 header layout, added Gen1 `write-no-rsp` + exhaustive ACC absence documentation, and switched `OX_PROBE_LIVE_PPG` to live-only 6-channel `SNTv3` (+ optical IR `PI%`) finalization.

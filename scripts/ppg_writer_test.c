@@ -418,6 +418,65 @@ static void test_interleaved_ppg_acc_and_truncation(void)
     remove(path);
 }
 
+static void test_batched_24kb_gzip_members(void)
+{
+    const char *path = "/tmp/somnotrace_ppg_batch24k.ppg.gz";
+    remove(path);
+
+    ppg_writer_t *w = ppg_writer_create();
+    assert(w != NULL);
+    assert(ppg_writer_open(w, path, false, 0u, 2000u) == 0);
+
+    uint32_t b1[200], b2[200];
+    uint8_t bf[200];
+    int16_t ax[20], ay[20], az[20];
+    int64_t t0 = 1796090000000000LL;
+
+    /* Feed 45 s at 200 Hz (45 * 200 = 9000 samples -> 12 PPG blocks + 5 ACC blocks = 17 blocks).
+     * With 24 KB SNTv4 batching, disk flushes happen only a handful of times instead of 17. */
+    uint32_t flushes = 0;
+    long prev_sz = 0;
+    for (uint32_t sec = 0; sec < 45u; sec++) {
+        for (uint16_t i = 0; i < 200u; i++)
+            synth_sample(sec * 200u + i, &b1[i], &b2[i], &bf[i]);
+        assert(ppg_writer_push_batch(w, t0 + (int64_t)sec * 1000000LL, 1000000u,
+                                     b1, b2, bf, 200u, 0u) == 0);
+        for (uint16_t i = 0; i < 10u; i++)
+            synth_acc(sec * 10u + i, &ax[i], &ay[i], &az[i]);
+        assert(ppg_writer_push_acc(w, t0 + (int64_t)sec * 1000000LL, 1000000u,
+                                   ax, ay, az, 10u, 0u) == 0);
+        FILE *tf = fopen(path, "rb");
+        if (tf) {
+            fseek(tf, 0, SEEK_END);
+            long cur_sz = ftell(tf);
+            fclose(tf);
+            if (cur_sz > prev_sz) {
+                flushes++;
+                prev_sz = cur_sz;
+            }
+        }
+    }
+    assert(ppg_writer_close(w) == 0);
+    ppg_writer_destroy(w);
+
+    FILE *tf = fopen(path, "rb");
+    assert(tf != NULL);
+    fseek(tf, 0, SEEK_END);
+    long final_sz = ftell(tf);
+    fclose(tf);
+    if (final_sz > prev_sz) flushes++;
+    assert(flushes >= 1u && flushes <= 4u);
+
+    int ppg_c = 0, acc_c = 0;
+    uint32_t ppg_s = 0, acc_s = 0;
+    assert(verify_gz_file_ex(path, false, &ppg_c, &ppg_s, &acc_c, &acc_s,
+                             NULL, NULL, NULL) == 0);
+    assert(ppg_s == 9000u);
+    assert(acc_s == 450u);
+    assert(ppg_c == 12);
+    remove(path);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "--emit") == 0) {
@@ -432,6 +491,7 @@ int main(int argc, char **argv)
     test_streaming_resume_gap_and_truncation();
     test_acc_chunk_codec_and_edge_cases();
     test_interleaved_ppg_acc_and_truncation();
+    test_batched_24kb_gzip_members();
     printf("ppg_writer_test: ALL PASSED\n");
     return 0;
 }
