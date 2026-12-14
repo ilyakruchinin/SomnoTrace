@@ -1300,9 +1300,8 @@ cJSON *netprov_build_status_json(void)
         cJSON_AddStringToObject(ox, "error", oximeter_get_error());
         cJSON_AddBoolToObject(ox, "paired", oximeter_is_paired());
         ox_probe_mode_t pm = oximeter_get_probe_mode();
-        const char *pm_str = pm == OX_PROBE_LIVE_PPG ? "live_ppg"
-                             : (pm == OX_PROBE_PERSISTENT ? "persistent" : "legacy");
-        cJSON_AddStringToObject(ox, "probe_mode", pm_str);
+        cJSON_AddStringToObject(ox, "probe_mode",
+                                pm == OX_PROBE_LIVE_PPG ? "live_ppg" : "persistent");
         if (oximeter_is_paired()) {
             cJSON *oinfo = oximeter_get_paired_info();
             if (oinfo) {
@@ -1712,22 +1711,6 @@ static esp_err_t ox_forget_handler(httpd_req_t *req)
     oximeter_forget();
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, "{\"ok\":true}");
-    return ESP_OK;
-}
-
-static esp_err_t ox_probe_mode_handler(httpd_req_t *req)
-{
-    /* Legacy endpoint kept for cached browser tabs: recording mode is now
-     * automatically derived from Project S configuration rather than a
-     * manual UI selector. */
-    char body[64];
-    if (req->content_len > 0)
-        (void)recv_body(req, body, sizeof(body));
-    ox_probe_mode_t pm = oximeter_sync_probe_mode();
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, pm == OX_PROBE_LIVE_PPG
-                       ? "{\"ok\":true,\"probe_mode\":\"live_ppg\"}"
-                       : "{\"ok\":true,\"probe_mode\":\"persistent\"}");
     return ESP_OK;
 }
 
@@ -3865,11 +3848,9 @@ static esp_err_t start_webserver(void)
     httpd_uri_t ox_scan = { .uri = "/api/ox/scan", .method = HTTP_GET, .handler = ox_scan_handler };
     httpd_uri_t ox_pair = { .uri = "/api/ox/pair", .method = HTTP_POST, .handler = ox_pair_handler };
     httpd_uri_t ox_forget = { .uri = "/api/ox/forget", .method = HTTP_POST, .handler = ox_forget_handler };
-    httpd_uri_t ox_pm = { .uri = "/api/ox/probe-mode", .method = HTTP_POST, .handler = ox_probe_mode_handler };
     reg_uri(s_httpd, &ox_scan);
     reg_uri(s_httpd, &ox_pair);
     reg_uri(s_httpd, &ox_forget);
-    reg_uri(s_httpd, &ox_pm);
 
     /* EZShare-compatible file server endpoints */
     httpd_uri_t dir_hdl = { .uri = "/dir", .method = HTTP_GET, .handler = dir_get_handler };

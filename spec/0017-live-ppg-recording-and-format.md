@@ -14,7 +14,7 @@ When **Project S (SomnoClub)** is enabled and configured (`ps_enabled && ps_key 
 
 - Capture full lossless ~18–22-bit dual-wavelength (IR + Red) optical waveforms (and 3-axis motion on Gen2) for beat-by-beat perfusion index (PI%), pulse wave amplitude (PWA) drops, RERA/arousal features, and ML sleep/arousal models without the amplitude scaling/clipping of the 8-bit display wave.
 - Shrink overnight storage from ~160–230 MB CSV to **~10–14 MB `.ppg.gz`** (an ~16–19× reduction) with fast on-device compression inside PSRAM.
-- Eliminate post-session ring memory dependence (`Gen1` 4 h cap / memoryless rings) by building `Format A source.bin` + 6-channel `SNTv3` (`vitals.snt` + `PI%`) directly from live streams when the ring is removed.
+- Eliminate post-session ring memory dependence (`Gen1` 4 h cap / memoryless rings) by building `Format A source.bin` + 6-channel `SNTv4` (`vitals.snt` + `PI%`) directly from live streams when the ring is removed.
 - Stay resilient to toilet breaks (off-finger / BLE disconnect + resume into the same file) and sudden power loss (each chunk is an independent RFC 1952 gzip member).
 - Keep the binary layout simple enough to decode directly in browser JavaScript via `DecompressionStream('gzip')` or Python (`scripts/ppg_decoder.py`).
 
@@ -67,8 +67,8 @@ Live measurements against real hardware (`Oxyfit 0677` FW `1.4.0` and `SHQO2Pro 
 - **Live-only sleep end (`OX_PROBE_LIVE_PPG`):** When off-finger is confirmed:
   1. SomnoTrace stops `0x10(0x00)` (if streaming), flushes/closes `.ppg.gz` & `metrics_*.csv`, and **disconnects immediately without downloading ring memory files** (`Format A` or `VLD3`).
   2. `oximetry_canonical_convert_live_metrics()` converts `metrics_*.csv` into canonical Format A `source.bin` + **6-channel `SNTv4` `vitals.snt`** (`spo2`, `pulse_rate`, `motion`, `sample_status`, `source_status`, `pi_pct` scale `0.01`, unit `%`, populated directly from `pi_raw * 10`), sets `source_kind: "live_ppg"` in `recording.json`, and queues `somno_ml` + SleepHQ/SMB/Project S uploads. *(On SD card, files remain `data/vitals.snt` and `raw_ppg_<id>.snt` for local backwards compatibility; Project S upload renames them in transit to `<recording_id>_vitals.snt` and `<recording_id>_raw_ppg.snt` per `0018-upload-projects.md`.)*
-  3. An active marker (`.active.json` / `.active_legacy.json`) recovers orphaned sessions into 6-channel `SNTv3` after an unexpected reboot.
-- Standard `OX_PROBE_PERSISTENT` and `OX_PROBE_LEGACY` modes remain 100% unchanged (downloading stored ring files into 5-channel `SNTv3`).
+  3. An active marker (`.active.json` / `.active_legacy.json`) recovers orphaned sessions into 6-channel `SNTv4` after an unexpected reboot.
+- Standard `OX_PROBE_PERSISTENT` mode remains 100% unchanged (downloading stored ring files into canonical `vitals.snt`).
 
 ## 5. `.ppg.gz` Binary Format Specification (`PPG1` & `ACC1`)
 
@@ -141,9 +141,9 @@ const raw = new Uint8Array(await new Response(
 
 ## 6. Acceptance Criteria
 
-- [x] `OX_PROBE_LIVE_PPG` is automatically selected whenever Project S (SomnoClub) upload is enabled and configured (`ps_enabled && ps_key != ""`), and `OX_PROBE_PERSISTENT` (download after sleep) is automatically selected otherwise; the manual Recording Mode selector is removed from `portal.html` and `/api/ox/probe-mode` ignores client-supplied overrides.
+- [x] `OX_PROBE_LIVE_PPG` is automatically selected whenever Project S (SomnoClub) upload is enabled and configured (`ps_enabled && ps_key != ""`), and `OX_PROBE_PERSISTENT` (download after sleep) is automatically selected otherwise; the manual Recording Mode selector and `/api/ox/probe-mode` endpoint have been removed.
 - [x] Gen2 enables `0x10(0x0D)` auto-push (`0x11` vitals + `0x13` 150 Hz PPG + `0x14` 3-axis ACC) with automatic fallback to `0x04` + burst-drained `0x05`; Gen1 uses `write-without-response` when advertised and burst-drains `0x1C(0x00)`.
-- [x] `OX_PROBE_LIVE_PPG` skips post-session ring file downloads, disconnects immediately on confirmed off-finger, and emits 6-channel `SNTv3`/`SNTv4` (`vitals.snt` + `perfusion_index`).
+- [x] `OX_PROBE_LIVE_PPG` skips post-session ring file downloads, disconnects immediately on confirmed off-finger, and emits 6-channel `SNTv4` (`vitals.snt` + `perfusion_index`).
 - [x] Duplicate flash downloads already covered `>= 80%` (or `< 30 s` uncovered) by a ready `live_ppg` recording are skipped in `oximetry_canonical.c`, while longer flash downloads following an early Live PPG BLE disconnect are preserved.
 - [x] Torn-tail `.ppg.gz` truncation preserves all prior `PPG1`/`ACC1` gzip members, and pause/resume appends cleanly with `PPG_FLAG_DISCONTINUITY`.
 - [x] Sample Python decoder (`scripts/ppg_decoder.py`) and host tests (`ppg_writer_test.c`, `ppg_contract_test.py`) pass for both `PPG1` and `ACC1`.

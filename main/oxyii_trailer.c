@@ -225,14 +225,6 @@ void oxyii_trailer_build_with_stats(uint8_t trailer[OXYII_TRAILER_BYTES],
     }
 }
 
-void oxyii_trailer_build(uint8_t trailer[OXYII_TRAILER_BYTES],
-                         uint32_t start_wall_s,
-                         uint32_t sample_count,
-                         uint8_t interval_s)
-{
-    oxyii_trailer_build_with_stats(trailer, start_wall_s, sample_count, interval_s, NULL);
-}
-
 bool oxyii_trailer_parse(const uint8_t *trailer, size_t len, oxyii_trailer_t *out)
 {
     if (!trailer || !out || len < OXYII_TRAILER_BYTES) return false;

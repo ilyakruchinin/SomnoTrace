@@ -1197,7 +1197,6 @@ static esp_err_t do_erase_nvs(void *arg)
     nvs_erase_key(h, "ble_name");
     nvs_erase_key(h, "last_addr");
     nvs_erase_key(h, "driver");
-    nvs_erase_key(h, "probe_mode");
     e = nvs_commit(h);
     nvs_close(h);
     return e;
@@ -1581,7 +1580,7 @@ static bool legacy_live_finalize_fallback(const legacy_live_rec_t *rec)
     if (oximetry_canonical_convert_live_metrics(s_serial, rec->recording_id,
                                                 rec->metrics_path,
                                                 rec->start_utc_ms) == ESP_OK) {
-        ESP_LOGI(TAG, "live PPG fallback converted %lu samples to SNTv3 (%s)",
+        ESP_LOGI(TAG, "live PPG fallback converted %lu samples to SNTv4 (%s)",
                  (unsigned long)rec->metrics_rows, rec->recording_id);
         upload_sched_request_scan();
         return true;
@@ -1960,7 +1959,6 @@ static int legacy_drain_rt_ppg(legacy_live_rec_t *rec, TickType_t metrics_deadli
 /* ── Background watch task ─────────────────────────────────────────── */
 #define OX_END_WINDOW_MS          130000
 #define LEGACY_PERSISTENT_POLL_MS 10000
-#define LEGACY_WORN_PROBE_MS      30000
 
 static bool legacy_wait_connected(int total_ms)
 {
@@ -2287,7 +2285,7 @@ static void pull_task(void *arg)
                 continue;
             }
             /* Live PPG mode is live-only: skip post-session VLD3 pulls,
-             * disconnect immediately, and publish 6-ch SNTv3 (with PI%). */
+             * disconnect immediately, and publish 6-ch SNTv4 (with PI%). */
             do_disconnect();
             if (s_live_rec.metrics_rows > 0) {
                 if (legacy_live_finalize_fallback(&s_live_rec)) {
@@ -2306,76 +2304,57 @@ static void pull_task(void *arg)
         }
         bool was_worn = false;
         bool off_confirmed = false;
-        if (s_probe_mode == OX_PROBE_PERSISTENT) {
-            int consec_err = 0;
-            bool link_lost = false;
-            while (s_paired && s_probe_mode == OX_PROBE_PERSISTENT &&
-                   s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
-                uint8_t spo2 = 0, bat = 0, motion = 0, pi_raw = 0, st_b = 0;
-                uint16_t hr = 0;
-                int pstat = legacy_poll_rt_param(&spo2, &hr, &bat, &motion, &pi_raw, &st_b);
-                if (pstat == 1) {
-                    off_confirmed = true;
-                    break;
-                }
-                if (pstat == 0) {
-                    consec_err = 0;
-                    was_worn = true;
-                    s_synced_this_idle = false;
-                    set_state(OX_STATUS_MONITORING);
-                    for (int w = 0;
-                         w < LEGACY_PERSISTENT_POLL_MS && s_paired &&
-                         s_probe_mode == OX_PROBE_PERSISTENT &&
-                         s_conn_handle != BLE_HS_CONN_HANDLE_NONE;
-                         w += 500) {
-                        vTaskDelay(pdMS_TO_TICKS(500));
-                    }
-                    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
-                        ESP_LOGI(TAG, "watch: persistent connection dropped — will reconnect");
-                        link_lost = true;
-                        break;
-                    }
-                    continue;
-                }
-                if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
-                    link_lost = true;
-                    break;
-                }
-                if (!was_worn) {
-                    /* Ring may not support CMD_RT_PARAM (0x17); fail-open to file pull. */
-                    ESP_LOGI(TAG, "watch: CMD_RT_PARAM (0x17) unavailable — proceeding to file pull");
-                    break;
-                }
-                if (++consec_err >= 3) {
-                    ESP_LOGW(TAG, "watch: 0x17 error x3 while worn — dropping connection");
-                    link_lost = true;
-                    break;
-                }
-                vTaskDelay(pdMS_TO_TICKS(500));
-            }
-            if (link_lost || !s_paired || s_probe_mode != OX_PROBE_PERSISTENT) {
-                do_disconnect();
-                set_state(OX_STATUS_PAIRED);
-                xSemaphoreGive(s_ops_mtx);
-                continue;
-            }
-        } else {
+        int consec_err = 0;
+        bool link_lost = false;
+        while (s_paired && s_probe_mode == OX_PROBE_PERSISTENT &&
+               s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
             uint8_t spo2 = 0, bat = 0, motion = 0, pi_raw = 0, st_b = 0;
             uint16_t hr = 0;
             int pstat = legacy_poll_rt_param(&spo2, &hr, &bat, &motion, &pi_raw, &st_b);
-            if (pstat == 0) {
-                s_synced_this_idle = false;
-                ESP_LOGI(TAG, "watch: ring worn (0x17) — disconnect, retry in %ds",
-                         LEGACY_WORN_PROBE_MS / 1000);
-                do_disconnect();
-                set_state(OX_STATUS_PAIRED);
-                xSemaphoreGive(s_ops_mtx);
-                vTaskDelay(pdMS_TO_TICKS(LEGACY_WORN_PROBE_MS));
-                continue;
-            }
             if (pstat == 1) {
                 off_confirmed = true;
+                break;
             }
+            if (pstat == 0) {
+                consec_err = 0;
+                was_worn = true;
+                s_synced_this_idle = false;
+                set_state(OX_STATUS_MONITORING);
+                for (int w = 0;
+                     w < LEGACY_PERSISTENT_POLL_MS && s_paired &&
+                     s_probe_mode == OX_PROBE_PERSISTENT &&
+                     s_conn_handle != BLE_HS_CONN_HANDLE_NONE;
+                     w += 500) {
+                    vTaskDelay(pdMS_TO_TICKS(500));
+                }
+                if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+                    ESP_LOGI(TAG, "watch: persistent connection dropped — will reconnect");
+                    link_lost = true;
+                    break;
+                }
+                continue;
+            }
+            if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+                link_lost = true;
+                break;
+            }
+            if (!was_worn) {
+                /* Ring may not support CMD_RT_PARAM (0x17); fail-open to file pull. */
+                ESP_LOGI(TAG, "watch: CMD_RT_PARAM (0x17) unavailable — proceeding to file pull");
+                break;
+            }
+            if (++consec_err >= 3) {
+                ESP_LOGW(TAG, "watch: 0x17 error x3 while worn — dropping connection");
+                link_lost = true;
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
+        if (link_lost || !s_paired || s_probe_mode != OX_PROBE_PERSISTENT) {
+            do_disconnect();
+            set_state(OX_STATUS_PAIRED);
+            xSemaphoreGive(s_ops_mtx);
+            continue;
         }
 
         if (s_synced_this_idle && !was_worn && off_confirmed) {
@@ -2617,14 +2596,13 @@ static ox_probe_mode_t legacy_get_probe_mode(void)
 
 static esp_err_t legacy_set_probe_mode(ox_probe_mode_t mode)
 {
-    if (mode != OX_PROBE_LEGACY && mode != OX_PROBE_PERSISTENT && mode != OX_PROBE_LIVE_PPG)
+    if (mode != OX_PROBE_PERSISTENT && mode != OX_PROBE_LIVE_PPG)
         return ESP_ERR_INVALID_ARG;
     if (mode == s_probe_mode)
         return ESP_OK;
     s_probe_mode = mode;
     ESP_LOGI(TAG, "probe mode set to %s",
-             mode == OX_PROBE_LIVE_PPG ? "live_ppg"
-             : (mode == OX_PROBE_PERSISTENT ? "persistent" : "legacy"));
+             mode == OX_PROBE_LIVE_PPG ? "live_ppg" : "persistent");
     return ESP_OK;
 }
 

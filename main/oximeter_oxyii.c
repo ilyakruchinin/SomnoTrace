@@ -303,7 +303,6 @@ static volatile ox_probe_mode_t s_probe_mode = OX_PROBE_PERSISTENT;
  * Continued advertising after pull+130s triggers a wear-state check; it is
  * not by itself evidence that the ring is being worn. */
 #define OX_END_WINDOW_MS  130000
-#define OX_WORN_PROBE_MS  30000  /* LIVE_B interval while worn in LEGACY mode */
 #define OX_F1_MAX_RETRIES 3      /* give up on F1 after N consecutive timeouts */
 
 /* Some rings (seen on SHQO2Pro fw 2D010003) ignore F1 for the whole END
@@ -1487,7 +1486,6 @@ static esp_err_t do_erase_nvs(void *arg)
     nvs_erase_key(h, "ble_name");
     nvs_erase_key(h, "last_addr");
     nvs_erase_key(h, "driver");
-    nvs_erase_key(h, "probe_mode");
     e = nvs_commit(h);
     nvs_close(h);
     return e;
@@ -2520,11 +2518,9 @@ static bool oxyii_try_off_finger_pull(const char *cand_addr, bool *pulled_any,
 /* Off-finger pull tail for OX_PROBE_PERSISTENT (OX_PROBE_LIVE_PPG finalizes live-only). */
 static void oxyii_handle_off_finger_sync(const char *cand_addr,
                                          const ble_addr_t *target,
-                                         bool session_already_open,
-                                         const oxyii_live_rec_t *live_rec,
                                          bool was_worn)
 {
-    if (s_synced_this_idle && !was_worn && (!live_rec || live_rec->metrics_rows == 0)) {
+    if (s_synced_this_idle && !was_worn) {
         ESP_LOGI(TAG, "watch: ring off-finger / charging (already synced) — standby");
         do_disconnect();
         s_presence_served = true;
@@ -2533,7 +2529,7 @@ static void oxyii_handle_off_finger_sync(const char *cand_addr,
     }
 
     ESP_LOGI(TAG, "watch: off-finger detected — upgrading to full session");
-    if (!session_already_open && s_negotiated_mtu <= 23) {
+    if (s_negotiated_mtu <= 23) {
         clear_op_sem();
         ble_gattc_exchange_mtu(s_conn_handle, on_mtu, NULL);
         wait_op(2000);
@@ -2542,7 +2538,7 @@ static void oxyii_handle_off_finger_sync(const char *cand_addr,
     bool pulled_any = false;
     bool pull_ok = false;
     bool reworn = false;
-    if (session_already_open || oxyii_session_open() == ESP_OK) {
+    if (oxyii_session_open() == ESP_OK) {
         pull_ok = oxyii_try_off_finger_pull(cand_addr, &pulled_any, was_worn, &reworn);
     } else {
         ESP_LOGW(TAG, "watch: session open failed after off-finger");
@@ -2564,13 +2560,6 @@ static void oxyii_handle_off_finger_sync(const char *cand_addr,
     if (reworn) {
         s_synced_this_idle = false;
         return;
-    }
-
-    /* If live PPG mode recorded >=10s of vitals and no ring file was pulled
-     * (e.g. short session or ring didn't flush), synthesize SNTv3 from metrics CSV. */
-    if (!pulled_any && live_rec_finalize_fallback(live_rec)) {
-        pulled_any = true;
-        pull_ok = true;
     }
 
     if (pull_ok) {
@@ -2705,51 +2694,51 @@ static void pull_task(void *arg)
             s_connect_fail_count = 0;
         }
 
-        if (s_probe_mode == OX_PROBE_PERSISTENT || s_probe_mode == OX_PROBE_LIVE_PPG) {
-            /* ── Persistent / Live PPG mode ────────────────────────────
-             * Hold one GATT connection while worn. Persistent mode polls
-             * LIVE_B every 30 s; Live PPG mode opens a session, polls
-             * LIVE_B (0x04) + RT_PPG (0x05) at 1 Hz into /PPG/, and
-             * upgrades/finalizes on off-finger. */
-            set_state(OX_STATUS_CONNECTING);
+        /* ── Persistent / Live PPG mode ────────────────────────────────
+         * Hold one GATT connection while worn.  Persistent mode polls LIVE_B
+         * (0x04) every 30 s and downloads stored ring files on off-finger;
+         * Live PPG mode opens a session, captures 0x10(0x0D) auto-stream
+         * (or 0x04/0x05 polled fallback) into /PPG/, and finalizes live-only
+         * into SNTv4 on off-finger. */
+        set_state(OX_STATUS_CONNECTING);
 
-            if (do_connect_and_discover(&s_scan[idx].addr, false) != ESP_OK) {
-                ESP_LOGW(TAG, "watch: connect failed: %s", s_error);
-                do_disconnect();
-                if (++s_connect_fail_count >= OX_CONNECT_MAX_RETRIES) {
-                    if (s_probe_mode == OX_PROBE_LIVE_PPG && s_live_rec.resumable) {
-                        ESP_LOGW(TAG, "live PPG: connect failed %d times while resuming — continuing retries",
-                                 s_connect_fail_count);
-                    } else {
-                        ESP_LOGW(TAG, "connect failed %d times — curfew %ds (let ring reset)",
-                                 s_connect_fail_count, OX_END_WINDOW_MS / 1000);
-                        s_presence_served = true;
-                        s_served_at = xTaskGetTickCount();
-                    }
-                    s_connect_fail_count = 0;
+        if (do_connect_and_discover(&s_scan[idx].addr, false) != ESP_OK) {
+            ESP_LOGW(TAG, "watch: connect failed: %s", s_error);
+            do_disconnect();
+            if (++s_connect_fail_count >= OX_CONNECT_MAX_RETRIES) {
+                if (s_probe_mode == OX_PROBE_LIVE_PPG && s_live_rec.resumable) {
+                    ESP_LOGW(TAG, "live PPG: connect failed %d times while resuming — continuing retries",
+                             s_connect_fail_count);
+                } else {
+                    ESP_LOGW(TAG, "connect failed %d times — curfew %ds (let ring reset)",
+                             s_connect_fail_count, OX_END_WINDOW_MS / 1000);
+                    s_presence_served = true;
+                    s_served_at = xTaskGetTickCount();
                 }
-                set_state(OX_STATUS_PAIRED);
-                xSemaphoreGive(s_ops_mtx);
-                continue;
+                s_connect_fail_count = 0;
             }
-            s_connect_fail_count = 0;
+            set_state(OX_STATUS_PAIRED);
+            xSemaphoreGive(s_ops_mtx);
+            continue;
+        }
+        s_connect_fail_count = 0;
 
-            bool session_opened = false;
-            bool auto_seen = false;
-            bool auto_rearmed = false;
-            TickType_t auto_start_tick = 0;
-            TickType_t auto_last_tick = 0;
-            TickType_t off_since_tick = 0;
-            bool was_worn = false;
-            bool pulled = false;
-            int consec_err = 0;
-            while (s_paired && (s_probe_mode == OX_PROBE_PERSISTENT || s_probe_mode == OX_PROBE_LIVE_PPG) && !pulled) {
-                bool mode_live = (s_probe_mode == OX_PROBE_LIVE_PPG);
-                if (!mode_live && s_live_rec.active) {
-                    oxyii_stop_auto_stream();
-                    live_rec_pause(&s_live_rec);
-                    break;
-                }
+        bool session_opened = false;
+        bool auto_seen = false;
+        bool auto_rearmed = false;
+        TickType_t auto_start_tick = 0;
+        TickType_t auto_last_tick = 0;
+        TickType_t off_since_tick = 0;
+        bool was_worn = false;
+        bool pulled = false;
+        int consec_err = 0;
+        while (s_paired && !pulled) {
+            bool mode_live = (s_probe_mode == OX_PROBE_LIVE_PPG);
+            if (!mode_live && (s_live_rec.active || session_opened)) {
+                oxyii_stop_auto_stream();
+                live_rec_pause(&s_live_rec);
+                break;
+            }
                 if (mode_live && !session_opened) {
                     clear_op_sem();
                     ble_gattc_exchange_mtu(s_conn_handle, on_mtu, NULL);
@@ -2908,8 +2897,7 @@ static void pull_task(void *arg)
                         pulled = true;
                         break;
                     }
-                    oxyii_handle_off_finger_sync(cand_addr, &s_scan[idx].addr,
-                                                 session_opened, NULL, was_worn);
+                    oxyii_handle_off_finger_sync(cand_addr, &s_scan[idx].addr, was_worn);
                     pulled = true;
                     break;
                 } else if (off == 0 || off == -2) {
@@ -2957,140 +2945,18 @@ static void pull_task(void *arg)
                 }
             }
 
-            if (!pulled) {
-                /* Pause (flush+fsync+close) without discarding s_live_rec.resumable,
-                 * so a toilet break or BLE drop seamlessly appends to the same night's CSVs.
-                 * If unpairing requested this exit, discard the live session too. */
-                oxyii_stop_auto_stream();
-                if (!s_paired)
-                    live_rec_reset(&s_live_rec);
-                else
-                    live_rec_pause(&s_live_rec);
-                do_disconnect();
-            }
-            set_state(OX_STATUS_PAIRED);
-            xSemaphoreGive(s_ops_mtx);
-            continue;
-        }
-
-        /* ── Legacy mode (reconnect + full handshake each cycle) ─────── */
-        set_state(OX_STATUS_CONNECTING);
-
-        if (do_connect_and_discover(&s_scan[idx].addr, true) != ESP_OK) {
-            ESP_LOGW(TAG, "watch: connect failed: %s", s_error);
+        if (!pulled) {
+            /* Pause (flush+fsync+close) without discarding s_live_rec.resumable,
+             * so a toilet break or BLE drop seamlessly appends to the same night's CSVs.
+             * If unpairing requested this exit, discard the live session too. */
+            oxyii_stop_auto_stream();
+            if (!s_paired)
+                live_rec_reset(&s_live_rec);
+            else
+                live_rec_pause(&s_live_rec);
             do_disconnect();
-            if (++s_connect_fail_count >= OX_CONNECT_MAX_RETRIES) {
-                ESP_LOGW(TAG, "connect failed %d times — curfew %ds (let ring reset)",
-                         s_connect_fail_count, OX_END_WINDOW_MS / 1000);
-                s_presence_served = true;
-                s_served_at = xTaskGetTickCount();
-                s_connect_fail_count = 0;
-            }
-            set_state(OX_STATUS_PAIRED);
-            xSemaphoreGive(s_ops_mtx);
-            continue;
-        }
-        s_connect_fail_count = 0;
-
-        /* Probe only: AUTH+SETUP. Never F4 while we may still be recording. */
-        if (oxyii_session_open() != ESP_OK) {
-            ESP_LOGW(TAG, "watch: session open failed");
-            do_disconnect();
-            set_state(OX_STATUS_PAIRED);
-            xSemaphoreGive(s_ops_mtx);
-            continue;
-        }
-
-        char serial[32] = {0}, firmware[16] = {0};
-        esp_err_t info_rc = oxyii_get_info(serial, sizeof(serial), firmware, sizeof(firmware));
-        if (info_rc != ESP_OK) {
-            ESP_LOGW(TAG, "watch: get_info failed (%s, conn=%d)",
-                     esp_err_to_name(info_rc),
-                     s_conn_handle == BLE_HS_CONN_HANDLE_NONE ? -1 : (int)s_conn_handle);
-            do_disconnect();
-            set_state(OX_STATUS_PAIRED);
-            xSemaphoreGive(s_ops_mtx);
-            continue;
-        }
-        if (serial[0] == '\0' || strcmp(serial, s_serial) != 0) {
-            ESP_LOGW(TAG, "watch: serial mismatch (got '%s', want '%s')",
-                     serial, s_serial);
-            do_disconnect();
-            set_state(OX_STATUS_PAIRED);
-            xSemaphoreGive(s_ops_mtx);
-            continue;
-        }
-        strlcpy(s_paired_addr, cand_addr, sizeof(s_paired_addr));
-
-        /* Pull only in the documented no-contact END window
-         * (LIVE_B [5] == 0x00). On-finger / unknown / F1-wedge: drop
-         * the link immediately so the ring can keep recording or
-         * finish countdown and sleep. Do not mark served. */
-        int off = oxyii_off_finger();
-        if (off != 1) {
-            s_synced_this_idle = false;
-            ESP_LOGI(TAG, "watch: not off-finger (live_b=%d) — disconnect, retry in %ds",
-                     off, OX_WORN_PROBE_MS / 1000);
-            do_disconnect();
-            set_state(OX_STATUS_PAIRED);
-            xSemaphoreGive(s_ops_mtx);
-            vTaskDelay(pdMS_TO_TICKS(OX_WORN_PROBE_MS));
-            continue;
-        }
-
-        if (s_synced_this_idle) {
-            ESP_LOGI(TAG, "watch: ring off-finger / charging (already synced) — standby");
-            do_disconnect();
-            s_presence_served = true;
-            s_served_at = xTaskGetTickCount();
-            set_state(OX_STATUS_PAIRED);
-            xSemaphoreGive(s_ops_mtx);
-            continue;
-        }
-
-        if (oxyii_prepare_files() != ESP_OK) {
-            ESP_LOGW(TAG, "watch: file prep failed");
-            do_disconnect();
-            set_state(OX_STATUS_PAIRED);
-            xSemaphoreGive(s_ops_mtx);
-            continue;
-        }
-
-        bool pulled_any = false;
-        bool reworn = false;
-        bool pull_ok = oxyii_finalize_pull_loop(&pulled_any, false, &reworn);
-        do_disconnect();
-        if (reworn) {
-            s_synced_this_idle = false;
-            set_state(OX_STATUS_PAIRED);
-            xSemaphoreGive(s_ops_mtx);
-            continue;
-        }
-        if (pull_ok) {
-            s_presence_served = true;
-            s_synced_this_idle = true;
-            s_served_at = xTaskGetTickCount();
-            s_pull_fail_count = 0;
-            ESP_LOGI(TAG, "sync window served — no reconnect; ring powers off on its own");
-        } else if (!s_presence_served) {
-            /* Pull failed.  Retry quickly while the ring is still
-             * advertising.  After OX_PULL_MAX_FAST_RETRIES, apply
-             * the curfew so the ring can power off and conserve
-             * battery between advertising cycles. */
-            if (++s_pull_fail_count < OX_PULL_MAX_FAST_RETRIES) {
-                if (s_pull_fail_count > 0) {
-                    ESP_LOGW(TAG, "sync incomplete — fast retry %d/%d (ring still advertising)",
-                             s_pull_fail_count, OX_PULL_MAX_FAST_RETRIES);
-                }
-            } else {
-                s_presence_served = true;
-                s_served_at = xTaskGetTickCount();
-                ESP_LOGW(TAG, "sync incomplete after %d retries — curfew %ds (let ring rest)",
-                         s_pull_fail_count, OX_END_WINDOW_MS / 1000);
-            }
         }
         set_state(OX_STATUS_PAIRED);
-
         xSemaphoreGive(s_ops_mtx);
     }
 }
@@ -3295,14 +3161,13 @@ static ox_probe_mode_t oxyii_get_probe_mode(void)
 
 static esp_err_t oxyii_set_probe_mode(ox_probe_mode_t mode)
 {
-    if (mode != OX_PROBE_LEGACY && mode != OX_PROBE_PERSISTENT && mode != OX_PROBE_LIVE_PPG)
+    if (mode != OX_PROBE_PERSISTENT && mode != OX_PROBE_LIVE_PPG)
         return ESP_ERR_INVALID_ARG;
     if (mode == s_probe_mode)
         return ESP_OK;
     s_probe_mode = mode;
-    const char *label = mode == OX_PROBE_LIVE_PPG ? "live_ppg"
-                        : (mode == OX_PROBE_PERSISTENT ? "persistent" : "legacy");
-    ESP_LOGI(TAG, "probe mode set to %s", label);
+    ESP_LOGI(TAG, "probe mode set to %s",
+             mode == OX_PROBE_LIVE_PPG ? "live_ppg" : "persistent");
     return ESP_OK;
 }
 

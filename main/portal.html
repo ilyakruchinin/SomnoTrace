@@ -926,7 +926,7 @@ Project S Upload <span class="badge badge-orange" style="margin-top:0;margin-lef
 <label for="ps-enabled">Enable Project S Upload</label>
 <label class="toggle"><input type="checkbox" id="ps-enabled" checked onchange="markDirty(this);toggleCardDisabled('ps-card','ps-enabled')"><span class="toggle-slider"></span></label>
 </div>
-<p class="card-desc">Automatically upload CPAP (SNTv2) sessions and Live PPG recordings (invite-only closed beta). When enabled with a key, a paired O2 Ring automatically records Live PPG; otherwise it uses standard download-after-sleep mode.</p>
+<p class="card-desc">Automatically upload CPAP (SNTv4) sessions and Live PPG recordings (invite-only closed beta). When enabled with a key, a paired O2 Ring automatically records Live PPG; otherwise it uses standard download-after-sleep mode.</p>
 <div class="form-group">
 <label class="pw-label"><span>Project S Key</span><button type="button" id="ps-key-clear" class="pw-clear-btn" style="display:none" onclick="clearStoredPw('ps-key')">Clear</button></label>
 <div class="pw-wrap">
@@ -943,7 +943,7 @@ Project S Upload <span class="badge badge-orange" style="margin-top:0;margin-lef
 </div>
 <div style="margin-top:14px;padding:10px 14px;border-radius:8px;background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.35);font-size:.8rem;line-height:1.5;color:var(--text-muted)">
 <div style="margin-bottom:6px"><span style="font-weight:600;color:var(--warning,#fbbf24)">Closed Beta — invite only.</span> Project S is currently limited to invited beta testers; public sign-ups are not open yet.</div>
-<div>If you have a beta invite, paste your <code>ps1_…</code> setup key above. Live PPG recordings and SNTv2 CPAP streams are uploaded automatically to Project S; other upload destinations continue to receive standard 1 Hz oximetry files.</div>
+<div>If you have a beta invite, paste your <code>ps1_…</code> setup key above. Live PPG recordings and SNTv4 CPAP streams are uploaded automatically to Project S; other upload destinations continue to receive standard 1 Hz oximetry files.</div>
 </div>
 </div>
 <div class="card sta-only" id="partner-links-card" style="grid-column:1/-1">

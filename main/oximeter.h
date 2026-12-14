@@ -56,20 +56,16 @@ typedef enum {
  * from Project S (SomnoClub) configuration: OX_PROBE_LIVE_PPG when Project S
  * is enabled and has a key configured, and OX_PROBE_PERSISTENT otherwise.
  *
- * OX_PROBE_LEGACY:     Reconnect + full AUTH/SETUP/GET_INFO handshake every
- *                      ~60 s.  Most intrusive; suspected to cause HR artifacts
- *                      on some ring firmware revisions.
  * OX_PROBE_PERSISTENT: Hold one GATT connection, poll unauthenticated LIVE_B
  *                      (cmd=0x04) every 30 s.  AUTH/SETUP/GET_INFO and file
  *                      transfer are deferred until off-finger is detected.
  *                      Standard mode when Project S is inactive.
- * OX_PROBE_LIVE_PPG:   Gen1 (Legacy 0x17 + 0x1C) and Gen2 (OxyII 0x04 + 0x05).
- *                      Hold one GATT connection while worn, burst-drain 150 Hz
- *                      dual-wavelength raw PPG into chunked .ppg.gz + 1 Hz
- *                      metrics CSV under /PPG/, and finalize SNTv3 + uploads
- *                      live-only on off-finger. */
+ * OX_PROBE_LIVE_PPG:   Gen1 (Legacy 0x17 + 0x1C) and Gen2 (OxyII 0x10 auto-push
+ *                      with 0x04 + 0x05 polled fallback).  Hold one GATT
+ *                      connection while worn, archive 150 Hz dual-wavelength raw
+ *                      PPG into chunked .ppg.gz + 1 Hz metrics CSV under /PPG/,
+ *                      and finalize SNTv4 + uploads live-only on off-finger. */
 typedef enum {
-    OX_PROBE_LEGACY     = 0,
     OX_PROBE_PERSISTENT = 1,
     OX_PROBE_LIVE_PPG   = 2,
 } ox_probe_mode_t;
@@ -115,11 +111,9 @@ cJSON *oximeter_get_paired_info(void);
  * Returns OX_DRIVER_OXYII if not paired (default). */
 ox_driver_t oximeter_get_driver(void);
 
-/* Get/set the probe mode (see ox_probe_mode_t).
- * The watch task picks up the new mode on its next iteration.  Runtime mode
- * is derived from Project S configuration via oximeter_sync_probe_mode(). */
+/* Get the current probe mode (see ox_probe_mode_t).  Runtime mode is derived
+ * from Project S configuration via oximeter_sync_probe_mode(). */
 ox_probe_mode_t oximeter_get_probe_mode(void);
-esp_err_t oximeter_set_probe_mode(ox_probe_mode_t mode);
 
 /* Re-derive and apply the oximeter probe mode from the saved uploader
  * configuration: OX_PROBE_LIVE_PPG when Project S (SomnoClub) is enabled

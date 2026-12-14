@@ -114,12 +114,8 @@ void oxyii_stats_feed(oxyii_stats_acc_t *acc, uint8_t spo2, uint8_t hr, uint8_t 
 void oxyii_stats_finish(oxyii_stats_acc_t *acc, oxyii_trailer_stats_t *out);
 
 /* Build a 48-byte Format-A trailer with finalisation magic, local wall-clock
- * start timestamp (seconds), sample count, interval, and trailing type marker. */
-void oxyii_trailer_build(uint8_t trailer[OXYII_TRAILER_BYTES],
-                         uint32_t start_wall_s,
-                         uint32_t sample_count,
-                         uint8_t interval_s);
-
+ * start timestamp (seconds), sample count, interval, optional summary stats
+ * (`stats` may be NULL), and trailing type marker. */
 void oxyii_trailer_build_with_stats(uint8_t trailer[OXYII_TRAILER_BYTES],
                                     uint32_t start_wall_s,
                                     uint32_t sample_count,
