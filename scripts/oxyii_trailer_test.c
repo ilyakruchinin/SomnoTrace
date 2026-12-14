@@ -257,6 +257,51 @@ static void test_stats_clean_night_and_all_invalid(void)
           "all-invalid checksum includes hdr10 and all body bytes");
 }
 
+static void test_spo2_warmup_window_filter(void)
+{
+    uint8_t buf[105];
+
+    /* 1. Classic finger-on ramp: 83 -> 95 over 14s then settled at 97 */
+    memset(buf, 97u, sizeof(buf));
+    uint8_t ramp[] = {83u, 85u, 85u, 86u, 87u, 87u, 88u, 89u, 90u, 92u, 93u, 94u, 95u};
+    memcpy(buf, ramp, sizeof(ramp));
+    size_t masked = oxyii_mask_spo2_warmup_window(buf, sizeof(buf));
+    CHECK(masked == 12u, "ramp should mask samples up to recovery at idx 12 (95%)");
+    for (size_t i = 0; i < 12u; i++) {
+        CHECK(buf[i] == 0xffu, "masked warm-up sample must become 0xff");
+    }
+    CHECK(buf[12] == 95u, "recovery sample at 95% must remain intact");
+
+    /* 2. Settled start at 98 -> 0 masked */
+    memset(buf, 97u, sizeof(buf));
+    buf[0] = 98u;
+    buf[1] = 98u;
+    CHECK(oxyii_mask_spo2_warmup_window(buf, sizeof(buf)) == 0u,
+          "already settled start must never be masked");
+    CHECK(buf[0] == 98u, "settled start byte stays untouched");
+
+    /* 3. Chronic low baseline at 88% -> 0 masked */
+    memset(buf, 88u, sizeof(buf));
+    CHECK(oxyii_mask_spo2_warmup_window(buf, sizeof(buf)) == 0u,
+          "chronic low baseline must never be masked");
+
+    /* 4. Normal start (97%) dropping quickly to 90% -> not a warm-up ramp -> 0 masked */
+    memset(buf, 97u, sizeof(buf));
+    buf[0] = 94u; /* still >= 97-3 edge: 94 <= 97-3; drops lower to 88 -> start > min+3 */
+    buf[1] = 89u;
+    buf[2] = 88u;
+    buf[3] = 92u;
+    buf[4] = 96u;
+    CHECK(oxyii_mask_spo2_warmup_window(buf, sizeof(buf)) == 0u,
+          "normal start dropping deeper before rebounding must not be masked");
+
+    /* 5. Too short (<20 samples) -> 0 masked */
+    memset(buf, 97u, 15u);
+    buf[0] = 83u;
+    CHECK(oxyii_mask_spo2_warmup_window(buf, 15u) == 0u,
+          "short window (<20 samples) must safely return 0");
+}
+
 int main(void)
 {
     test_rejects_without_magic();
@@ -268,6 +313,7 @@ int main(void)
     test_builder_roundtrip_and_wall_timestamp();
     test_stats_builder_and_checksum();
     test_stats_clean_night_and_all_invalid();
+    test_spo2_warmup_window_filter();
 
     if (g_failures) {
         printf("oxyii_trailer tests FAILED (%d)\n", g_failures);

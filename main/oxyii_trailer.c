@@ -253,3 +253,59 @@ bool oxyii_trailer_parse(const uint8_t *trailer, size_t len, oxyii_trailer_t *ou
     *out = t;
     return true;
 }
+
+size_t oxyii_mask_spo2_warmup_window(uint8_t *spo2, size_t n)
+{
+    if (!spo2 || n < 20u) return 0u;
+    uint8_t start_val = spo2[0];
+    if (start_val == 0u || start_val > 100u) return 0u;
+
+    size_t max_ramp = n < 45u ? n : 45u;
+    size_t b_lo = (n >= 51u) ? 45u : (n / 2u);
+    size_t b_hi = (n >= 51u) ? (n < 105u ? n : 105u) : n;
+
+    uint8_t hist[101];
+    memset(hist, 0, sizeof(hist));
+    uint8_t base_cnt = 0u;
+    for (size_t k = b_lo; k < b_hi; k++) {
+        uint8_t v = spo2[k];
+        if (v >= 1u && v <= 100u) {
+            hist[v]++;
+            base_cnt++;
+        }
+    }
+    if (base_cnt < 6u) return 0u;
+
+    /* Exact median x 2 avoids integer rounding error when base_cnt is even. */
+    uint8_t t1 = (uint8_t)((base_cnt - 1u) / 2u);
+    uint8_t t2 = (uint8_t)(base_cnt / 2u);
+    uint8_t seen = 0u;
+    uint8_t m1 = 0u, m2 = 0u;
+    for (uint8_t v = 1u; v <= 100u; v++) {
+        seen = (uint8_t)(seen + hist[v]);
+        if (m1 == 0u && seen > t1) m1 = v;
+        if (m2 == 0u && seen > t2) { m2 = v; break; }
+    }
+    uint16_t base_x2 = (uint16_t)m1 + (uint16_t)m2;
+
+    if ((uint16_t)start_val * 2u + 6u > base_x2) return 0u;
+
+    size_t recover_idx = 0u;
+    uint8_t min_ramp = start_val;
+    for (size_t k = 1u; k < max_ramp; k++) {
+        uint8_t vk = spo2[k];
+        if (vk == 0u || vk > 100u) continue;
+        if ((uint16_t)vk * 2u + 4u >= base_x2) {
+            recover_idx = k;
+            break;
+        }
+        if (vk < min_ramp) min_ramp = vk;
+    }
+    if (recover_idx == 0u) return 0u;
+    if ((uint16_t)start_val > (uint16_t)min_ramp + 3u) return 0u;
+
+    for (size_t k = 0u; k < recover_idx; k++) {
+        spo2[k] = 0xffu;
+    }
+    return recover_idx;
+}

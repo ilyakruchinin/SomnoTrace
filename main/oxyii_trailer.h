@@ -132,6 +132,11 @@ void oxyii_trailer_build_with_stats(uint8_t trailer[OXYII_TRAILER_BYTES],
  * trailer degrades to the previous behaviour instead of fabricating a cadence. */
 bool oxyii_trailer_parse(const uint8_t *trailer, size_t len, oxyii_trailer_t *out);
 
+/* Non-destructively mask optical SpO2 warm-up ramps on finger-on or post-gap
+ * onset (`spo2[0]` valid 1..100, `n <= 105`). Masked samples are overwritten
+ * with `0xff`; returns the count of masked leading samples (0 if settled). */
+size_t oxyii_mask_spo2_warmup_window(uint8_t *spo2, size_t n);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1668,6 +1668,73 @@ esp_err_t oximetry_canonical_convert_format_a(const char *device_id,
     return ret;
 }
 
+static bool filter_live_bin_spo2_warmup(FILE *bin, uint32_t count)
+{
+    if (count < 20u) return true;
+    if (fseek(bin, OX_SOURCE_HEADER, SEEK_SET) != 0) return false;
+
+    uint32_t i = 0u;
+    uint32_t gap_run = 0u;
+    bool seen_initial = false;
+    uint8_t buf[128 * 3];
+    uint32_t buf_base = 0u;
+    uint32_t buf_len = 0u;
+
+    while (i < count) {
+        if (buf_len == 0u || i < buf_base || i >= buf_base + buf_len) {
+            if (fseek(bin, (long)OX_SOURCE_HEADER + (long)i * 3L, SEEK_SET) != 0)
+                return false;
+            uint32_t want = count - i;
+            if (want > 128u) want = 128u;
+            if (fread(buf, 3, want, bin) != want) return false;
+            buf_base = i;
+            buf_len = want;
+        }
+        uint8_t spo2 = buf[(i - buf_base) * 3u];
+        if (spo2 == 0u || spo2 > 100u) {
+            seen_initial = true;
+            gap_run++;
+            i++;
+            continue;
+        }
+        bool candidate = (!seen_initial && i <= 15u) || (gap_run >= 10u);
+        seen_initial = true;
+        gap_run = 0u;
+        if (!candidate) {
+            i++;
+            continue;
+        }
+
+        size_t win_n = count - i;
+        if (win_n > 105u) win_n = 105u;
+        uint8_t win_recs[105 * 3];
+        uint8_t win_spo2[105];
+        if (fseek(bin, (long)OX_SOURCE_HEADER + (long)i * 3L, SEEK_SET) != 0 ||
+            fread(win_recs, 3, win_n, bin) != win_n) {
+            return false;
+        }
+        for (size_t k = 0u; k < win_n; k++) {
+            win_spo2[k] = win_recs[k * 3u];
+        }
+        size_t masked = oxyii_mask_spo2_warmup_window(win_spo2, win_n);
+        if (masked > 0u) {
+            for (size_t k = 0u; k < masked; k++) {
+                win_recs[k * 3u] = 0xffu;
+            }
+            if (fseek(bin, (long)OX_SOURCE_HEADER + (long)i * 3L, SEEK_SET) != 0 ||
+                fwrite(win_recs, 3, masked, bin) != masked ||
+                fflush(bin) != 0) {
+                return false;
+            }
+            buf_len = 0u;
+            i += (uint32_t)masked;
+        } else {
+            i++;
+        }
+    }
+    return true;
+}
+
 esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
                                                   const char *recording_id,
                                                   const char *metrics_csv_path,
@@ -1693,7 +1760,7 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
     }
 
     FILE *csv = fopen(metrics_csv_path, "r");
-    FILE *bin = fopen(p->stage_source, "wb");
+    FILE *bin = fopen(p->stage_source, "w+b");
     FILE *pi_f = fopen(p->pi_tmp, "wb");
     if (!csv || !bin || !pi_f) {
         if (csv) fclose(csv);
@@ -1756,7 +1823,6 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
                     ok = false;
                     break;
                 }
-                oxyii_stats_feed(&p->stats_acc, pad[0], pad[1], pad[2]);
                 count++;
             }
             if (!ok) break;
@@ -1772,13 +1838,38 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
             ok = false;
             break;
         }
-        oxyii_stats_feed(&p->stats_acc, rec3[0], rec3[1], rec3[2]);
         prev_sec = cur_sec;
         memcpy(prev_rec3, rec3, sizeof(prev_rec3));
         prev_pi_x100 = pi_x100;
         count++;
     }
     fclose(csv);
+
+    if (ok && count > 0) {
+        if (!filter_live_bin_spo2_warmup(bin, count)) {
+            ok = false;
+        } else {
+            oxyii_stats_init(&p->stats_acc, hdr10, sizeof(hdr10));
+            if (fseek(bin, OX_SOURCE_HEADER, SEEK_SET) != 0) ok = false;
+            uint32_t rem = count;
+            uint8_t sbuf[128 * 3];
+            while (ok && rem > 0u) {
+                uint32_t chunk = rem > 128u ? 128u : rem;
+                if (fread(sbuf, 3, chunk, bin) != chunk) {
+                    ok = false;
+                    break;
+                }
+                for (uint32_t j = 0u; j < chunk; j++) {
+                    const uint8_t *r = &sbuf[j * 3u];
+                    oxyii_stats_feed(&p->stats_acc, r[0], r[1], r[2]);
+                }
+                rem -= chunk;
+            }
+            if (ok && fseek(bin, (long)OX_SOURCE_HEADER + (long)count * 3L, SEEK_SET) != 0) {
+                ok = false;
+            }
+        }
+    }
 
     if (ok && count > 0) {
         uint8_t trailer[OX_SOURCE_TRAILER];
