@@ -617,9 +617,12 @@ static upload_result_t ps_day_end(const char *day, bool any_uploaded)
         free(sj_raw);
         if (!sj) continue;
         cJSON *st = cJSON_GetObjectItem(sj, "state");
-        bool is_active = (cJSON_IsString(st) && strcmp(st->valuestring, "active") == 0);
+        const char *st_str = cJSON_IsString(st) ? st->valuestring : "";
+        bool skip = (strcmp(st_str, "active") == 0 ||
+                     strcmp(st_str, "storage_failed") == 0 ||
+                     strncmp(st_str, "aborted_", 8) == 0);
         cJSON_Delete(sj);
-        if (is_active) continue;
+        if (skip) continue;
 
         char ov_path[384];
         snprintf(ov_path, sizeof(ov_path), "%s/%s_overview.snt", day_dir, sids[si]);

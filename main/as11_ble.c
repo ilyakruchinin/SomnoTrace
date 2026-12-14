@@ -1609,6 +1609,56 @@ static void rpc_channel_unlock(void)
     xSemaphoreGive(s_cmd_mtx);
 }
 
+/* ---- Start data stream (encrypted) ----
+ * Uses short tags matching STREAM_EDF_ALIASES in as11_rpc_vars.py:
+ *   BRP: _RFL, _MKP  (40ms natural interval = 25 Hz)
+ *   PLD: 12 channels (2000ms natural interval = 0.5 Hz)
+ *   SA2: _HRT, _SAO  (1000ms natural interval = 1 Hz)
+ * AS11 normalizes short tags to long names in StreamData notifications.
+ * Unsupported signals return valid:false in the StartStream response.
+ * sampleIntervalMs:40 applies to all; reportIntervalMs:200 gives 5 reports/s. */
+static const char START_STREAM_RPC[] =
+    "{\"id\":14,\"jsonrpc\":\"1.0\",\"method\":\"StartStream\","
+    "\"params\":{\"dataIds\":["
+    "\"_RFL\",\"_MKP\","
+    "\"_MKF\",\"_MKI\",\"_MKE\",\"_LKF\","
+    "\"_RR2\",\"_TD2\",\"_MV2\",\"_TGT\",\"_IE2\","
+    "\"_SNI\",\"_FFL\",\"_INT\","
+    "\"_HRT\",\"_SAO\""
+    "],\"sampleIntervalMs\":40,\"reportIntervalMs\":200}}";
+
+static esp_err_t send_start_stream_rpc(const char *ctx, int lock_timeout_ms,
+                                       int resp_timeout_ms)
+{
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || !s_session_encrypted) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!rpc_channel_lock(lock_timeout_ms)) {
+        ESP_LOGW(TAG, "%s: RPC channel busy, StartStream skipped", ctx);
+        return ESP_ERR_TIMEOUT;
+    }
+    clear_response();
+    esp_err_t ret = send_rpc_encrypted(START_STREAM_RPC);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "%s: StartStream send failed", ctx);
+        rpc_channel_unlock();
+        return ret;
+    }
+    cJSON *resp = wait_response(resp_timeout_ms);
+    if (resp) {
+        char *resp_str = cJSON_PrintUnformatted(resp);
+        ESP_LOGI(TAG, "%s: StartStream response: %s",
+                 ctx, resp_str ? resp_str : "(null)");
+        if (resp_str) free(resp_str);
+        cJSON_Delete(resp);
+        rpc_channel_unlock();
+        return ESP_OK;
+    }
+    ESP_LOGW(TAG, "%s: StartStream timeout (non-fatal)", ctx);
+    rpc_channel_unlock();
+    return ESP_ERR_TIMEOUT;
+}
+
 /* ------------------------------------------------------------------ */
 /*  SRP-6a                                                            */
 /* ------------------------------------------------------------------ */
@@ -2778,51 +2828,8 @@ after_subscribe:
      * before the stream starts, while ACL buffers are free. */
     apply_exp_supv_timeout();
 
-    /* ---- Start data stream (encrypted) ----
-     * Uses short tags matching STREAM_EDF_ALIASES in as11_rpc_vars.py:
-     *   BRP: _RFL, _MKP  (40ms natural interval = 25 Hz)
-     *   PLD: 12 channels (2000ms natural interval = 0.5 Hz)
-     *   SA2: _HRT, _SAO  (1000ms natural interval = 1 Hz)
-     * AS11 normalizes short tags to long names in StreamData notifications.
-     * Unsupported signals return valid:false in the StartStream response.
-     * sampleIntervalMs:40 applies to all; reportIntervalMs:200 gives 5 reports/s. */
-    rpc = heap_caps_malloc(600, MALLOC_CAP_SPIRAM);
-    if (!rpc) rpc = malloc(600);
-    if (!rpc) {
-        ESP_LOGW(TAG, "reconnect: StartStream skipped, out of memory");
-        goto after_start_stream;
-    }
-    snprintf(rpc, 600,
-             "{\"id\":14,\"jsonrpc\":\"1.0\",\"method\":\"StartStream\","
-             "\"params\":{\"dataIds\":["
-             "\"_RFL\",\"_MKP\","
-             "\"_MKF\",\"_MKI\",\"_MKE\",\"_LKF\","
-             "\"_RR2\",\"_TD2\",\"_MV2\",\"_TGT\",\"_IE2\","
-             "\"_SNI\",\"_FFL\",\"_INT\","
-             "\"_HRT\",\"_SAO\""
-             "],\"sampleIntervalMs\":40,\"reportIntervalMs\":200}}");
-    if (rpc_channel_lock(15000)) {
-        clear_response();
-        if (send_rpc_encrypted(rpc) != ESP_OK) {
-            ESP_LOGW(TAG, "reconnect: StartStream send failed");
-        } else {
-            resp = wait_response(10000);
-            if (resp) {
-                char *resp_str = cJSON_PrintUnformatted(resp);
-                ESP_LOGI(TAG, "reconnect: StartStream response: %s",
-                         resp_str ? resp_str : "(null)");
-                if (resp_str) free(resp_str);
-                cJSON_Delete(resp);
-            } else {
-                ESP_LOGW(TAG, "reconnect: StartStream timeout (non-fatal)");
-            }
-        }
-        rpc_channel_unlock();
-    } else {
-        ESP_LOGW(TAG, "reconnect: RPC channel busy, StartStream skipped");
-    }
-    free(rpc);
-after_start_stream:
+    /* ---- Start data stream (encrypted) ---- */
+    send_start_stream_rpc("reconnect", 15000, 10000);
 
     __atomic_add_fetch(&s_session_epoch, 1, __ATOMIC_SEQ_CST);
     set_state(AS11_STATUS_PAIRED);
@@ -3309,6 +3316,60 @@ esp_err_t as11_ble_stop_stream(void)
      * restarted on next reconnect. Stopping via CCCD would block RPC
      * responses (which arrive as notifications on the same characteristic). */
     return ESP_OK;
+}
+
+bool as11_ble_is_connected(void)
+{
+    return s_conn_handle != BLE_HS_CONN_HANDLE_NONE &&
+           s_session_encrypted &&
+           strcmp(s_state, AS11_STATUS_PAIRED) == 0;
+}
+
+static volatile int s_rearm_in_flight = 0;
+
+static void stream_rearm_task(void *arg)
+{
+    const char *reason = (const char *)arg;
+    ESP_LOGW(TAG, "stream recovery (%s): re-sending StartStream RPC",
+             reason ? reason : "unknown");
+    /* Worst-case wait 5 s + 8 s = 13 s, safely under SW_STREAM_RECONN_WAIT_MS (20 s). */
+    send_start_stream_rpc("stream-rearm", 5000, 8000);
+    __atomic_store_n(&s_rearm_in_flight, 0, __ATOMIC_SEQ_CST);
+    vTaskDelete(NULL);
+}
+
+esp_err_t as11_ble_request_stream_rearm(const char *reason)
+{
+    if (!as11_ble_is_connected()) return ESP_ERR_INVALID_STATE;
+    if (__atomic_exchange_n(&s_rearm_in_flight, 1, __ATOMIC_SEQ_CST) != 0) {
+        return ESP_OK; /* already in flight */
+    }
+    if (!psram_task_create(stream_rearm_task, "as11_rearm", 6144,
+                           (void *)(reason ? reason : "unknown"),
+                           5, tskNO_AFFINITY, NULL, NULL)) {
+        __atomic_store_n(&s_rearm_in_flight, 0, __ATOMIC_SEQ_CST);
+        ESP_LOGW(TAG, "stream recovery: failed to spawn stream_rearm_task");
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+esp_err_t as11_ble_request_reconnect(const char *reason)
+{
+    uint16_t handle = s_conn_handle;
+    if (handle == BLE_HS_CONN_HANDLE_NONE ||
+        !s_pair_cache.valid ||
+        bridge_owns_slot1() ||
+        strcmp(s_state, AS11_STATUS_PAIRED) != 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* Keep s_manual_disconnect = false and state = AS11_STATUS_PAIRED so
+     * BLE_GAP_EVENT_DISCONNECT clears s_conn_handle and launches
+     * auto_reconnect_task to rebuild the encrypted session + StartStream. */
+    ESP_LOGW(TAG, "stream recovery (%s): terminating BLE link (handle=%u) to trigger clean reconnect",
+             reason ? reason : "unknown", (unsigned)handle);
+    int rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+    return rc == 0 ? ESP_OK : ESP_FAIL;
 }
 
 /* Compute clock drift from AS11 clock captured before stream start.

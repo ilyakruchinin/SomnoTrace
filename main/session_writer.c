@@ -61,6 +61,7 @@
 #include "session_graph.h"
 #include "session_gap.h"
 #include "session_detect.h"
+#include "session_stream_guard.h"
 #include "sd_storage.h"
 #include "as11_ble.h"
 #include "bsp_display.h"
@@ -312,6 +313,7 @@ struct session_writer {
     volatile bool storage_failed;
     volatile uint32_t io_errors;
     char     first_io_error[80];
+    bool     aborted_empty;
 
     /* ── drift / timing metadata (filled at finalize) ─────────────── */
     int64_t  clock_drift_ms;
@@ -339,6 +341,11 @@ static bool              s_ready = false;
 /* Therapy / standby / mode detection state (RAM-only; see session_detect.h).
  * therapy_stopped starts false after reset to arm mid-therapy recovery. */
 static sw_detect_t s_detect = {0};
+
+/* Live-stream liveness & recovery state (shared between notif_proc_task
+ * and sw_storage_task; guarded by s_stream_guard_mux). */
+static sw_stream_guard_t s_stream_guard = {0};
+static portMUX_TYPE      s_stream_guard_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /* TherapyStart de-duplication: an echoed start must not rotate a healthy
  * session, but a genuine one must (a missed TherapyStop otherwise glues
@@ -1215,9 +1222,19 @@ static void storage_finalize(session_writer_t *s, const sw_cmd_t *cmd)
     s->files_open = false;
 
     /* Never claim "completed" when storage failed — that is the difference
-     * between a trustworthy manifest and a plausible-looking lie. */
+     * between a trustworthy manifest and a plausible-looking lie.  Also
+     * never emit an empty EDF/uploadable session if 0 samples arrived. */
     const char *state = cmd->state;
-    if (s->storage_failed) state = "storage_failed";
+    if (s->storage_failed) {
+        state = "storage_failed";
+    } else if ((!state || strncmp(state, "aborted_", 8) != 0) &&
+               s->flow.sample_count == 0 && s->press.sample_count == 0 &&
+               s->sa2.sample_count == 0 && s->pld_f.sample_count == 0) {
+        ESP_LOGW(TAG, "session %s captured 0 waveform samples — marking aborted_no_stream",
+                 s->session_id);
+        state = "aborted_no_stream";
+        s->aborted_empty = true;
+    }
     write_manifest(s, state);
     somno_ml_set_as11_active(s->dir, s->session_id, false);
 
@@ -1326,13 +1343,61 @@ static void sw_storage_task(void *arg)
              * AS11 time-of-day jump cannot defeat it. */
             int64_t idle_ms = (now - s->last_stream_us) / 1000;
             if (s->last_stream_us > 0 && idle_ms >= SW_STALE_TIMEOUT_MS) {
-                ESP_LOGW(TAG, "no StreamData for %lld ms — closing orphaned session",
-                         (long long)idle_ms);
-                sw_request_finalize(s, "timed_out",
-                                    sw_now_epoch_ms(), false);
+                bool ble_conn = as11_ble_is_connected();
+                if (s->stream_notifications == 0) {
+                    ESP_LOGW(TAG, "no StreamData for %lld ms (0 samples) — aborting empty session",
+                             (long long)idle_ms);
+                    sw_request_finalize(s, "aborted_no_stream",
+                                        sw_now_epoch_ms(), false);
+                } else {
+                    ESP_LOGW(TAG, "no StreamData for %lld ms — closing orphaned session",
+                             (long long)idle_ms);
+                    sw_request_finalize(s, "timed_out",
+                                        sw_now_epoch_ms(), ble_conn);
+                }
+                /* sw_request_finalize may have freed s via the queue-full
+                 * fallback on this task; never dereference s afterwards. */
+                s = NULL;
             }
         } else if (s == NULL) {
             last_commit_us = now;
+        }
+
+        /* Live-stream liveness check: catch silent AS11 stream stops early
+         * (re-arm StartStream, then escalate to clean BLE reconnect if still silent).
+         * Defer while s_post_active is true so an in-flight post-therapy spool
+         * pull is never interrupted by a forced BLE reconnect. */
+        if (!s_post_active) {
+            bool ble_conn = as11_ble_is_connected();
+            bool sess_act = (s && s->active);
+            int64_t sess_idle_ms = (sess_act && s->last_stream_us > 0)
+                ? (now - s->last_stream_us) / 1000 : 0;
+            int64_t silent_ms = 0;
+
+            portENTER_CRITICAL(&s_stream_guard_mux);
+            sw_stream_action_t act = sw_stream_guard_tick(
+                &s_stream_guard, now / 1000, ble_conn,
+                sess_act, sess_idle_ms, &silent_ms);
+            portEXIT_CRITICAL(&s_stream_guard_mux);
+
+            if (act == SW_STREAM_ACT_LOG_STANDBY_SILENT) {
+                ESP_LOGW(TAG, "StreamData silent in standby for %lld s while BLE connected (will re-arm on therapy)",
+                         (long long)(silent_ms / 1000));
+            } else if (act == SW_STREAM_ACT_REARM) {
+                ESP_LOGW(TAG, "no StreamData for %lld ms during active session — requesting StartStream re-arm",
+                         (long long)sess_idle_ms);
+                as11_ble_request_stream_rearm("active_stall");
+            } else if (act == SW_STREAM_ACT_RECONNECT) {
+                if (s && s->active && s->stream_notifications == 0) {
+                    ESP_LOGW(TAG, "aborting 0-sample session %s before BLE reconnect",
+                             s->session_id);
+                    sw_request_finalize(s, "aborted_no_stream",
+                                        sw_now_epoch_ms(), false);
+                    s = NULL;
+                }
+                ESP_LOGW(TAG, "StreamData still silent after StartStream re-arm — forcing clean BLE reconnect");
+                as11_ble_request_reconnect("stream_stall");
+            }
         }
     }
 }
@@ -1770,11 +1835,13 @@ static void sw_post_task(void *arg)
         int64_t end_epoch_ms = s->end_epoch_ms;
         int64_t stop_boot_us = s->end_time_us;
         bool storage_failed = s->storage_failed;
+        bool aborted_empty = s->aborted_empty;
 
         free(s);
         s = NULL;
 
-        bool aborted = (job.state && strncmp(job.state, "aborted_", 8) == 0);
+        bool aborted = (job.state && strncmp(job.state, "aborted_", 8) == 0) ||
+                       aborted_empty;
         if (storage_failed || aborted) {
             __atomic_sub_fetch(&s_post_in_flight, 1, __ATOMIC_SEQ_CST);
             psram_work_end(storage_failed ? "post-storage-failed" : "post-aborted",
@@ -1784,7 +1851,8 @@ static void sw_post_task(void *arg)
                          session_id);
             } else {
                 ESP_LOGI(TAG, "post: %s (%s) — skipping export/upload",
-                         session_id, job.state);
+                         session_id,
+                         aborted_empty ? "aborted_no_stream" : job.state);
             }
             if (!bsp_display_is_therapy_active()) uploader_request_scan();
             continue;
@@ -1866,6 +1934,8 @@ static void sw_post_task(void *arg)
 esp_err_t session_writer_init(void)
 {
     if (s_ready) return ESP_OK;
+
+    sw_stream_guard_init(&s_stream_guard);
 
     s_active_mutex = xSemaphoreCreateMutex();
     if (!s_active_mutex) return ESP_ERR_NO_MEM;
@@ -2261,6 +2331,21 @@ void session_writer_on_stream_data_raw(const char *json, int len)
                  len > 512 ? 512 : len, json);
     }
 
+    {
+        int64_t silence_ms = 0;
+        bool recovered = false;
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        portENTER_CRITICAL(&s_stream_guard_mux);
+        sw_stream_guard_on_rx(&s_stream_guard, now_ms, &silence_ms, &recovered);
+        portEXIT_CRITICAL(&s_stream_guard_mux);
+        if (recovered) {
+            ESP_LOGI(TAG, "StreamData recovered after recovery trigger");
+        } else if (silence_ms > 0) {
+            ESP_LOGI(TAG, "StreamData resumed after %lld s of standby silence",
+                     (long long)(silence_ms / 1000));
+        }
+    }
+
     const char *p = json;
     const char *end = json + len;
 
@@ -2377,6 +2462,20 @@ void session_writer_on_stream_data_raw(const char *json, int len)
         bsp_display_push_pressure(pld_vals[0] / 100.0f);
 
     if (!s || !session_writer_is_active(s)) return;
+
+    /* If StreamData finally arrived into an empty session whose StartStream
+     * stall lasted >= SW_SPLIT_GAP_MS, abort the empty shell and rotate to a
+     * fresh session aligned to `now` so waveforms are never back-dated. */
+    if (s->stream_notifications == 0 &&
+        (esp_timer_get_time() - s->start_time_us) / 1000 >= SW_SPLIT_GAP_MS) {
+        ESP_LOGW(TAG, "first StreamData arrived after %lld ms stall — rotating empty session %s",
+                 (long long)((esp_timer_get_time() - s->start_time_us) / 1000),
+                 s->session_id);
+        sw_request_finalize(s, "aborted_no_stream", sw_now_epoch_ms(), false);
+        s = session_writer_start();
+        if (!s) return;
+        sw_detect_on_session_open(&s_detect, true, now_mono_ms);
+    }
 
     /* Close false/stuck sessions when MaskPressure stays in standby. */
     sw_watchdog_action_t wd = sw_detect_check_active_stream(
@@ -2667,6 +2766,18 @@ void session_writer_on_notification(session_writer_t *s, const cJSON *msg)
                 ESP_LOGW(TAG, "session_writer_start() failed — "
                          "graph active but NOT recording to SD");
             }
+
+            {
+                bool ble_conn = as11_ble_is_connected();
+                portENTER_CRITICAL(&s_stream_guard_mux);
+                sw_stream_action_t act = sw_stream_guard_on_therapy_trigger(
+                    &s_stream_guard, now_us / 1000, ble_conn);
+                portEXIT_CRITICAL(&s_stream_guard_mux);
+                if (act == SW_STREAM_ACT_REARM) {
+                    ESP_LOGW(TAG, "THERAPY START with silent StreamData — requesting StartStream re-arm");
+                    as11_ble_request_stream_rearm("therapy_start");
+                }
+            }
             return;
         }
         if (ev_type == AS11_EV_MASK_FIT_START) {
@@ -2788,6 +2899,18 @@ void session_writer_on_notification(session_writer_t *s, const cJSON *msg)
                 sw_detect_on_zle(&s_detect, zle_val, (s && s->active));
                 ESP_LOGI(TAG, ">>> _ZLE ValueChange: %d (%s)",
                          zle_val, zle_val == 1 ? "rising edge" : "falling edge");
+                if (zle_val == 1) {
+                    int64_t now_ms = esp_timer_get_time() / 1000;
+                    bool ble_conn = as11_ble_is_connected();
+                    portENTER_CRITICAL(&s_stream_guard_mux);
+                    sw_stream_action_t act = sw_stream_guard_on_therapy_trigger(
+                        &s_stream_guard, now_ms, ble_conn);
+                    portEXIT_CRITICAL(&s_stream_guard_mux);
+                    if (act == SW_STREAM_ACT_REARM) {
+                        ESP_LOGW(TAG, "_ZLE=1 with silent StreamData — requesting StartStream re-arm");
+                        as11_ble_request_stream_rearm("zle_rising");
+                    }
+                }
                 return;
             }
         }

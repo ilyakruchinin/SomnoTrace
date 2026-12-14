@@ -109,6 +109,17 @@ esp_err_t as11_ble_disconnect(void);
  * Call before as11_ble_get_datetime() to free BLE buffers (future use). */
 esp_err_t as11_ble_stop_stream(void);
 
+/* True when the AS11 BLE link has an active, encrypted, paired session. */
+bool as11_ble_is_connected(void);
+
+/* Non-blocking request to re-send StartStream from a background task.
+ * Safe to call from notif_proc_task (the RPC response arrives on that task). */
+esp_err_t as11_ble_request_stream_rearm(const char *reason);
+
+/* Terminate the active AS11 BLE link without marking it manual so the
+ * disconnect handler triggers a clean auto-reconnect and fresh StartStream. */
+esp_err_t as11_ble_request_reconnect(const char *reason);
+
 /* Compute clock drift from AS11 clock captured before stream start.
  * drift = NTP_time - AS11_time (positive = AS11 clock is behind).
  * Returns ESP_OK and stores drift in *out_drift_ms. */
