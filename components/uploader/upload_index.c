@@ -73,9 +73,10 @@ static void day_path(uint32_t day, char *out, size_t out_len)
 static const char *status_name(uint8_t s)
 {
     switch (s) {
-    case UG_OK:     return "ok";
-    case UG_FAILED: return "failed";
-    default:        return "pending";
+    case UG_OK:      return "ok";
+    case UG_FAILED:  return "failed";
+    case UG_SKIPPED: return "skipped";
+    default:         return "pending";
     }
 }
 
@@ -84,6 +85,7 @@ static uint8_t status_from_name(const char *s)
     if (!s) return UG_PENDING;
     if (strcmp(s, "ok") == 0) return UG_OK;
     if (strcmp(s, "failed") == 0) return UG_FAILED;
+    if (strcmp(s, "skipped") == 0) return UG_SKIPPED;
     return UG_PENDING;
 }
 
@@ -597,6 +599,30 @@ void upload_index_backend_progress(int slot, int max_days,
     if (out_days_total) *out_days_total = total;
 }
 
+int upload_index_backend_skipped(int slot, int max_days)
+{
+    int skipped = 0;
+    if (max_days <= 0) max_days = UPLOAD_DEFAULT_MAX_DAYS;
+
+    for (int i = 0; i < s_n_days && i < max_days; i++) {
+        upload_day_t *d = s_days[i];
+        if (d->n_groups == 0) continue;
+        bool terminal = true;
+        bool any_skipped = false;
+        for (int g = 0; g < d->n_groups; g++) {
+            uint8_t st = d->groups[g].be[slot].status;
+            if (st == UG_SKIPPED) {
+                any_skipped = true;
+            } else if (st != UG_OK) {
+                terminal = false;
+                break;
+            }
+        }
+        if (terminal && any_skipped) skipped++;
+    }
+    return skipped;
+}
+
 int upload_index_backend_pending(int slot, int max_days)
 {
     int n = 0;
@@ -606,7 +632,7 @@ int upload_index_backend_pending(int slot, int max_days)
         upload_day_t *d = s_days[i];
         for (int g = 0; g < d->n_groups; g++) {
             const upload_unit_t *u = &d->groups[g].be[slot];
-            if (u->status != UG_OK &&
+            if (u->status != UG_OK && u->status != UG_SKIPPED &&
                 !upload_park_active(u->status == UG_FAILED, u->attempts,
                                     u->last_try_s, now)) n++;
         }

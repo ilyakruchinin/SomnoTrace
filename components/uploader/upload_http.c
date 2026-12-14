@@ -328,12 +328,13 @@ fail:
  * If body_out is non-NULL, response body is returned (caller frees).
  * Returns the HTTP status, or -1 on transport/protocol failure. Non-2xx
  * statuses are logged but still returned so the backend can classify them. */
-int uph_request(esp_tls_t *tls, const char *host, const char *method,
-                const char *path, const char *query,
-                const char *bearer, const char *accept,
-                const char *body, const char *content_type,
-                size_t buf_cap, size_t body_cap,
-                char **body_out, size_t *body_len, bool *peer_close)
+int uph_request_ex(esp_tls_t *tls, const char *host, const char *method,
+                   const char *path, const char *query,
+                   const char *bearer, const char *accept,
+                   const char *extra_headers,
+                   const char *body, const char *content_type,
+                   size_t buf_cap, size_t body_cap,
+                   char **body_out, size_t *body_len, bool *peer_close)
 {
     /* Build request line + headers */
     char req[2048];
@@ -351,6 +352,10 @@ int uph_request(esp_tls_t *tls, const char *host, const char *method,
 
     if (bearer) {
         pos += snprintf(req + pos, sizeof(req) - pos, "Authorization: Bearer %s\r\n", bearer);
+    }
+
+    if (extra_headers && extra_headers[0]) {
+        pos += snprintf(req + pos, sizeof(req) - pos, "%s", extra_headers);
     }
 
     if (body && content_type) {
@@ -390,6 +395,18 @@ int uph_request(esp_tls_t *tls, const char *host, const char *method,
     }
 
     return status;
+}
+
+int uph_request(esp_tls_t *tls, const char *host, const char *method,
+                const char *path, const char *query,
+                const char *bearer, const char *accept,
+                const char *body, const char *content_type,
+                size_t buf_cap, size_t body_cap,
+                char **body_out, size_t *body_len, bool *peer_close)
+{
+    return uph_request_ex(tls, host, method, path, query, bearer, accept, NULL,
+                          body, content_type, buf_cap, body_cap, body_out,
+                          body_len, peer_close);
 }
 
 /* ── Multipart file upload (streaming, on-the-fly MD5) ────────────────

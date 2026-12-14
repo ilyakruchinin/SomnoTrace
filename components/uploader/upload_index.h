@@ -78,6 +78,7 @@ typedef enum {
     UG_PENDING = 0,   /* never uploaded, or invalidated                   */
     UG_OK,            /* every file in the group transferred successfully */
     UG_FAILED,        /* attempted and failed; retried via the ladder     */
+    UG_SKIPPED,       /* permanently unsupported by this backend (e.g. legacy non-SNTv4) */
 } upload_unit_status_t;
 
 /* Which EDF kinds a group contains.  Kept for change detection and to make
@@ -176,6 +177,10 @@ void upload_index_set_bundle_ok(int slot, uint64_t fp);
  * for this backend, within the newest max_days. */
 void upload_index_backend_progress(int slot, int max_days,
                                    int *out_days_done, int *out_days_total);
+
+/* Count days within the newest max_days where all groups are terminal
+ * (OK or SKIPPED) and at least one group was skipped as unsupported. */
+int upload_index_backend_skipped(int slot, int max_days);
 
 /* Total number of groups still pending or failed for this backend. */
 int upload_index_backend_pending(int slot, int max_days);

@@ -254,7 +254,7 @@ static bool run_backend(backend_rt_t *r, int max_days,
         for (int g = 0; g < d->n_groups; g++) {
             const upload_unit_t *u = &d->groups[g].be[r->slot];
             if (group_parked(u)) continue;   /* see UPLOAD_MAX_GROUP_ATTEMPTS */
-            if (u->status != UG_OK) pend++;
+            if (u->status != UG_OK && u->status != UG_SKIPPED) pend++;
         }
         if (pend > 0) {
             days[n_days++] = d->day;
@@ -421,6 +421,7 @@ static bool run_backend(backend_rt_t *r, int max_days,
         }
 
         bool day_any = false;
+        bool newly_ok[UPLOAD_MAX_GROUPS_PER_DAY] = {0};
         for (int gi = 0; gi < n_refs && fails < FAILS_BEFORE_SWITCH; gi++) {
             upload_group_t *g = upload_index_group(d, refs[gi].prefix_sec, false);
             if (!g) continue;
@@ -430,7 +431,7 @@ static bool run_backend(backend_rt_t *r, int max_days,
              * reconciles an earlier lone fragment — sessions stay visible
              * and usage sums exactly.  Resending UG_OK groups only burns
              * bandwidth; re-uploaded boundary changes double-count. */
-            if (u->status == UG_OK) continue;
+            if (u->status == UG_OK || u->status == UG_SKIPPED) continue;
 
             res = be->put_group(daystr, &refs[gi]);
             if (u->attempts < UINT8_MAX) u->attempts++;
@@ -439,10 +440,16 @@ static bool run_backend(backend_rt_t *r, int max_days,
             if (res == UPLOAD_OK) {
                 /* Only now is the unit durable-good: every file landed. */
                 u->status = UG_OK;
+                int g_idx = (int)(g - d->groups);
+                if (g_idx >= 0 && g_idx < UPLOAD_MAX_GROUPS_PER_DAY)
+                    newly_ok[g_idx] = true;
                 day_any = true;
                 any_ok = true;
                 r->cur_unit++;
                 r->last_ok_s = now_s();
+            } else if (res == UPLOAD_SKIPPED) {
+                u->status = UG_SKIPPED;
+                u->attempts = 0;
             } else {
                 u->status = UG_FAILED;
                 fails++;
@@ -478,7 +485,23 @@ static bool run_backend(backend_rt_t *r, int max_days,
         uploader_lease_give();
 
         res = be->day_end ? be->day_end(daystr, day_any) : UPLOAD_OK;
-        if (res != UPLOAD_OK) {
+        if (res == UPLOAD_SKIPPED) {
+            /* Backend deliberately skipped the day (e.g. legacy non-SNTv4
+             * recordings on Project S): convert newly staged UG_OK groups to
+             * UG_SKIPPED so the UI never fakes them as uploaded. */
+            bool any_newly_ok = false;
+            for (int g = 0; g < d->n_groups && g < UPLOAD_MAX_GROUPS_PER_DAY; g++) {
+                if (newly_ok[g]) { any_newly_ok = true; break; }
+            }
+            for (int g = 0; g < d->n_groups && g < UPLOAD_MAX_GROUPS_PER_DAY; g++) {
+                if (newly_ok[g] ||
+                    (!any_newly_ok && d->groups[g].be[r->slot].status == UG_PENDING)) {
+                    d->groups[g].be[r->slot].status = UG_SKIPPED;
+                    d->groups[g].be[r->slot].attempts = 0;
+                    d->dirty = true;
+                }
+            }
+        } else if (res != UPLOAD_OK) {
             /* Finalisation failed (e.g. SleepHQ process_files): the files may
              * be there but the import is not processed, so do not claim the
              * day. Roll the day's units back to pending. */
@@ -511,7 +534,8 @@ static bool run_backend(backend_rt_t *r, int max_days,
         bool ox_day_any = false;
         for (int oi = 0; oi < n_ox && fails < FAILS_BEFORE_SWITCH; oi++) {
             if (be->ox_ppg_only && !ox_refs[oi].has_ppg) continue;
-            if (upload_ox_status(&ox_refs[oi], r->slot) == UG_OK) continue;
+            uint8_t ox_st = upload_ox_status(&ox_refs[oi], r->slot);
+            if (ox_st == UG_OK || ox_st == UG_SKIPPED) continue;
             if (upload_ox_parked(&ox_refs[oi], r->slot)) continue;   /* see UPLOAD_MAX_GROUP_ATTEMPTS */
             if (strcmp(ox_day, ox_refs[oi].day) != 0) {
                 if (ox_day_any && (be->ox_day_end || be->day_end)) {
@@ -554,6 +578,8 @@ static bool run_backend(backend_rt_t *r, int max_days,
                 any_ok = true;
                 r->cur_unit++;
                 r->last_ok_s = now_s();
+            } else if (res == UPLOAD_SKIPPED) {
+                upload_ox_mark(&ox_refs[oi], r->slot, UG_SKIPPED, NULL);
             } else if (res == UPLOAD_ERR_UNIT_REJECTED) {
                 upload_ox_park(&ox_refs[oi], r->slot);
                 any_parked = true;
@@ -816,6 +842,26 @@ static void run_pass(void)
  * lease: the reconcile walks the card with opendir()/readdir(), and without
  * the lease it can run while sd_storage_format() is calling f_mkfs on the same
  * volume, which corrupts the SDMMC driver and panics this task. */
+/* If a day previously held only unsupported legacy recordings (marked
+ * UG_SKIPPED) and later receives a fresh export / EDF->SNTv4 import, re-open
+ * its skipped groups so backends like Project S re-evaluate the day. */
+static void reset_skipped_for_day(uint32_t day)
+{
+    upload_day_t *d = upload_index_day(day, false);
+    if (!d) return;
+    int nb = upload_index_backend_count();
+    for (int g = 0; g < d->n_groups; g++) {
+        for (int b = 0; b < nb && b < UPLOAD_MAX_BACKENDS; b++) {
+            if (d->groups[g].be[b].status == UG_SKIPPED) {
+                d->groups[g].be[b].status = UG_PENDING;
+                d->groups[g].be[b].attempts = 0;
+                d->dirty = true;
+            }
+        }
+    }
+    if (d->dirty) upload_index_save_day(d);
+}
+
 static void reconcile_day_leased(uint32_t day)
 {
     if (!uploader_lease_take(LEASE_WAIT_MS)) {
@@ -938,6 +984,7 @@ static void sched_task(void *arg)
             switch (ev.type) {
             case EV_EXPORT:
                 ESP_LOGI(TAG, "export complete for %08u", (unsigned)ev.day);
+                reset_skipped_for_day(ev.day);
                 reconcile_day_leased(ev.day);
                 run_pass();
                 break;
@@ -1145,11 +1192,13 @@ esp_err_t upload_sched_progress_json(char **out_json)
 
         int cpap_done = 0, cpap_total = 0;
         upload_index_backend_progress(r->slot, max_days, &cpap_done, &cpap_total);
+        int cpap_skipped = upload_index_backend_skipped(r->slot, max_days);
 
         bool sup_ox = r->be->supports_ox && r->be->put_oximetry != NULL;
         int ox_done = 0, ox_total = 0;
         if (sup_ox)
             upload_ox_backend_progress(r->slot, max_days, &ox_done, &ox_total);
+        int ox_skipped = sup_ox ? upload_ox_backend_skipped(r->slot, max_days) : 0;
 
         bool sup_st = r->be->supports_stage && r->be->put_stage != NULL;
         int st_done = 0, st_total = 0;
@@ -1164,10 +1213,12 @@ esp_err_t upload_sched_progress_json(char **out_json)
 
         cJSON_AddNumberToObject(o, "days_done", cpap_done);
         cJSON_AddNumberToObject(o, "days_total", cpap_total);
+        cJSON_AddNumberToObject(o, "days_skipped", cpap_skipped);
         cJSON_AddBoolToObject(o, "supports_ox", sup_ox);
         cJSON_AddBoolToObject(o, "ox_ppg_only", r->be->ox_ppg_only);
         cJSON_AddNumberToObject(o, "ox_done", ox_done);
         cJSON_AddNumberToObject(o, "ox_total", ox_total);
+        cJSON_AddNumberToObject(o, "ox_skipped", ox_skipped);
         cJSON_AddBoolToObject(o, "supports_stage", sup_st);
         cJSON_AddNumberToObject(o, "stage_done", st_done);
         cJSON_AddNumberToObject(o, "stage_total", st_total);

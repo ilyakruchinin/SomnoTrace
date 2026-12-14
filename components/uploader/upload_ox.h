@@ -71,6 +71,7 @@ int upload_ox_pending(const upload_ox_ref_t *refs, int n_refs, int backend_slot)
 int upload_ox_cached_pending(int backend_slot);
 void upload_ox_backend_progress(int backend_slot, int max_days,
                                 int *out_done, int *out_total);
+int upload_ox_backend_skipped(int backend_slot, int max_days);
 /* "Reset Upload State" hook (#317): clears the per-recording state files
  * under upload_state/ox AND the in-memory list, so the next reconcile
  * re-offers every recording inside the window.  upload_index_clear()

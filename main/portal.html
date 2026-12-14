@@ -4171,8 +4171,8 @@ function fmtLeft(sec) {
  * all supported streams combined, and a sub-line of per-stream counters so a
  * finished CPAP pass can never show 100% while oximetry or stages remain. */
 function renderBackendRow(b) {
-  var cDone = b.days_done || 0, cTotal = b.days_total || 0;
-  var oxDone = b.ox_done || 0, oxTotal = b.ox_total || 0;
+  var cDone = b.days_done || 0, cTotal = b.days_total || 0, cSkip = b.days_skipped || 0;
+  var oxDone = b.ox_done || 0, oxTotal = b.ox_total || 0, oxSkip = b.ox_skipped || 0;
   var stDone = b.stage_done || 0, stTotal = b.stage_total || 0;
   var uDone = (b.units_done != null) ? b.units_done : cDone;
   var uTotal = (b.units_total != null) ? b.units_total : cTotal;
@@ -4194,8 +4194,11 @@ function renderBackendRow(b) {
   } else if (uTotal === 0) {
     rightTxt = 'No data yet';
   } else if (b.pending === 0) {
+    var legacySkipped = cSkip + oxSkip;
     var skipped = uTotal - uDone;
-    rightTxt = 'Up to date (' + skipped + ' skipped)';
+    rightTxt = legacySkipped > 0
+      ? ('Up to date (' + legacySkipped + ' legacy skipped)')
+      : ('Up to date (' + skipped + ' skipped)');
     glyph = '&#10003;'; gcol = 'var(--text-muted)';
   } else {
     rightTxt = (uTotal - uDone) + ' pending';
@@ -4219,11 +4222,13 @@ function renderBackendRow(b) {
 
     var parts = [];
     var cOk = (cTotal > 0 && cDone >= cTotal) ? ' <span style="color:var(--success)">&#10003;</span>' : '';
-    parts.push('<span>CPAP: <b>' + cDone + '/' + cTotal + 'd</b>' + cOk + '</span>');
+    var cSkTag = cSkip > 0 ? ' <span style="color:var(--text-muted)">(' + cSkip + ' legacy skipped)</span>' : '';
+    parts.push('<span>CPAP: <b>' + cDone + '/' + cTotal + 'd</b>' + cSkTag + cOk + '</span>');
     if (b.supports_ox) {
       var oOk = (oxTotal > 0 && oxDone >= oxTotal) ? ' <span style="color:var(--success)">&#10003;</span>' : '';
       var oxLbl = b.ox_ppg_only ? 'PPG: ' : 'Oximetry: ';
-      parts.push('<span>' + oxLbl + '<b>' + oxDone + '/' + oxTotal + 'd</b>' + oOk + '</span>');
+      var oxSkTag = oxSkip > 0 ? ' <span style="color:var(--text-muted)">(' + oxSkip + ' legacy skipped)</span>' : '';
+      parts.push('<span>' + oxLbl + '<b>' + oxDone + '/' + oxTotal + 'd</b>' + oxSkTag + oOk + '</span>');
     }
     if (b.supports_stage) {
       var sOk = (stTotal > 0 && stDone >= stTotal) ? ' <span style="color:var(--success)">&#10003;</span>' : '';

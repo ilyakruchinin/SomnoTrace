@@ -41,13 +41,17 @@ On upload to Project S, SomnoTrace maps local SD-card files to standardized obje
 - **Oximetry (`unit_type = "ox"`):** `unit_id = <recording_id>`. Uploads `[<recording_id>_vitals.snt]`.
 - **Oximetry + Raw PPG (`unit_type = "ppg"`):** `unit_id = <recording_id>_raw_ppg`. Uploads `[<recording_id>_vitals.snt, <recording_id>_raw_ppg.snt]` atomically in a single upload batch.
 - **Canonical flash-vs-Live-PPG dedup:** Because the O2 Ring's onboard flash opens ~8–11 s later under a different `recording_id`, `oximetry_canonical.c` skips flash conversion when existing `live_ppg` recordings cover `>= 80%` of its window (or leave `< 30 s` uncovered), while still converting/uploading flash recordings that extend past an early mid-night BLE disconnect.
-- Legacy non-SNTv4 recordings fail `is_snt4_file()` and are skipped cleanly with `UPLOAD_OK`.
+- Legacy non-SNTv4 recordings fail `is_snt4_file()` and return `UPLOAD_SKIPPED` so the scheduler records `UG_SKIPPED` (`"skipped"`) instead of falsely counting them as uploaded (`UG_OK`). The UI displays skipped legacy days separately (`(N legacy skipped)`), and any subsequent `EV_EXPORT` / EDF import re-opens `UG_SKIPPED` groups on that day.
 
-### 4.3 Protocol Flow
+### 4.3 Protocol Flow & Client Telemetry Headers
 
-1. `POST /api/v1/uploads/init` submits `{ unit_type, session_date, unit_id, files: [{ name, size, md5 }], device_meta? }` and receives presigned S3 PUT URLs + `batch_id`.
-2. Firmware streams each file directly from SD to S3 over persistent TLS (`Connection: keep-alive`).
-3. `POST /api/v1/uploads/{batch_id}/complete` verifies S3 object presence/sizes and triggers cloud packing & debounced ML analysis.
+1. `GET /api/v1/me` (connection test), `POST /api/v1/uploads/init`, and `POST /api/v1/uploads/{batch_id}/complete` include:
+   - `User-Agent: SomnoTrace/<fw_version> (ESP32-S3; id=st_<12hex>)`
+   - `X-SomnoTrace-Client: fw=<fw_version>;id=st_<12hex>;snt=4;st=c<done>/<tot>/<skip>,o<done>/<tot>/<skip>,p<pend>`
+   where `st_<12hex>` is the truncated SHA-256 of `"somnotrace-device:" || wifi_sta_mac` (GDPR-safe irreversible device hash; raw MAC never leaves the device).
+2. `POST /api/v1/uploads/init` submits `{ unit_type, session_date, unit_id, files: [{ name, size, md5 }], device_meta? }` and receives presigned S3 PUT URLs + `batch_id`.
+3. Firmware streams each file directly from SD to S3 over persistent TLS (`Connection: keep-alive`).
+4. `POST /api/v1/uploads/{batch_id}/complete` verifies S3 object presence/sizes and triggers cloud packing & debounced ML analysis.
 
 ## 5. Acceptance criteria
 

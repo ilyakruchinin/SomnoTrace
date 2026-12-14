@@ -4,5 +4,5 @@ idf_component_register(
          "projects_key.c" "uploader_smb.c" "uploader_sleephq.c" "uploader_aerivue.c"
          "uploader_breathingroom.c" "uploader_projects.c"
     INCLUDE_DIRS "."
-    REQUIRES nvs_flash json esp-tls mbedtls libsmb2 esp_timer
+    REQUIRES nvs_flash json esp-tls mbedtls libsmb2 esp_timer esp_app_format esp_hw_support
 )

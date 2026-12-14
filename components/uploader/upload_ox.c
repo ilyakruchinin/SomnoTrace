@@ -219,12 +219,15 @@ static ox_state_t *state_get(const char *id, const char *day, uint32_t gen,
 
 static const char *status_name(uint8_t status)
 {
-    return status == UG_OK ? "ok" : status == UG_FAILED ? "failed" : "pending";
+    return status == UG_OK ? "ok"
+         : status == UG_SKIPPED ? "skipped"
+         : status == UG_FAILED ? "failed" : "pending";
 }
 
 static uint8_t status_parse(const char *name)
 {
     if (name && strcmp(name, "ok") == 0) return UG_OK;
+    if (name && strcmp(name, "skipped") == 0) return UG_SKIPPED;
     if (name && strcmp(name, "failed") == 0) return UG_FAILED;
     return UG_PENDING;
 }
@@ -824,7 +827,7 @@ static void ox_record_outcome(const upload_ox_ref_t *ref, int backend_slot,
             u->backend[backend_slot].attempts = UPLOAD_MAX_GROUP_ATTEMPTS;
         else if (u->backend[backend_slot].attempts < UINT8_MAX)
             u->backend[backend_slot].attempts++;
-    } else if (status != UG_OK) {
+    } else if (status != UG_OK && status != UG_SKIPPED) {
         if (u->backend[backend_slot].attempts < UINT8_MAX)
             u->backend[backend_slot].attempts++;
     }
@@ -883,7 +886,8 @@ int upload_ox_pending(const upload_ox_ref_t *refs, int n_refs, int backend_slot)
     int n = 0;
     for (int i = 0; i < n_refs; i++) {
         if (ppg_only && !refs[i].has_ppg) continue;
-        if (upload_ox_status(&refs[i], backend_slot) != UG_OK &&
+        int st = upload_ox_status(&refs[i], backend_slot);
+        if (st != UG_OK && st != UG_SKIPPED &&
             !upload_ox_parked(&refs[i], backend_slot)) n++;
     }
     return n;
@@ -905,7 +909,7 @@ int upload_ox_cached_pending(int backend_slot)
     for (ox_state_t *u = s_states; u; u = u->next) {
         if (ppg_only && !u->has_ppg) continue;
         const upload_unit_t *un = &u->backend[backend_slot];
-        if (u->in_window && un->status != UG_OK &&
+        if (u->in_window && un->status != UG_OK && un->status != UG_SKIPPED &&
             !upload_park_active(un->status == UG_FAILED, un->attempts,
                                 un->last_try_s, now)) n++;
     }
@@ -944,6 +948,36 @@ void upload_ox_backend_progress(int backend_slot, int max_days,
     }
     if (out_done) *out_done = done;
     if (out_total) *out_total = total;
+}
+
+int upload_ox_backend_skipped(int backend_slot, int max_days)
+{
+    int skipped = 0;
+    if (s_loaded && backend_slot >= 0 && backend_slot < OX_MAX_BACKENDS_LOCAL) {
+        bool ppg_only = s_backend_ppg_only[backend_slot];
+        ox_lock();
+        if (max_days > 0 && max_days != s_window_days)
+            apply_window_locked(max_days);
+        const char *cur_day = NULL;
+        bool day_terminal = true;
+        bool any_skipped = false;
+        for (ox_state_t *u = s_states; u; u = u->next) {
+            if (!u->in_window || !u->day[0]) continue;
+            if (ppg_only && !u->has_ppg) continue;
+            if (!cur_day || strcmp(u->day, cur_day) != 0) {
+                if (cur_day && day_terminal && any_skipped) skipped++;
+                cur_day = u->day;
+                day_terminal = true;
+                any_skipped = false;
+            }
+            uint8_t st = u->backend[backend_slot].status;
+            if (st == UG_SKIPPED) any_skipped = true;
+            else if (st != UG_OK) day_terminal = false;
+        }
+        if (cur_day && day_terminal && any_skipped) skipped++;
+        ox_unlock();
+    }
+    return skipped;
 }
 
 esp_err_t upload_ox_clear(void)

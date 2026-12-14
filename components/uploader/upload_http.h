@@ -95,6 +95,16 @@ int uph_request(esp_tls_t *tls, const char *host, const char *method,
                 size_t buf_cap, size_t body_cap,
                 char **body_out, size_t *body_len, bool *peer_close);
 
+/* Variant of uph_request() that appends optional CRLF-terminated extra HTTP
+ * headers (e.g., User-Agent, X-SomnoTrace-Client) before the header end. */
+int uph_request_ex(esp_tls_t *tls, const char *host, const char *method,
+                   const char *path, const char *query,
+                   const char *bearer, const char *accept,
+                   const char *extra_headers,
+                   const char *body, const char *content_type,
+                   size_t buf_cap, size_t body_cap,
+                   char **body_out, size_t *body_len, bool *peer_close);
+
 /* Stream one local file to `req_path` as a multipart/form-data request with
  * the field layout both SleepHQ and Aerivue accept:
  *

@@ -520,6 +520,35 @@ static int phase_e(void)
         CHECK(upload_ox_cached_pending(SLOT_SHQ) == N_RECS - 4,
               "immediately parked unit counted in cached pending");
     }
+
+    /* UG_SKIPPED: legacy non-SNTv4 recordings leave pending without inflating done. */
+    char id68[16], day68[12], id69[16], day69[12];
+    rec_id(68, id68, day68);
+    rec_id(69, id69, day69);
+    const upload_ox_ref_t *r68 = find_ref(refs, kept, id68);
+    const upload_ox_ref_t *r69 = find_ref(refs, kept, id69);
+    CHECK(r68 && r69, "20260818 test units missing");
+    if (r68 && r69) {
+        upload_ox_mark(r68, SLOT_SHQ, UG_SKIPPED, NULL);
+        upload_ox_mark(r69, SLOT_SHQ, UG_SKIPPED, NULL);
+        CHECK(upload_ox_status(r68, SLOT_SHQ) == UG_SKIPPED,
+              "UG_SKIPPED status not retained");
+        CHECK(upload_ox_pending(refs, kept, SLOT_SHQ) == N_RECS - 6,
+              "UG_SKIPPED unit still counts as pending");
+        CHECK(upload_ox_cached_pending(SLOT_SHQ) == N_RECS - 6,
+              "UG_SKIPPED unit counted in cached pending");
+        int done = -1, total = -1;
+        upload_ox_backend_progress(SLOT_SHQ, WINDOW, &done, &total);
+        CHECK(done == 0, "UG_SKIPPED day falsely counted as done");
+        CHECK(upload_ox_backend_skipped(SLOT_SHQ, WINDOW) == 1,
+              "upload_ox_backend_skipped did not count skipped day");
+        char spath[896], sbody[1024] = {0};
+        unit_path(spath, sizeof(spath), id68);
+        FILE *sf = fopen(spath, "r");
+        if (sf) { size_t rd = fread(sbody, 1, sizeof(sbody) - 1, sf); (void)rd; fclose(sf); }
+        CHECK(strstr(sbody, "\"s\":\"skipped\"") != NULL,
+              "UG_SKIPPED not persisted as \"skipped\"");
+    }
     free(refs);
     return g_failures;
 }

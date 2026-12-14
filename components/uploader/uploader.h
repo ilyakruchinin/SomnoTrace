@@ -61,6 +61,7 @@
 typedef enum {
     UPLOAD_OK = 0,          /* transferred, or deliberately skipped         */
     UPLOAD_NOT_CONFIGURED,  /* backend has no valid config — skipped        */
+    UPLOAD_SKIPPED,         /* unit unsupported by this backend — mark skipped */
     UPLOAD_ERR_TRANSIENT,   /* timeout / unreachable / 5xx — retry later    */
     UPLOAD_ERR_PERMANENT,   /* auth rejected / account gate — retry, surface it */
     UPLOAD_ERR_UNIT_REJECTED, /* single unit permanently rejected — park unit */

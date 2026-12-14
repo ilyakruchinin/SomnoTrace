@@ -24,6 +24,9 @@
 #include "uploader.h"
 #include "upload_paths.h"
 #include "upload_http.h"
+#include "upload_index.h"
+#include "upload_ox.h"
+#include "upload_sched.h"
 #include "projects_key.h"
 
 #include <dirent.h>
@@ -32,9 +35,12 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_tls.h"
+#include "mbedtls/sha256.h"
 #include "cJSON.h"
 
 static const char *TAG = "upload_ps";
@@ -56,6 +62,81 @@ static bool       s_api_peer_close;
 static esp_tls_t *s_s3_tls;
 static char       s_s3_host[128];
 static bool       s_s3_peer_close;
+
+/* Irreversible GDPR-safe per-device identifier: SHA-256("somnotrace-device:" || STA MAC),
+ * truncated to 12 hex characters ("st_<12hex>"). */
+static void ps_device_hash(char out[20])
+{
+    static bool s_ready = false;
+    static char s_cached[20] = "st_unknown";
+    if (!s_ready) {
+        uint8_t mac[6] = {0};
+        if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
+            static const char k_salt[] = "somnotrace-device:";
+            uint8_t digest[32] = {0};
+            mbedtls_sha256_context ctx;
+            mbedtls_sha256_init(&ctx);
+            mbedtls_sha256_starts(&ctx, 0);
+            mbedtls_sha256_update(&ctx, (const unsigned char *)k_salt, sizeof(k_salt) - 1);
+            mbedtls_sha256_update(&ctx, mac, sizeof(mac));
+            mbedtls_sha256_finish(&ctx, digest);
+            mbedtls_sha256_free(&ctx);
+            snprintf(s_cached, sizeof(s_cached),
+                     "st_%02x%02x%02x%02x%02x%02x",
+                     digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]);
+        }
+        s_ready = true;
+    }
+    strlcpy(out, s_cached, 20);
+}
+
+static void ps_sanitize_fw(const char *raw, char out[40])
+{
+    size_t j = 0;
+    if (raw) {
+        for (size_t i = 0; raw[i] && j + 1 < 40; i++) {
+            unsigned char c = (unsigned char)raw[i];
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_' || c == '+') {
+                out[j++] = (char)c;
+            }
+        }
+    }
+    if (j == 0) {
+        strlcpy(out, "0", 40);
+    } else {
+        out[j] = '\0';
+    }
+}
+
+static void ps_build_client_headers(char *out, size_t out_cap)
+{
+    const esp_app_desc_t *desc = esp_app_get_description();
+    char fw[40];
+    ps_sanitize_fw(desc ? desc->version : NULL, fw);
+
+    char dev_id[20];
+    ps_device_hash(dev_id);
+
+    char stats[48] = {0};
+    int slot = upload_index_backend_slot("projects");
+    if (slot >= 0) {
+        int max_days = uploader_max_days();
+        int c_done = 0, c_tot = 0, o_done = 0, o_tot = 0;
+        upload_index_backend_progress(slot, max_days, &c_done, &c_tot);
+        int c_skip = upload_index_backend_skipped(slot, max_days);
+        upload_ox_backend_progress(slot, max_days, &o_done, &o_tot);
+        int o_skip = upload_ox_backend_skipped(slot, max_days);
+        int pend = upload_index_backend_pending(slot, max_days) + upload_ox_cached_pending(slot);
+        snprintf(stats, sizeof(stats), ";st=c%d/%d/%d,o%d/%d/%d,p%d",
+                 c_done, c_tot, c_skip, o_done, o_tot, o_skip, pend);
+    }
+
+    snprintf(out, out_cap,
+             "User-Agent: SomnoTrace/%s (ESP32-S3; id=%s)\r\n"
+             "X-SomnoTrace-Client: fw=%s;id=%s;snt=4%s\r\n",
+             fw, dev_id, fw, dev_id, stats);
+}
 
 static void ps_close_api(void)
 {
@@ -113,11 +194,14 @@ static int ps_api_post(const char *path, const char *body,
     bool reused = (s_api_tls != NULL && !s_api_peer_close);
     if (!ps_ensure_api()) return -1;
 
+    char extra_hdrs[256];
+    ps_build_client_headers(extra_hdrs, sizeof(extra_hdrs));
+
     bool pc = false;
-    int status = uph_request(s_api_tls, s_host, "POST", path, NULL,
-                             s_token, "application/json", body,
-                             "application/json", buf_cap, body_cap,
-                             resp_out, NULL, &pc);
+    int status = uph_request_ex(s_api_tls, s_host, "POST", path, NULL,
+                                s_token, "application/json", extra_hdrs, body,
+                                "application/json", buf_cap, body_cap,
+                                resp_out, NULL, &pc);
     if (pc) s_api_peer_close = true;
     if (status < 0 && reused) {
         if (resp_out) {
@@ -127,10 +211,10 @@ static int ps_api_post(const char *path, const char *body,
         s_api_peer_close = true;
         if (!ps_ensure_api()) return -1;
         pc = false;
-        status = uph_request(s_api_tls, s_host, "POST", path, NULL,
-                             s_token, "application/json", body,
-                             "application/json", buf_cap, body_cap,
-                             resp_out, NULL, &pc);
+        status = uph_request_ex(s_api_tls, s_host, "POST", path, NULL,
+                                s_token, "application/json", extra_hdrs, body,
+                                "application/json", buf_cap, body_cap,
+                                resp_out, NULL, &pc);
         if (pc) s_api_peer_close = true;
     }
     return status;
@@ -492,7 +576,7 @@ static upload_result_t ps_day_end(const char *day, bool any_uploaded)
     char day_dir[256];
     snprintf(day_dir, sizeof(day_dir), "%s/%s", SD_STREAMS_DIR, day);
     DIR *d = opendir(day_dir);
-    if (!d) return UPLOAD_OK;
+    if (!d) return UPLOAD_SKIPPED;
 
     char (*sids)[48] = heap_caps_calloc(PS_MAX_SESSIONS_DAY, sizeof(*sids), MALLOC_CAP_SPIRAM);
     if (!sids) sids = calloc(PS_MAX_SESSIONS_DAY, sizeof(*sids));
@@ -522,6 +606,7 @@ static upload_result_t ps_day_end(const char *day, bool any_uploaded)
         "_session.json",
     };
 
+    int n_uploaded = 0;
     upload_result_t overall = UPLOAD_OK;
     for (int si = 0; si < n_sids; si++) {
         char sj_path[384];
@@ -575,9 +660,11 @@ static upload_result_t ps_day_end(const char *day, bool any_uploaded)
             overall = r;
             break;
         }
+        n_uploaded++;
     }
 
     free(sids);
+    if (overall == UPLOAD_OK && n_uploaded == 0) return UPLOAD_SKIPPED;
     return overall;
 }
 
@@ -616,7 +703,7 @@ static upload_result_t ps_put_oximetry(const upload_ox_ref_t *ref)
     if (stat(vitals_path, &vst) != 0 || !S_ISREG(vst.st_mode) ||
         vst.st_size <= 0 || !is_snt4_file(vitals_path)) {
         ESP_LOGI(TAG, "skipping legacy non-SNTv4 oximetry %s", ref->recording_id);
-        return UPLOAD_OK;
+        return UPLOAD_SKIPPED;
     }
 
     char vitals_name[96];
@@ -691,10 +778,13 @@ static bool ps_test(const uploader_config_t *cfg, char *msg, size_t msg_len)
         return false;
     }
 
+    char extra_hdrs[256];
+    ps_build_client_headers(extra_hdrs, sizeof(extra_hdrs));
+
     char *body = NULL;
-    int status = uph_request(tls, host, "GET", "/api/v1/me", NULL, tok,
-                             "application/json", NULL, NULL,
-                             PS_HDR_CAP, 4096, &body, NULL, NULL);
+    int status = uph_request_ex(tls, host, "GET", "/api/v1/me", NULL, tok,
+                                "application/json", extra_hdrs, NULL, NULL,
+                                PS_HDR_CAP, 4096, &body, NULL, NULL);
     uph_disconnect(tls);
 
     if (status == 200) {
