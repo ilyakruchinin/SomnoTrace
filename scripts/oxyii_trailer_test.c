@@ -170,6 +170,93 @@ static void test_builder_roundtrip_and_wall_timestamp(void)
           "built trailer sets OxyII type bytes");
 }
 
+static void test_stats_builder_and_checksum(void)
+{
+    static const uint8_t hdr10[10] =
+        { 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00 };
+    oxyii_stats_acc_t acc;
+    oxyii_stats_init(&acc, hdr10, sizeof(hdr10));
+
+    uint32_t expected_sum = 8u; /* sum(hdr10) */
+    uint32_t n = 1200u;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t spo2 = 97u;
+        uint8_t hr = 64u;
+        uint8_t mot = 0u;
+        if (i >= 100u && i < 110u) {
+            /* 10s of 3% drop to 94% (does not reach 4%) */
+            spo2 = 94u;
+        } else if (i >= 300u && i < 314u) {
+            /* 14s dip including 6s < 90% down to 88% (both >=3% and >=4%) */
+            spo2 = (i >= 304u && i < 310u) ? 88u : 91u;
+        } else if (i >= 600u && i < 605u) {
+            /* No-finger samples: excluded from stats, included in byte sum */
+            spo2 = 0xffu;
+            hr = 0xffu;
+        }
+        oxyii_stats_feed(&acc, spo2, hr, mot);
+        expected_sum += (uint32_t)spo2 + (uint32_t)hr + (uint32_t)mot;
+    }
+
+    oxyii_trailer_stats_t stats;
+    oxyii_stats_finish(&acc, &stats);
+
+    uint8_t raw[OXYII_TRAILER_BYTES];
+    oxyii_trailer_build_with_stats(raw, 1795827295u, n, 1u, &stats);
+
+    oxyii_trailer_t out;
+    CHECK(oxyii_trailer_parse(raw, sizeof(raw), &out), "stats trailer must parse");
+    CHECK(out.checksum == expected_sum, "checksum must equal sum of hdr10 + all body bytes");
+    CHECK(out.avg_spo2 == 97u, "avg_spo2 must be rounded valid mean (97)");
+    CHECK(out.min_spo2 == 88u, "min_spo2 must exclude 0xff and match 88");
+    CHECK(out.drops_3 == 2u, "drops_3 must detect both 3% and 8% drops");
+    CHECK(out.drops_4 == 1u && out.drops_4 <= out.drops_3,
+          "drops_4 must detect only >=4% drop");
+    CHECK(out.seconds_below_90 == 6u, "seconds_below_90 must equal 6s");
+    CHECK(out.episodes_below_90 == 1u, "episodes_below_90 must equal 1");
+    CHECK(out.o2_score_x10 >= 10u && out.o2_score_x10 <= 99u,
+          "o2_score_x10 must be in [10, 99] with drops present");
+    CHECK(out.avg_hr == 64u, "avg_hr must equal valid mean 64");
+}
+
+static void test_stats_clean_night_and_all_invalid(void)
+{
+    static const uint8_t hdr10[10] =
+        { 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00 };
+    oxyii_stats_acc_t acc;
+    oxyii_trailer_stats_t stats;
+    uint8_t raw[OXYII_TRAILER_BYTES];
+    oxyii_trailer_t out;
+
+    /* 1-hour clean night */
+    oxyii_stats_init(&acc, hdr10, sizeof(hdr10));
+    for (uint32_t i = 0; i < 3600u; i++) {
+        oxyii_stats_feed(&acc, 98u, 60u, 0u);
+    }
+    oxyii_stats_finish(&acc, &stats);
+    oxyii_trailer_build_with_stats(raw, 1795827295u, 3600u, 1u, &stats);
+    CHECK(oxyii_trailer_parse(raw, sizeof(raw), &out), "clean night parses");
+    CHECK(out.avg_spo2 == 98u && out.min_spo2 == 98u, "clean night SpO2=98");
+    CHECK(out.drops_3 == 0u && out.drops_4 == 0u, "clean night has 0 drops");
+    CHECK(out.seconds_below_90 == 0u && out.episodes_below_90 == 0u, "no <90s");
+    CHECK(out.o2_score_x10 == 100u, "clean night O2 score is 100 (10.0)");
+    CHECK(out.avg_hr == 60u, "clean night HR=60");
+
+    /* All-invalid session (all 0xff) */
+    oxyii_stats_init(&acc, hdr10, sizeof(hdr10));
+    for (uint32_t i = 0; i < 100u; i++) {
+        oxyii_stats_feed(&acc, 0xffu, 0xffu, 0u);
+    }
+    oxyii_stats_finish(&acc, &stats);
+    oxyii_trailer_build_with_stats(raw, 1795827295u, 100u, 1u, &stats);
+    CHECK(oxyii_trailer_parse(raw, sizeof(raw), &out), "all-invalid parses");
+    CHECK(out.avg_spo2 == 0u && out.min_spo2 == 0u && out.o2_score_x10 == 0u &&
+          out.avg_hr == 0u && out.drops_3 == 0u && out.drops_4 == 0u,
+          "all-invalid leaves summary stats zero");
+    CHECK(out.checksum == 8u + 100u * (255u + 255u),
+          "all-invalid checksum includes hdr10 and all body bytes");
+}
+
 int main(void)
 {
     test_rejects_without_magic();
@@ -179,6 +266,8 @@ int main(void)
     test_implausible_interval_degrades_to_1hz();
     test_one_hz_is_unchanged();
     test_builder_roundtrip_and_wall_timestamp();
+    test_stats_builder_and_checksum();
+    test_stats_clean_night_and_all_invalid();
 
     if (g_failures) {
         printf("oxyii_trailer tests FAILED (%d)\n", g_failures);

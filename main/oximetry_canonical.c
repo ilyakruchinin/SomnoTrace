@@ -647,6 +647,7 @@ typedef struct {
     char stage_pointer[OXIMETRY_CANONICAL_MAX_PATH];
     char pi_tmp[OXIMETRY_CANONICAL_MAX_PATH];
     char replaced_path[OXIMETRY_CANONICAL_MAX_PATH];
+    oxyii_stats_acc_t stats_acc;
 } convert_ctx_t;
 
 /* ── VLD3 (Gen1 Legacy) source validation and conversion ──────────── */
@@ -1705,6 +1706,7 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
 
     static const uint8_t hdr10[OX_SOURCE_HEADER] =
         { 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00 };
+    oxyii_stats_init(&p->stats_acc, hdr10, sizeof(hdr10));
     bool ok = fwrite(hdr10, 1, sizeof(hdr10), bin) == sizeof(hdr10);
     uint32_t count = 0;
     int64_t prev_sec = -1;
@@ -1754,6 +1756,7 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
                     ok = false;
                     break;
                 }
+                oxyii_stats_feed(&p->stats_acc, pad[0], pad[1], pad[2]);
                 count++;
             }
             if (!ok) break;
@@ -1769,6 +1772,7 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
             ok = false;
             break;
         }
+        oxyii_stats_feed(&p->stats_acc, rec3[0], rec3[1], rec3[2]);
         prev_sec = cur_sec;
         memcpy(prev_rec3, rec3, sizeof(prev_rec3));
         prev_pi_x100 = pi_x100;
@@ -1781,7 +1785,9 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
         uint32_t wall_ts = oximetry_filename_wall_epoch_s(recording_id);
         if (wall_ts > 0 && lead_skip_s > 0 && lead_skip_s <= 86400)
             wall_ts += (uint32_t)lead_skip_s;
-        oxyii_trailer_build(trailer, wall_ts, count, 1u);
+        oxyii_trailer_stats_t stats;
+        oxyii_stats_finish(&p->stats_acc, &stats);
+        oxyii_trailer_build_with_stats(trailer, wall_ts, count, 1u, &stats);
         if (fwrite(trailer, 1, sizeof(trailer), bin) != sizeof(trailer) ||
             fflush(bin) != 0 || fsync(fileno(bin)) != 0 ||
             fflush(pi_f) != 0)
@@ -1957,18 +1963,26 @@ static void repair_live_source_bin_trailer(const char *record_path,
         char man[OXIMETRY_CANONICAL_MAX_PATH];
         char pi[OXIMETRY_CANONICAL_MAX_PATH];
         uint8_t io_buf[4096];
+        oxyii_stats_acc_t acc;
     };
     struct repair_paths *rp = heap_caps_malloc(sizeof(*rp), MALLOC_CAP_SPIRAM);
     if (!rp) rp = malloc(sizeof(*rp));
     if (!rp) return;
 
     int gen = 1;
+    bool is_live_source = false;
     if (path_join2(rp->ptr, sizeof(rp->ptr), record_path, "recording.json")) {
         cJSON *p = read_json_file(rp->ptr);
         if (p) {
             cJSON *ag = cJSON_GetObjectItemCaseSensitive(p, "active_generation");
             if (cJSON_IsNumber(ag) && ag->valueint >= 1 && ag->valueint <= 64)
                 gen = ag->valueint;
+            cJSON *sk = cJSON_GetObjectItemCaseSensitive(p, "source_kind");
+            if (cJSON_IsString(sk) && sk->valuestring &&
+                (strcmp(sk->valuestring, "live_ppg") == 0 ||
+                 strcmp(sk->valuestring, "live_metrics_fallback") == 0)) {
+                is_live_source = true;
+            }
             cJSON_Delete(p);
         }
     }
@@ -2000,10 +2014,14 @@ static void repair_live_source_bin_trailer(const char *record_path,
     uint8_t trailer[OX_SOURCE_TRAILER];
     oxyii_trailer_t tr;
     off_t body_end = st.st_size - (off_t)OX_SOURCE_TRAILER;
-    bool need_repair = fseek(in, body_end, SEEK_SET) == 0 &&
-                       fread(trailer, 1, sizeof(trailer), in) == sizeof(trailer) &&
-                       oxyii_trailer_parse(trailer, sizeof(trailer), &tr) &&
-                       tr.start_wall_s == 0;
+    bool parsed_tr = fseek(in, body_end, SEEK_SET) == 0 &&
+                     fread(trailer, 1, sizeof(trailer), in) == sizeof(trailer) &&
+                     oxyii_trailer_parse(trailer, sizeof(trailer), &tr);
+    bool need_ts = parsed_tr && tr.start_wall_s == 0;
+    bool need_stats = parsed_tr && is_live_source &&
+                      tr.checksum == 0 && tr.avg_spo2 == 0 &&
+                      tr.min_spo2 == 0 && tr.sample_count > 0;
+    bool need_repair = need_ts || need_stats;
     if (!need_repair) {
         fclose(in);
         free(rp);
@@ -2025,6 +2043,12 @@ static void repair_live_source_bin_trailer(const char *record_path,
 
     bool ok = true;
     off_t rem = body_end;
+    off_t pos = 0;
+    uint8_t r3[3];
+    size_t r3_n = 0;
+    if (need_stats) {
+        oxyii_stats_init(&rp->acc, NULL, 0);
+    }
     while (rem > 0) {
         size_t chunk = (rem > (off_t)sizeof(rp->io_buf)) ? sizeof(rp->io_buf) : (size_t)rem;
         if (fread(rp->io_buf, 1, chunk, in) != chunk ||
@@ -2032,19 +2056,41 @@ static void repair_live_source_bin_trailer(const char *record_path,
             ok = false;
             break;
         }
+        if (need_stats) {
+            for (size_t i = 0; i < chunk; i++, pos++) {
+                if (pos < (off_t)OX_SOURCE_HEADER) {
+                    rp->acc.checksum += rp->io_buf[i];
+                } else {
+                    r3[r3_n++] = rp->io_buf[i];
+                    if (r3_n == 3u) {
+                        oxyii_stats_feed(&rp->acc, r3[0], r3[1], r3[2]);
+                        r3_n = 0;
+                    }
+                }
+            }
+        }
         rem -= (off_t)chunk;
     }
     fclose(in);
 
+    oxyii_trailer_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
     if (ok) {
-        trailer[OXYII_TRAILER_TIMESTAMP_OFFSET + 0] = (uint8_t)(wall_ts & 0xffu);
-        trailer[OXYII_TRAILER_TIMESTAMP_OFFSET + 1] = (uint8_t)((wall_ts >> 8) & 0xffu);
-        trailer[OXYII_TRAILER_TIMESTAMP_OFFSET + 2] = (uint8_t)((wall_ts >> 16) & 0xffu);
-        trailer[OXYII_TRAILER_TIMESTAMP_OFFSET + 3] = (uint8_t)((wall_ts >> 24) & 0xffu);
-        if (trailer[OXYII_TRAILER_INTERVAL_OFFSET + 1] == 0 &&
-            trailer[OXYII_TRAILER_INTERVAL_OFFSET + 2] == 0) {
-            trailer[OXYII_TRAILER_INTERVAL_OFFSET + 1] = 0x01;
-            trailer[OXYII_TRAILER_INTERVAL_OFFSET + 2] = 0x03;
+        if (need_stats) {
+            uint32_t eff_ts = need_ts ? wall_ts : tr.start_wall_s;
+            uint8_t iv = tr.interval_valid ? tr.interval_s : 1u;
+            oxyii_stats_finish(&rp->acc, &stats);
+            oxyii_trailer_build_with_stats(trailer, eff_ts, tr.sample_count, iv, &stats);
+        } else if (need_ts) {
+            trailer[OXYII_TRAILER_TIMESTAMP_OFFSET + 0] = (uint8_t)(wall_ts & 0xffu);
+            trailer[OXYII_TRAILER_TIMESTAMP_OFFSET + 1] = (uint8_t)((wall_ts >> 8) & 0xffu);
+            trailer[OXYII_TRAILER_TIMESTAMP_OFFSET + 2] = (uint8_t)((wall_ts >> 16) & 0xffu);
+            trailer[OXYII_TRAILER_TIMESTAMP_OFFSET + 3] = (uint8_t)((wall_ts >> 24) & 0xffu);
+            if (trailer[OXYII_TRAILER_INTERVAL_OFFSET + 1] == 0 &&
+                trailer[OXYII_TRAILER_INTERVAL_OFFSET + 2] == 0) {
+                trailer[OXYII_TRAILER_INTERVAL_OFFSET + 1] = 0x01;
+                trailer[OXYII_TRAILER_INTERVAL_OFFSET + 2] = 0x03;
+            }
         }
         if (fwrite(trailer, 1, sizeof(trailer), out) != sizeof(trailer) ||
             fflush(out) != 0 || fsync(fileno(out)) != 0)
@@ -2089,8 +2135,12 @@ static void repair_live_source_bin_trailer(const char *record_path,
         }
     }
 
-    ESP_LOGI(TAG, "repaired zero trailer timestamp in %s (ts=%lu)",
-             recording_id, (unsigned long)wall_ts);
+    ESP_LOGI(TAG, "repaired trailer in %s (ts=%u->%lu stats=%d avg=%u min=%u d3=%u d4=%u score=%u)",
+             recording_id, (unsigned)tr.start_wall_s,
+             (unsigned long)(need_ts ? wall_ts : tr.start_wall_s),
+             (int)need_stats, (unsigned)stats.avg_spo2, (unsigned)stats.min_spo2,
+             (unsigned)stats.drops_3, (unsigned)stats.drops_4,
+             (unsigned)stats.o2_score_x10);
     free(rp);
 }
 
