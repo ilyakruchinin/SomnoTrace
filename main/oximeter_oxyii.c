@@ -1493,18 +1493,6 @@ static esp_err_t do_erase_nvs(void *arg)
     return e;
 }
 
-static esp_err_t do_save_probe_mode(void *arg)
-{
-    uint8_t mode = (uint8_t)(intptr_t)arg;
-    nvs_handle_t h;
-    esp_err_t e = nvs_open(OX_NVS_NS, NVS_READWRITE, &h);
-    if (e != ESP_OK) return e;
-    nvs_set_u8(h, "probe_mode", mode);
-    e = nvs_commit(h);
-    nvs_close(h);
-    return e;
-}
-
 static void load_paired_from_nvs(void)
 {
     nvs_handle_t h;
@@ -1546,9 +1534,6 @@ static void load_paired_from_nvs(void)
     } else {
         s_serial[0] = '\0';
     }
-    uint8_t pm;
-    if (nvs_get_u8(h, "probe_mode", &pm) == ESP_OK && pm <= OX_PROBE_LIVE_PPG)
-        s_probe_mode = (ox_probe_mode_t)pm;
     nvs_close(h);
     nvs_writer_unlock();
 
@@ -2532,7 +2517,7 @@ static bool oxyii_try_off_finger_pull(const char *cand_addr, bool *pulled_any,
     return oxyii_finalize_pull_loop(pulled_any, was_worn, reworn);
 }
 
-/* Shared off-finger pull tail for OX_PROBE_PERSISTENT and OX_PROBE_LIVE_PPG. */
+/* Off-finger pull tail for OX_PROBE_PERSISTENT (OX_PROBE_LIVE_PPG finalizes live-only). */
 static void oxyii_handle_off_finger_sync(const char *cand_addr,
                                          const ble_addr_t *target,
                                          bool session_already_open,
@@ -3315,8 +3300,6 @@ static esp_err_t oxyii_set_probe_mode(ox_probe_mode_t mode)
     if (mode == s_probe_mode)
         return ESP_OK;
     s_probe_mode = mode;
-    /* Persist to NVS (fire-and-forget; nvs_writer_run handles flash safety). */
-    nvs_writer_run(do_save_probe_mode, (void *)(intptr_t)mode);
     const char *label = mode == OX_PROBE_LIVE_PPG ? "live_ppg"
                         : (mode == OX_PROBE_PERSISTENT ? "persistent" : "legacy");
     ESP_LOGI(TAG, "probe mode set to %s", label);

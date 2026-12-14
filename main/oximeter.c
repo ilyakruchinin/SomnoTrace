@@ -30,6 +30,7 @@
 
 #include "oximeter.h"
 #include "oximeter_internal.h"
+#include "uploader.h"
 
 #include "esp_log.h"
 #include "nvs_flash.h"
@@ -94,6 +95,7 @@ esp_err_t oximeter_init(void)
     load_driver_type();
     oxyii_driver_ops.init();
     legacy_driver_ops.init();
+    oximeter_sync_probe_mode();
     return ESP_OK;
 }
 
@@ -408,4 +410,20 @@ esp_err_t oximeter_set_probe_mode(ox_probe_mode_t mode)
     if (s_active != &legacy_driver_ops)
         legacy_driver_ops.set_probe_mode(mode);
     return rc_active;
+}
+
+ox_probe_mode_t oximeter_sync_probe_mode(void)
+{
+    /* Read directly from NVS rather than uploader_is_projects_configured():
+     * oximeter_init() runs at boot before uploader_init() populates s_config,
+     * and ps_enabled defaults to true even when no Project S key is stored. */
+    uploader_config_t cfg;
+    bool ps_active = (uploader_load_config(&cfg) == ESP_OK &&
+                      cfg.ps_enabled && cfg.ps_key[0] != '\0');
+    ox_probe_mode_t target = ps_active ? OX_PROBE_LIVE_PPG : OX_PROBE_PERSISTENT;
+    oximeter_set_probe_mode(target);
+    ESP_LOGI(TAG, "recording mode: %s (Project S %s)",
+             target == OX_PROBE_LIVE_PPG ? "live_ppg" : "persistent",
+             ps_active ? "active" : "inactive");
+    return target;
 }

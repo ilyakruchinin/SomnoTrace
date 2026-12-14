@@ -765,14 +765,6 @@ Scan for O2 Ring
 <button class="btn btn-primary btn-sm" type="button" id="btn-ox-pair" style="display:none;margin-top:8px" onclick="oxPair()">Pair Device</button>
 </div>
 </div>
-<div class="form-group" id="ox-mode-group" style="margin-top:10px">
-<label for="ox-rec-mode">Recording Mode</label>
-<select id="ox-rec-mode" class="form-control" onchange="oxSetMode(this.value)">
-<option value="persistent">Download after sleep (standard)</option>
-<option value="live_ppg">Live PPG Recording (compressed raw PPG + vitals to /PPG/)</option>
-</select>
-<div id="ox-mode-hint" style="font-size:.78rem;color:var(--text-muted);margin-top:4px">Standard mode downloads stored oximetry after you take the ring off. Live PPG (Gen1 &amp; Gen2) streams lossless 150 Hz raw IR+Red PPG (+ 3-axis ACC on Gen2) into /PPG/ .ppg.gz, builds live 1 Hz vitals + Perfusion Index (PI%) into 6-ch SNTv3 on finish (skipping post-session ring downloads), and updates Web UI &amp; uploads immediately.</div>
-</div>
 <button class="btn btn-danger btn-sm" type="button" id="btn-ox-forget" style="display:none;margin-top:10px;width:fit-content" onclick="oxForget()">Unpair Device</button>
 <div id="ox-status" class="status-msg"></div>
 </div>
@@ -934,7 +926,7 @@ Project S Upload <span class="badge badge-orange" style="margin-top:0;margin-lef
 <label for="ps-enabled">Enable Project S Upload</label>
 <label class="toggle"><input type="checkbox" id="ps-enabled" checked onchange="markDirty(this);toggleCardDisabled('ps-card','ps-enabled')"><span class="toggle-slider"></span></label>
 </div>
-<p class="card-desc">Automatically upload CPAP (SNTv2) sessions and Live PPG recordings (invite-only closed beta).</p>
+<p class="card-desc">Automatically upload CPAP (SNTv2) sessions and Live PPG recordings (invite-only closed beta). When enabled with a key, a paired O2 Ring automatically records Live PPG; otherwise it uses standard download-after-sleep mode.</p>
 <div class="form-group">
 <label class="pw-label"><span>Project S Key</span><button type="button" id="ps-key-clear" class="pw-clear-btn" style="display:none" onclick="clearStoredPw('ps-key')">Clear</button></label>
 <div class="pw-wrap">
@@ -951,7 +943,7 @@ Project S Upload <span class="badge badge-orange" style="margin-top:0;margin-lef
 </div>
 <div style="margin-top:14px;padding:10px 14px;border-radius:8px;background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.35);font-size:.8rem;line-height:1.5;color:var(--text-muted)">
 <div style="margin-bottom:6px"><span style="font-weight:600;color:var(--warning,#fbbf24)">Closed Beta — invite only.</span> Project S is currently limited to invited beta testers; public sign-ups are not open yet.</div>
-<div>If you have a beta invite, paste your <code>ps1_…</code> setup key above. Live PPG recordings and SNTv2 CPAP streams are tracked independently from regular oximetry uploads.</div>
+<div>If you have a beta invite, paste your <code>ps1_…</code> setup key above. Live PPG recordings and SNTv2 CPAP streams are uploaded automatically to Project S; other upload destinations continue to receive standard 1 Hz oximetry files.</div>
 </div>
 </div>
 <div class="card sta-only" id="partner-links-card" style="grid-column:1/-1">
@@ -3404,19 +3396,9 @@ function oxScan() {
 function oxPair() {
   var sel = document.getElementById('ox-dev');
   if (!sel || !sel.value) { oxStatusMsg('Select a device first'); return; }
-  var modeEl = document.getElementById('ox-rec-mode');
-  var mode = modeEl ? modeEl.value : 'persistent';
   oxStatusMsg('Connecting…');
-  fetch('/api/ox/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ addr: sel.value, type: 'auto', probe_mode: mode }) })
+  fetch('/api/ox/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ addr: sel.value, type: 'auto' }) })
     .then(function(r){ return r.json(); }).then(function() { oxPoll(); }).catch(function() { oxStatusMsg('Pair failed'); });
-}
-
-function oxSetMode(mode) {
-  fetch('/api/ox/probe-mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: mode }) })
-    .then(function(r){ return r.json(); })
-    .then(function(d) {
-      if (d && d.ok) oxStatusMsg(mode === 'live_ppg' ? 'Mode: Live PPG Recording' : 'Mode: Download after sleep');
-    }).catch(function() { oxStatusMsg('Failed to save recording mode'); });
 }
 
 function oxForget() {
@@ -3440,13 +3422,6 @@ function updateOxUI(ox) {
   var paired = document.getElementById('ox-paired');
   var unp = document.getElementById('ox-unpaired');
   var fgt = document.getElementById('btn-ox-forget');
-  var modeGroup = document.getElementById('ox-mode-group');
-  var modeSel = document.getElementById('ox-rec-mode');
-
-  if (modeGroup) modeGroup.style.display = '';
-  if (modeSel && ox.probe_mode && document.activeElement !== modeSel) {
-    if (ox.probe_mode === 'live_ppg' || ox.probe_mode === 'persistent') modeSel.value = ox.probe_mode;
-  }
 
   if (ox.state === 'error') {
     if (oxPollTimer) clearInterval(oxPollTimer);

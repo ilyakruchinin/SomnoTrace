@@ -1695,15 +1695,7 @@ static esp_err_t ox_pair_handler(httpd_req_t *req)
         else if (strcmp(type->valuestring, "auto") == 0)
             driver = OX_DRIVER_AUTO;
     }
-    cJSON *pm_j = j ? cJSON_GetObjectItem(j, "probe_mode") : NULL;
-    if (cJSON_IsString(pm_j)) {
-        if (strcmp(pm_j->valuestring, "live_ppg") == 0)
-            oximeter_set_probe_mode(OX_PROBE_LIVE_PPG);
-        else if (strcmp(pm_j->valuestring, "persistent") == 0)
-            oximeter_set_probe_mode(OX_PROBE_PERSISTENT);
-        else if (strcmp(pm_j->valuestring, "legacy") == 0)
-            oximeter_set_probe_mode(OX_PROBE_LEGACY);
-    }
+    oximeter_sync_probe_mode();
     esp_err_t e = oximeter_pair(addr->valuestring, driver);
     cJSON_Delete(j);
     if (e != ESP_OK) {
@@ -1725,38 +1717,17 @@ static esp_err_t ox_forget_handler(httpd_req_t *req)
 
 static esp_err_t ox_probe_mode_handler(httpd_req_t *req)
 {
+    /* Legacy endpoint kept for cached browser tabs: recording mode is now
+     * automatically derived from Project S configuration rather than a
+     * manual UI selector. */
     char body[64];
-    if (recv_body(req, body, sizeof(body)) != ESP_OK) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "recv failed");
-        return ESP_FAIL;
-    }
-    cJSON *j = cJSON_Parse(body);
-    cJSON *mode = j ? cJSON_GetObjectItem(j, "mode") : NULL;
-    if (!cJSON_IsString(mode)) {
-        if (j) cJSON_Delete(j);
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "missing 'mode'");
-        return ESP_FAIL;
-    }
-    ox_probe_mode_t pm;
-    if (strcmp(mode->valuestring, "live_ppg") == 0)
-        pm = OX_PROBE_LIVE_PPG;
-    else if (strcmp(mode->valuestring, "persistent") == 0)
-        pm = OX_PROBE_PERSISTENT;
-    else if (strcmp(mode->valuestring, "legacy") == 0)
-        pm = OX_PROBE_LEGACY;
-    else {
-        cJSON_Delete(j);
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid mode");
-        return ESP_FAIL;
-    }
-    cJSON_Delete(j);
-    esp_err_t e = oximeter_set_probe_mode(pm);
-    if (e != ESP_OK) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "save failed");
-        return ESP_FAIL;
-    }
+    if (req->content_len > 0)
+        (void)recv_body(req, body, sizeof(body));
+    ox_probe_mode_t pm = oximeter_sync_probe_mode();
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_sendstr(req, "{\"ok\":true}");
+    httpd_resp_sendstr(req, pm == OX_PROBE_LIVE_PPG
+                       ? "{\"ok\":true,\"probe_mode\":\"live_ppg\"}"
+                       : "{\"ok\":true,\"probe_mode\":\"persistent\"}");
     return ESP_OK;
 }
 
@@ -2360,6 +2331,10 @@ static esp_err_t upload_config_post_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
     free(body);
+
+    /* Re-derive oximeter mode immediately so toggling Project S or changing
+     * its key takes effect without requiring a reboot. */
+    oximeter_sync_probe_mode();
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);

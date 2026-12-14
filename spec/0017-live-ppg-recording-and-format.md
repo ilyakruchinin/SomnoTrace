@@ -3,12 +3,12 @@
 - **Status:** Implemented
 - **Author(s):** Ilya Kruchinin (@ilyakruchinin)
 - **Created:** 2026-12-01
-- **Last updated:** 2026-12-01
+- **Last updated:** 2026-12-14
 - **Related specs:** `0003-o2ring-ble-sync.md`, `0018-upload-projects.md`
 
 ## 1. Summary
 
-When **Live PPG Recording** (`OX_PROBE_LIVE_PPG`) is selected in the SomnoTrace Web UI, the firmware holds a persistent BLE GATT connection while the oximeter ring is worn, captures lossless 150 Hz dual-wavelength optical PPG (IR + Red), 1 Hz vitals + live optical Perfusion Index (`PI%`), and — on Gen2 — 3-axis accelerometer samples into `/PPG/YYYYMMDD/raw_ppg_<id>.ppg.gz` (multi-member gzip containing `PPG1` and `ACC1` chunks) and `/PPG/YYYYMMDD/metrics_<id>.csv`. On confirmed sleep end, Live PPG finalizes **live-only** straight into canonical 6-channel `SNTv3` (including `perfusion_index`), skipping post-session ring file downloads completely.
+When **Project S (SomnoClub)** is enabled and configured (`ps_enabled && ps_key != ""`), SomnoTrace automatically selects **Live PPG Recording** (`OX_PROBE_LIVE_PPG`): the firmware holds a persistent BLE GATT connection while the oximeter ring is worn, captures lossless 150 Hz dual-wavelength optical PPG (IR + Red), 1 Hz vitals + live optical Perfusion Index (`PI%`), and — on Gen2 — 3-axis accelerometer samples into `/PPG/YYYYMMDD/raw_ppg_<id>.ppg.gz` (multi-member gzip containing `PPG1` and `ACC1` chunks) and `/PPG/YYYYMMDD/metrics_<id>.csv`. On confirmed sleep end, Live PPG finalizes **live-only** straight into canonical Format A `source.bin` (with summary stats in its 48-byte trailer) and 6-channel `SNTv4` `vitals.snt` (including `perfusion_index`), skipping post-session ring file downloads completely. When Project S is disabled or has no key configured, SomnoTrace automatically selects `OX_PROBE_PERSISTENT` (download after sleep, no `/PPG/` recording). Only Project S receives raw PPG streams; all other upload destinations receive standard 1 Hz oximetry files only.
 
 ## 2. Motivation / goals
 
@@ -20,7 +20,7 @@ When **Live PPG Recording** (`OX_PROBE_LIVE_PPG`) is selected in the SomnoTrace 
 
 ## 3. Non-goals
 
-- In-browser waveform plotting UI (`portal.html` only exposes the Recording Mode toggle).
+- In-browser waveform plotting UI or manual Recording Mode selection in `portal.html` (mode is derived automatically from Project S status).
 - Adding high-rate ACC hardware support to Gen1 rings where firmware does not expose an accelerometer stream.
 - Writing device settings (`0x16` / `SET_CONFIG` / `0x18` factory reset) during PPG capture.
 
@@ -141,7 +141,7 @@ const raw = new Uint8Array(await new Response(
 
 ## 6. Acceptance Criteria
 
-- [x] `OX_PROBE_LIVE_PPG` is selectable in the Web UI and `/api/ox/pair` / `/api/ox/probe-mode` for both Gen1 and Gen2 rings.
+- [x] `OX_PROBE_LIVE_PPG` is automatically selected whenever Project S (SomnoClub) upload is enabled and configured (`ps_enabled && ps_key != ""`), and `OX_PROBE_PERSISTENT` (download after sleep) is automatically selected otherwise; the manual Recording Mode selector is removed from `portal.html` and `/api/ox/probe-mode` ignores client-supplied overrides.
 - [x] Gen2 enables `0x10(0x0D)` auto-push (`0x11` vitals + `0x13` 150 Hz PPG + `0x14` 3-axis ACC) with automatic fallback to `0x04` + burst-drained `0x05`; Gen1 uses `write-without-response` when advertised and burst-drains `0x1C(0x00)`.
 - [x] `OX_PROBE_LIVE_PPG` skips post-session ring file downloads, disconnects immediately on confirmed off-finger, and emits 6-channel `SNTv3`/`SNTv4` (`vitals.snt` + `perfusion_index`).
 - [x] Duplicate flash downloads already covered `>= 80%` (or `< 30 s` uncovered) by a ready `live_ppg` recording are skipped in `oximetry_canonical.c`, while longer flash downloads following an early Live PPG BLE disconnect are preserved.
@@ -154,6 +154,7 @@ const raw = new Uint8Array(await new Response(
 
 ## 8. Changelog
 
+- 2026-12-14: Removed the manual O2 Ring Recording Mode selector from `portal.html`; mode is now derived automatically from Project S (SomnoClub) configuration (`OX_PROBE_LIVE_PPG` when `ps_enabled && ps_key != ""`, otherwise `OX_PROBE_PERSISTENT`).
 - 2026-12-09: Documented canonical duplicate-flash suppression when ready `live_ppg` recordings cover `>= 80%` (or leave `< 30 s` uncovered), preserving flash downloads after early mid-night Live PPG disconnects.
 - 2026-12-01: Added Gen2 `0x10(0x0D)`/`0x14` 3-axis ACC (`ACC1` chunks), fixed `0x05`/`0x13` offset-2 header layout, added Gen1 `write-no-rsp` + exhaustive ACC absence documentation, and switched `OX_PROBE_LIVE_PPG` to live-only 6-channel `SNTv3` (+ optical IR `PI%`) finalization.
 - 2026-12-01: Initial implementation covering Gen1 (`0x17`/`0x1C`), Gen2 (`0x04`/`0x05` burst-drain), and `PPG1` `.ppg.gz` binary format.
