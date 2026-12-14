@@ -72,6 +72,7 @@
 
 #include "cJSON.h"
 #include "edf_import.h"
+#include "as11_time.h"
 #include "source_store.h"
 #include "snt_format.h"
 #include "snt4_reader.h"
@@ -4710,6 +4711,212 @@ static void phase_aborted_stub_and_bounce(void)
     printf("Aborted stub & bounce association OK (%d checks)\n", g_checks);
 }
 
+static void phase_as10_and_cross_noon_fixes(void)
+{
+    char dir[256], dir2[256], p0[700], p1[700];
+    int units;
+
+    /* 1. AS10 + SomnoBridge "UTC0" under CST6CDT with +6h 36.445s raw drift:
+     *    imp_parse_tz_offset("UTC0") compensates -6h, leaving real UTC epoch and
+     *    device_tz_delta_ms == 0 so Dashboard displays +36.4s instead of +6h 36s. */
+    fresh_tree();
+    setenv("TZ", "CST6CDT,M3.2.0,M11.1.0", 1);
+    tzset();
+    snprintf(dir, sizeof(dir), "%s/20261206", DATALOG_DAY);
+    build_session_dir(dir, "20261206_213657", "20261206_213650", true,
+                      2026, 12, 6);
+    set_fixture_recording_id(dir, "SRN=22161122334 MID=24 VID=1");
+    snprintf(p0, sizeof(p0), "%s/_bridge_drift.json", dir);
+    FILE *df = fopen(p0, "w");
+    CHECK(df != NULL, "write AS10 UTC0 bridge drift sidecar");
+    if (df) {
+        fputs("{\"estimate\":{\"estimate_state\":\"provisional\","
+              "\"clock_drift_ms\":\"21636445\",\"accuracy_half_ms\":198,"
+              "\"timezone_rule\":\"UTC0\",\"timezone_confirmed\":true}}", df);
+        fclose(df);
+    }
+    edf_import_ctx_t *c = edf_import_ctx_create();
+    edf_import_unit_t t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    snprintf(p1, sizeof(p1), "%s/20261206/20261206_213726_session.json",
+             SD_STREAMS_DIR);
+    cJSON *m = parse_json_file(p1);
+    CHECK(t.sessions_imported == 1 && m != NULL,
+          "AS10 UTC0 session lands at real CST time (no +6h shift)");
+    if (m) {
+        const cJSON *v = cJSON_GetObjectItemCaseSensitive(m, "clock_drift_ms");
+        CHECK(v && (int64_t)v->valuedouble == 36445,
+              "AS10 UTC0 cancels -6h host offset leaving +36445ms RTC drift");
+        v = cJSON_GetObjectItemCaseSensitive(m, "device_tz_delta_ms");
+        CHECK(v && (int64_t)v->valuedouble == 0,
+              "AS10 UTC0 sets device_tz_delta_ms=0 for Dashboard readout");
+        v = cJSON_GetObjectItemCaseSensitive(m, "device_tz_rule");
+        CHECK(v && cJSON_IsString(v) && !strcmp(v->valuestring, "UTC0"),
+              "AS10 UTC0 device rule recorded");
+        cJSON_Delete(m);
+    }
+    setenv("TZ", "UTC", 1);
+    tzset();
+
+    /* 2. Pass C: 1 EVE+CSL + 2 full BRP+PLD+SAD wave clusters in one MaskOn..MaskOff
+     *    interval (exact 8-file / 3-cluster AS10 deadlock pattern) imports both. */
+    fresh_tree();
+    snprintf(dir, sizeof(dir), "%s/%s", DATALOG_DAY, DAY);
+    build_session_dir(dir, "20240115_221012", "20240115_221000", true,
+                      2024, 1, 15);
+    build_session_dir(dir, "20240115_221830", "20240115_221830", true,
+                      2024, 1, 15);
+    remove_fixture_kind(dir, "20240115_221830", "EVE");
+    remove_fixture_kind(dir, "20240115_221830", "CSL");
+    set_fixture_recording_id(dir, "SRN=22161122334 MID=24 VID=1");
+    {
+        static int16_t date[] = {19737}, mode[] = {3};
+        int16_t on[] = {610, -1}, off[] = {700, -1};
+        const fx_sig_t sig[] = {
+            { "Date", "d", 0, 32767, 0, 32767, 1, date, NULL, 0 },
+            { "Mode", "", 0, 32, 0, 32, 1, mode, NULL, 0 },
+            { "MaskOn", "min", 0, 1440, 0, 1440, 2, on, NULL, 0 },
+            { "MaskOff", "min", 0, 1440, 0, 1440, 2, off, NULL, 0 },
+        };
+        snprintf(p0, sizeof(p0), "%s/STR.edf", IMPORT_DIR);
+        fx_write_edf(p0, "SRN=22161122334 MID=24 VID=1",
+                     2024, 1, 15, 0, 0, 0, "", "86400", 1, 1, sig, 4, 0);
+    }
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    snprintf(p0, sizeof(p0), "%s/%s/20240115_221000_session.json", SD_STREAMS_DIR, DAY);
+    snprintf(p1, sizeof(p1), "%s/%s/20240115_221830_session.json", SD_STREAMS_DIR, DAY);
+    CHECK(t.sessions_imported == 2 && t.deferred_association == 0 &&
+          t.files_consumed == 8 && file_exists(p0) && file_exists(p1),
+          "1 EVE+CSL + 2 wave clusters in one STR interval both import cleanly");
+
+    /* Verify non-overlapping wave split ({BRP} then {PLD+SAD} >2 s) still defers. */
+    fresh_tree();
+    snprintf(dir, sizeof(dir), "%s/%s", DATALOG_DAY, DAY);
+    build_session_dir(dir, "20240115_221012", "20240115_221000", true,
+                      2024, 1, 15);
+    build_session_dir(dir, "20240115_221020", "20240115_221020", true,
+                      2024, 1, 15);
+    remove_fixture_kind(dir, "20240115_221012", "PLD");
+    remove_fixture_kind(dir, "20240115_221012", "SA2");
+    remove_fixture_kind(dir, "20240115_221020", "BRP");
+    remove_fixture_kind(dir, "20240115_221020", "EVE");
+    remove_fixture_kind(dir, "20240115_221020", "CSL");
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    snprintf(p0, sizeof(p0), "%s/20240115_221012_BRP.edf", dir);
+    CHECK(t.sessions_imported == 0 && t.deferred_association > 0 && file_exists(p0),
+          "disjoint >2s wave split ({BRP} vs {PLD+SA2}) still defers safely");
+
+    /* 3. Cross-noon false match: prior day's wave-only session (2024-01-14 23:30)
+     *    must NOT block today's afternoon annotation-only cluster (2024-01-15 13:00). */
+    fresh_tree();
+    snprintf(dir, sizeof(dir), "%s/20240114", DATALOG_DAY);
+    build_session_dir(dir, "20240114_233000", "20240114_233000", false,
+                      2024, 1, 14);
+    remove_fixture_kind(dir, "20240114_233000", "EVE");
+    remove_fixture_kind(dir, "20240114_233000", "CSL");
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    CHECK(t.sessions_imported == 1, "prior day wave-only commits cleanly");
+
+    snprintf(dir2, sizeof(dir2), "%s/20240115", DATALOG_DAY);
+    build_session_dir(dir2, "20240115_130000", "20240115_130000", false,
+                      2024, 1, 15);
+    remove_fixture_kind(dir2, "20240115_130000", "BRP");
+    remove_fixture_kind(dir2, "20240115_130000", "PLD");
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    snprintf(p0, sizeof(p0), "%s/20240115/20240115_130000_session.json",
+             SD_STREAMS_DIR);
+    CHECK(t.sessions_imported == 1 && file_exists(p0),
+          "earlier wave-only session never blocks later day annotation-only cluster");
+
+    /* 4. DST noon-day poisoning: active -06:00 winter as11_time offset must NOT
+     *    shift Oct 16 12:00:04 CDT under CST6CDT into day 20261015. */
+    fresh_tree();
+    setenv("TZ", "CST6CDT,M3.2.0,M11.1.0", 1);
+    tzset();
+    as11_time_set_offset(-21600, "test");
+    snprintf(dir, sizeof(dir), "%s/20261016", DATALOG_DAY);
+    build_session_dir(dir, "20261016_120004", "20261016_120004", false,
+                      2026, 10, 16);
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    snprintf(p0, sizeof(p0), "%s/20261016/20261016_120004_session.json",
+             SD_STREAMS_DIR);
+    snprintf(p1, sizeof(p1), "%s/20261015/20261016_120004_session.json",
+             SD_STREAMS_DIR);
+    CHECK(t.sessions_imported == 1 && file_exists(p0) && !file_exists(p1),
+          "Oct 16 12:00:04 CDT lands in 20261016 despite -06:00 as11_time offset");
+    as11_time_set_offset(0, "reset");
+    setenv("TZ", "UTC", 1);
+    tzset();
+
+    /* 5. AirBreak-plus STR.edf: S.LeakAlert, S.ExternalHum, and S.Temp with "°C"
+     *    unit parse cleanly into native settings, and v4 .import_state re-evaluates. */
+    fresh_tree();
+    snprintf(dir, sizeof(dir), "%s/%s", DATALOG_DAY, DAY);
+    build_session_dir(dir, "20240115_221000", "20240115_221000", false,
+                      2024, 1, 15);
+    set_fixture_recording_id(dir, "SRN=22161122334 MID=24 VID=1");
+    uint64_t sig4 = fx_dir_signature(dir);
+    static int16_t k_date[] = {19737}, k_mode[] = {1}, k_temp[] = {240},
+                   k_alr[] = {1}, k_hme[] = {0};
+    const fx_sig_t ab_str[] = {
+        { "Date", "d", 0, 40000, 0, 40000, 1, k_date, NULL, 0 },
+        { "Mode", "", 0, 32, 0, 32, 1, k_mode, NULL, 0 },
+        { "S.LeakAlert", "", 0, 16, 0, 16, 1, k_alr, NULL, 0 },
+        { "S.ExternalHum", "", 0, 16, 0, 16, 1, k_hme, NULL, 0 },
+        { "S.Temp", "\xC2\xB0" "C", 15.6, 30.0, 156, 300, 1, k_temp, NULL, 0 },
+    };
+    snprintf(p0, sizeof(p0), "%s/STR.edf", IMPORT_DIR);
+    fx_write_edf(p0, "SRN=22161122334 MID=24 VID=1",
+                 2024, 1, 15, 0, 0, 0, "", "86400", 1, 1, ab_str, 5, 0);
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    unsigned long ep = 1;
+    snprintf(p1, sizeof(p1), "%s/.import_epoch", IMPORT_DIR);
+    cJSON *ej = parse_json_file(p1);
+    if (ej) {
+        const cJSON *ev = cJSON_GetObjectItemCaseSensitive(ej, "epoch");
+        if (cJSON_IsNumber(ev) && ev->valuedouble > 0) ep = (unsigned long)ev->valuedouble;
+        cJSON_Delete(ej);
+    }
+    /* Re-verify v4 .import_state gets re-evaluated under v5. */
+    build_session_dir(dir, "20240115_231000", "20240115_231000", false,
+                      2024, 1, 15);
+    set_fixture_recording_id(dir, "SRN=22161122334 MID=24 VID=1");
+    sig4 = fx_dir_signature(dir);
+    snprintf(p1, sizeof(p1), "%s/.import_state", dir);
+    FILE *sf = fopen(p1, "w");
+    CHECK(sf != NULL, "write synthetic v4 .import_state");
+    if (sf) {
+        fprintf(sf, "{\"v\":4,\"sig\":\"%llx\",\"epoch\":%lu,\"seen\":2,\"skipped\":3}",
+                (unsigned long long)sig4, ep);
+        fclose(sf);
+    }
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    snprintf(p0, sizeof(p0), "%s/20240115.native.settings.json", SD_SUMMARIES_DIR);
+    m = parse_json_file(p0);
+    const cJSON *ab_fields = m ? cJSON_GetObjectItemCaseSensitive(m, "_as10_edf_settings") : NULL;
+    const cJSON *ab_temp = ab_fields ? cJSON_GetObjectItemCaseSensitive(ab_fields, "S.Temp") : NULL;
+    CHECK(t.sessions_imported == 1 && !file_exists(p1) &&
+          cJSON_IsNumber(ab_temp) && fabs(ab_temp->valuedouble - 24.0) < 0.01,
+          "AirBreak-plus STR S.Temp (°C) decoded and v4 .import_state re-evaluated under v5");
+    cJSON_Delete(m);
+
+    printf("AS10 & cross-noon fixes OK (%d checks)\n", g_checks);
+}
+
 int main(void)
 {
     setenv("TZ", "UTC", 1);
@@ -4729,6 +4936,7 @@ int main(void)
         phase_stale_part_does_not_block();
         phase_as10_timestamp_skew();
         phase_aborted_stub_and_bounce();
+        phase_as10_and_cross_noon_fixes();
         rmtree(SD_MOUNT_POINT);
         printf("edf_import_test: %d checks, %d failures\n", g_checks, g_fail);
         return g_fail ? 1 : 0;
@@ -4762,6 +4970,7 @@ int main(void)
     phase_stub_write_failure();
     phase_as10_timestamp_skew();
     phase_aborted_stub_and_bounce();
+    phase_as10_and_cross_noon_fixes();
 
     rmtree(SD_MOUNT_POINT);
     printf("edf_import_test: %d checks, %d failures\n", g_checks, g_fail);

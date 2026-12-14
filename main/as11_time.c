@@ -46,6 +46,7 @@ static const char *TAG = "as11_time";
 static bool          s_have_offset = false;
 static bool          s_offset_from_settings = false;
 static as11_offset_t s_offset_s = 0;
+static int64_t       s_period_start_ms = 0;
 
 /* ── Calendar helpers ─────────────────────────────────────────────────
  * Howard Hinnant's days-from-civil / civil-from-days algorithms (public
@@ -106,6 +107,13 @@ static as11_offset_t esp_utc_offset(time_t t)
 
 void as11_time_set_offset(as11_offset_t offset_s, const char *src)
 {
+    if (src && !strcmp(src, "reset")) {
+        s_have_offset = false;
+        s_offset_from_settings = false;
+        s_offset_s = 0;
+        s_period_start_ms = 0;
+        return;
+    }
     if (offset_s < OFFSET_MIN_S || offset_s > OFFSET_MAX_S) return;
 
     if (!s_have_offset || s_offset_s != offset_s) {
@@ -116,6 +124,9 @@ void as11_time_set_offset(as11_offset_t offset_s, const char *src)
         (void)mins;
     }
     (void)src;
+    if (!src || strcmp(src, "period_start") != 0) {
+        s_period_start_ms = 0;
+    }
     s_offset_s = offset_s;
     s_have_offset = true;
 }
@@ -205,7 +216,9 @@ bool as11_time_offset_from_period_start(int64_t period_start_ms,
     }
     if (snapped < OFFSET_MIN_S || snapped > OFFSET_MAX_S) return false;
 
-    if (!s_offset_from_settings) {
+    if (!s_offset_from_settings &&
+        (s_period_start_ms == 0 || period_start_ms >= s_period_start_ms)) {
+        s_period_start_ms = period_start_ms;
         as11_time_set_offset((as11_offset_t)snapped, "period_start");
     }
     if (out) *out = (as11_offset_t)snapped;

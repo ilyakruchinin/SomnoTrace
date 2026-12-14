@@ -394,6 +394,29 @@ int main(void)
         tzset();
     }
 
+    printf("\n=== Scenario 15: Historical PeriodStart Does Not Poison Newer Cached Offset ===\n");
+    set_tz("CST6CDT,M3.2.0,M11.1.0");
+    reset_offset();
+    struct tm t_dec = { .tm_year = 126, .tm_mon = 11, .tm_mday = 6, .tm_hour = 18 };
+    struct tm t_oct = { .tm_year = 126, .tm_mon = 9, .tm_mday = 16, .tm_hour = 17 };
+    int64_t ps_dec = (int64_t)timegm(&t_dec) * 1000LL;
+    int64_t ps_oct = (int64_t)timegm(&t_oct) * 1000LL;
+    expect_int("Dec 6 period_start sets -06:00 (-21600s)",
+               as11_time_offset_from_period_start(ps_dec, &off) ? off : -999999, -21600);
+    expect_int("Oct 16 period_start returns -05:00 (-18000s) in *out",
+               as11_time_offset_from_period_start(ps_oct, &off) ? off : -999999, -18000);
+    expect_int("global cached offset stays at newer -06:00 (-21600s)",
+               as11_time_get_offset(&off) ? off : -999999, -21600);
+    as11_time_noon_day_for_period_start(ps_oct, day, sizeof(day));
+    expect_str("Oct 16 noon record still labels as 20261016", day, "20261016");
+    reset_offset();
+    if (saved_tz_buf[0]) {
+        set_tz(saved_tz_buf);
+    } else {
+        unsetenv("TZ");
+        tzset();
+    }
+
     printf("\n%s (%d failure%s)\n", fails ? "FAILURES" : "ALL PASS",
            fails, fails == 1 ? "" : "s");
     return fails ? 1 : 0;

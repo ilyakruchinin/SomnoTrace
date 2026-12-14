@@ -1801,15 +1801,31 @@ static bool as10_unit_factor(as10_setting_unit_t kind, const char *unit, double 
                !strcasecmp(unit, "minutes");
     case AS10_UNIT_CELSIUS:
         return !strcasecmp(unit, "C") || !strcasecmp(unit, "degC") ||
-               !strcasecmp(unit, "Celsius");
+               !strcasecmp(unit, "deg C") || !strcasecmp(unit, "deg. C") ||
+               !strcasecmp(unit, "Celsius") ||
+               !strcasecmp(unit, "\xC2\xB0" "C") ||
+               !strcasecmp(unit, "\xB0" "C");
     }
     return false;
+}
+
+static void note_bad_str_setting(char *first_bad, size_t cap,
+                                 const char *label, const imp_sig_t *sig,
+                                 int16_t dig)
+{
+    if (!first_bad || !cap || first_bad[0]) return;
+    snprintf(first_bad, cap, "%s(unit='%s',dig=%d,d=%ld..%ld,spr=%d)",
+             label ? label : "?", sig ? sig->unit : "?", (int)dig,
+             sig ? (long)sig->dmin : 0L, sig ? (long)sig->dmax : 0L,
+             sig ? sig->spr : 0);
 }
 
 /* Preserve physical values from the AS10 card's own EDF header and labels.
  * The exporter maps these into a family-specific header without interpreting
  * the raw device enum values. */
-static cJSON *as10_str_settings(const imp_edf_t *e, const uint8_t *rec, int *unsupported)
+static cJSON *as10_str_settings(const imp_edf_t *e, const uint8_t *rec,
+                                 int *unsupported, char *first_bad,
+                                 size_t first_bad_cap)
 {
     cJSON *root = cJSON_CreateObject();
     cJSON *fields = root ? cJSON_AddObjectToObject(root, "_as10_edf_settings") : NULL;
@@ -1832,11 +1848,16 @@ static cJSON *as10_str_settings(const imp_edf_t *e, const uint8_t *rec, int *uns
             dig < sig->dmin || dig > sig->dmax ||
             !as10_unit_factor(field->unit, sig->unit, &factor)) {
             (*unsupported)++;
+            note_bad_str_setting(first_bad, first_bad_cap, field->label, sig, dig);
             continue;
         }
         double physical = (sig->pmin + (dig - sig->dmin) *
                            (sig->pmax - sig->pmin) / (sig->dmax - sig->dmin)) * factor;
-        if (!isfinite(physical)) { (*unsupported)++; continue; }
+        if (!isfinite(physical)) {
+            (*unsupported)++;
+            note_bad_str_setting(first_bad, first_bad_cap, field->label, sig, dig);
+            continue;
+        }
         if (!cJSON_AddNumberToObject(fields, field->label, physical)) {
             cJSON_Delete(root);
             return NULL;
@@ -1848,7 +1869,8 @@ static cJSON *as10_str_settings(const imp_edf_t *e, const uint8_t *rec, int *uns
 /* Preserve AS11 native settings in the destination signals' physical units.
  * This avoids assuming the source card uses our digital ranges. */
 static cJSON *as11_str_settings(const imp_edf_t *e, const uint8_t *rec,
-                                 int *unsupported)
+                                 int *unsupported, char *first_bad,
+                                 size_t first_bad_cap)
 {
     cJSON *root = cJSON_CreateObject();
     cJSON *fields = root ? cJSON_AddObjectToObject(root, "_as11_edf_settings") : NULL;
@@ -1880,17 +1902,37 @@ static cJSON *as11_str_settings(const imp_edf_t *e, const uint8_t *rec,
             !isfinite(sig->pmin) || !isfinite(sig->pmax) || sig->pmax <= sig->pmin ||
             dig < sig->dmin || dig > sig->dmax || !unit_ok) {
             (*unsupported)++;
+            note_bad_str_setting(first_bad, first_bad_cap, target->label, sig, dig);
             continue;
         }
         double value = (sig->pmin + (dig - sig->dmin) *
                         (sig->pmax - sig->pmin) / (sig->dmax - sig->dmin)) * factor;
-        if (!isfinite(value)) { (*unsupported)++; continue; }
+        if (!isfinite(value)) {
+            (*unsupported)++;
+            note_bad_str_setting(first_bad, first_bad_cap, target->label, sig, dig);
+            continue;
+        }
         if (!cJSON_AddNumberToObject(fields, target->label, value)) {
             cJSON_Delete(root);
             return NULL;
         }
     }
     return root;
+}
+
+static bool as10_known_extra_setting_label(const char *label)
+{
+    static const char *const k_extra[] = {
+        "S.LeakAlert", "S.ExternalHum",
+        "S.BL.BackupRate", "S.BL.RespRate", "S.Ti", "S.RampDownEnable",
+        "S.BL.IBR", "S.BL.TgtRR",
+        "S.i.StartPress", "S.i.EPAP", "S.i.EPAPAuto", "S.i.MaxPS", "S.i.MinPS",
+        "S.i.MinEPAP", "S.i.MaxEPAP", "S.i.Height", "S.i.AlvMinVent", "S.i.RespRate",
+    };
+    for (size_t i = 0; i < sizeof(k_extra) / sizeof(k_extra[0]); i++) {
+        if (!strcmp(label, k_extra[i])) return true;
+    }
+    return false;
 }
 
 static void warn_unsupported_setting_labels(const imp_edf_t *e, bool as10)
@@ -1904,6 +1946,7 @@ static void warn_unsupported_setting_labels(const imp_edf_t *e, bool as10)
         if (as10) {
             for (size_t j = 0; j < sizeof(g_as10_setting_fields) / sizeof(g_as10_setting_fields[0]); j++)
                 if (!strcmp(label, g_as10_setting_fields[j].label)) { known = true; break; }
+            if (!known) known = as10_known_extra_setting_label(label);
         } else {
             for (int j = 5; j <= 75; j++)
                 if (!strcmp(label, g_str_signals[j].label)) { known = true; break; }
@@ -2289,6 +2332,7 @@ static str_import_result_t import_str_edf(const char *path, edf_import_ctx_t *ct
 
     int written = 0, settings_written = 0, conflicting_days = 0, unsupported = 0;
     char first_conflict_day[9] = "";
+    char first_bad[128] = "";
     bool retry = false, retain = false, ambiguous_any = false, identity_saved = false;
     for (int64_t r = 0; r < e->n_records; r++) {
         if (!imp_edf_read_rec(e, f, r, rec)) { retry = true; break; }
@@ -2319,8 +2363,8 @@ static str_import_result_t import_str_edf(const char *path, edf_import_ctx_t *ct
 
         if (ctx->src_serial[0] &&
             (!strcmp(ctx->src_family, "AS11") || as10)) {
-            cJSON *native = as10 ? as10_str_settings(e, rec, &unsupported)
-                                 : as11_str_settings(e, rec, &unsupported);
+            cJSON *native = as10 ? as10_str_settings(e, rec, &unsupported, first_bad, sizeof(first_bad))
+                                 : as11_str_settings(e, rec, &unsupported, first_bad, sizeof(first_bad));
             snprintf(spath, sizeof(spath), "%s/%s.native.settings.json",
                      SD_SUMMARIES_DIR, day);
             char backup[700];
@@ -2422,8 +2466,9 @@ static str_import_result_t import_str_edf(const char *path, edf_import_ctx_t *ct
                      conflicting_days, first_conflict_day[0] ? first_conflict_day : "?");
     }
     if (unsupported)
-        ESP_LOGW(TAG, "import: %d native settings samples have unsupported units or ranges; "
-                 "the original STR is retained", unsupported);
+        ESP_LOGW(TAG, "import: %d native settings samples have unsupported units or ranges "
+                 "(e.g. %s); the original STR is retained",
+                 unsupported, first_bad[0] ? first_bad : "?");
     /* A single ambiguous day must not discard the whole source or the
      * root identity needed by independent days (WP3). */
     return retry ? STR_IMPORT_RETRY : retain ? STR_IMPORT_RETAIN :
@@ -2621,13 +2666,39 @@ static int64_t imp_esp_off_at(int64_t epoch_ms)
     return naive - (int64_t)t;
 }
 
-/* Parse a fixed-offset zone rule ("UTC-10", "AEST-10", "UTC+5:30") into
- * seconds EAST of UTC (local = utc + off).  POSIX sign is west-positive:
- * "UTC-10" means UTC+10, i.e. +36000.  Returns false for non-fixed or
- * unparseable rules (a DST tail means the rule isn't a fixed offset). */
+/* Noon-day label using the ESP's local timezone at that instant.
+ * Exact inverse of imp_civil_to_dev_ms() — immune to DST poisoning from
+ * as11_time_offset_from_period_start() scanning spools from another season. */
+static void imp_noon_day_local(int64_t dev_epoch_ms, char *out, size_t out_len)
+{
+    if (!out || out_len == 0) return;
+    time_t t = (time_t)(dev_epoch_ms >= 0
+                        ? dev_epoch_ms / 1000
+                        : -((-dev_epoch_ms + 999) / 1000));
+    struct tm lt;
+    if (!localtime_r(&t, &lt)) {
+        as11_time_noon_day(dev_epoch_ms, out, out_len);
+        return;
+    }
+    int64_t days = imp_days_from_civil(lt.tm_year + 1900, lt.tm_mon + 1,
+                                       lt.tm_mday);
+    if (lt.tm_hour < 12) days--;
+    int y, m, d;
+    imp_civil_from_days(days, &y, &m, &d);
+    snprintf(out, out_len, "%04d%02d%02d", y, m, d);
+}
+
+/* Parse a fixed-offset zone rule ("UTC0", "GMT0", "UTC-10", "AEST-10",
+ * "UTC+5:30") into seconds EAST of UTC (local = utc + off).  POSIX sign is
+ * west-positive: "UTC-10" means UTC+10, i.e. +36000.  Returns false for
+ * non-fixed or unparseable rules (a DST tail means the rule isn't fixed). */
 static bool imp_parse_tz_offset(const char *rule, int32_t *off_s)
 {
     if (!rule || !off_s) return false;
+    if (!strcmp(rule, "UTC0") || !strcmp(rule, "GMT0")) {
+        *off_s = 0;
+        return true;
+    }
     const char *sign = NULL;
     for (const char *p = rule; *p; p++)
         if (*p == '+' || *p == '-') sign = p;
@@ -3352,7 +3423,7 @@ static int native_mask_relation(const imp_work_t *w, int64_t ann, int64_t wave)
                  !strcmp(day->valuestring, w->day) && cJSON_IsArray(pairs) &&
                  cJSON_GetArraySize(pairs) > 0 && cJSON_GetArraySize(pairs) <= 20;
     int64_t noon = as11_time_local_noon_epoch(w->day) * 1000;
-    int last_off = -1, index = 0, ann_index = -1, wave_index = -1;
+    int last_off = -1, index = 0, ann_index = -1, wave_index = -1, ann_off = -1;
     const cJSON *pair;
     cJSON_ArrayForEach(pair, pairs) {
         const cJSON *on_j = cJSON_GetArrayItem(pair, 0);
@@ -3369,12 +3440,18 @@ static int native_mask_relation(const imp_work_t *w, int64_t ann, int64_t wave)
         int on = on_j->valueint, off = off_j->valueint;
         int64_t on_ms = noon + (int64_t)on * 60000;
         int64_t off_ms = noon + (int64_t)off * 60000;
-        if (ann >= on_ms && ann < on_ms + 60000) ann_index = index;
+        if (ann >= on_ms && ann < on_ms + 60000) {
+            ann_index = index;
+            ann_off = off;
+        }
         if (wave >= on_ms && wave < off_ms) wave_index = index;
         last_off = off;
         index++;
     }
     cJSON_Delete(m);
+    if (valid && noon > 0 && ann_index >= 0 && wave_index < 0 &&
+        ann_off >= 0 && ann_off < 1440 && wave >= noon + (int64_t)ann_off * 60000)
+        return 0;
     if (!valid || noon <= 0 || ann_index < 0 || wave_index < 0) return -1;
     return ann_index == wave_index ? 1 : 0;
 }
@@ -3533,7 +3610,8 @@ static esp_err_t find_import_match(const char *dir, imp_work_t *w,
               cl->wav_ts <= prior_end - prior_shift)))
             near = true;
         if (old_wave >= 0 && old_ann < 0 && cl->eve_ts >= 0 &&
-            (llabs(old_wave - cl->eve_ts) <= IMP_UNCERTAIN_MS ||
+            old_wave >= cl->eve_ts &&
+            (old_wave - cl->eve_ts <= IMP_UNCERTAIN_MS ||
              incoming_end_dev >= old_wave))
             near = true;
         if (different && !exact && !same_stem) {
@@ -4823,7 +4901,7 @@ static esp_err_t commit_session(imp_work_t *w, const imp_cluster_t *cl,
     /* Noon-day stream folder — raw device time, never drifted.  Create the
      * full parent chain defensively: a fresh card whose first content is an
      * IMPORT/ drop may not have the app tree yet. */
-    as11_time_noon_day(anchor_dev, w->day, sizeof(w->day));
+    imp_noon_day_local(anchor_dev, w->day, sizeof(w->day));
     char dir[300];
     snprintf(dir, sizeof(dir), "%s/%s", SD_STREAMS_DIR, w->day);
     mkdir(SD_APP_DIR, 0775);
@@ -5035,10 +5113,13 @@ static esp_err_t commit_session(imp_work_t *w, const imp_cluster_t *cl,
             cJSON_AddNumberToObject(r, "clock_drift_half_ms",
                                     (double)drift->half_ms);
         if (drift->dev_tz_off_s != INT32_MIN) {
+            bool as10_local_utc0 = w->src_family && !strcmp(w->src_family, "AS10") &&
+                                   (!strcmp(drift->dev_tz_rule, "UTC0") ||
+                                    !strcmp(drift->dev_tz_rule, "GMT0"));
             cJSON_AddNumberToObject(r, "device_tz_offset_s",
                                     (double)drift->dev_tz_off_s);
             cJSON_AddNumberToObject(r, "device_tz_delta_ms",
-                                    (double)(shift - drift->drift_ms));
+                                    as10_local_utc0 ? 0.0 : (double)(shift - drift->drift_ms));
             if (drift->dev_tz_rule[0])
                 cJSON_AddStringToObject(r, "device_tz_rule",
                                         drift->dev_tz_rule);
@@ -5247,9 +5328,10 @@ static group_state_t group_state_check(const imp_group_t *g, uint64_t sig,
     const cJSON *k = cJSON_GetObjectItemCaseSensitive(j, "skipped");
     const cJSON *mv = cJSON_GetObjectItemCaseSensitive(j, "v");
     group_state_t st = GROUP_STATE_NEW;
-    /* v4: v3 cached groups wedged by aborted empty TherapyStart stubs or
-     * <60 s forward mask-bounces — re-evaluate surviving groups once. */
-    if (cJSON_IsNumber(mv) && mv->valuedouble == 4.0 &&
+    /* v5: v4 cached groups wedged by multi-wave AS10 sessions in one STR
+     * interval, false cross-noon wave matches, or Air10 °C units —
+     * re-evaluate surviving groups once. */
+    if (cJSON_IsNumber(mv) && mv->valuedouble == 5.0 &&
         cJSON_IsString(s) && s->valuestring && cJSON_IsNumber(e) &&
         cJSON_IsNumber(v) && v->valueint >= 0 &&
         (uint64_t)e->valuedouble == (uint64_t)import_epoch() &&
@@ -5269,7 +5351,7 @@ static void group_state_write(const imp_group_t *g, int seen, int skipped)
     group_state_path(g, path, sizeof(path));
     FILE *f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "{\"v\":4,\"sig\":\"%llx\",\"epoch\":%lu,\"seen\":%d,\"skipped\":%d}",
+    fprintf(f, "{\"v\":5,\"sig\":\"%llx\",\"epoch\":%lu,\"seen\":%d,\"skipped\":%d}",
             (unsigned long long)group_signature(g),
             (unsigned long)import_epoch(), seen, skipped);
     fclose(f);
@@ -5449,7 +5531,7 @@ static bool next_group(const edf_import_ctx_t *ctx, imp_group_t *g)
                 imp_file_t f;
                 if (!imp_classify(IMP_IMPORT_DIR, nm, &f)) continue;
                 char nd[9];
-                as11_time_noon_day(f.ts_dev_ms, nd, sizeof(nd));
+                imp_noon_day_local(f.ts_dev_ms, nd, sizeof(nd));
                 if (group_skipped(ctx, nd, 2)) continue;
                 if (!flat_key[0] || strcmp(nd, flat_key) < 0)
                     memcpy(flat_key, nd, sizeof(flat_key));   /* nd is 8 + NUL */
@@ -5478,7 +5560,7 @@ static bool next_group(const edf_import_ctx_t *ctx, imp_group_t *g)
                     if (!imp_classify(IMP_IMPORT_DIR, ent->d_name, &f))
                         continue;
                     char nd[9];
-                    as11_time_noon_day(f.ts_dev_ms, nd, sizeof(nd));
+                    imp_noon_day_local(f.ts_dev_ms, nd, sizeof(nd));
                     if (!strcmp(nd, flat_key)) {
                         if (g->n_files < IMP_MAX_FILES) g->files[g->n_files++] = f;
                         else g->capacity_exceeded = true;
@@ -6214,6 +6296,13 @@ static bool ann_kinds_overlap(const imp_cluster_t *a, const imp_cluster_t *b)
            (a->csl != NULL && b->csl != NULL);
 }
 
+static bool wave_kinds_overlap(const imp_cluster_t *a, const imp_cluster_t *b)
+{
+    return (a->brp != NULL && b->brp != NULL) ||
+           (a->pld != NULL && b->pld != NULL) ||
+           (a->sa2 != NULL && b->sa2 != NULL);
+}
+
 /* True iff all present annotation files in `cl` parse cleanly and carry no
  * events beyond "Recording starts" at onset 0 (aborted TherapyStart stub). */
 static bool ann_cluster_is_empty(const imp_cluster_t *cl)
@@ -6272,7 +6361,7 @@ static void associate_clusters(imp_cluster_t *clusters, int n,
                 imp_work_t w = {0};
                 w.src_serial = serial->valuestring;
                 w.src_family = settings_provenance_family_name(settings_provenance_family(ident));
-                as11_time_noon_day(combined.eve_ts, w.day, sizeof(w.day));
+                imp_noon_day_local(combined.eve_ts, w.day, sizeof(w.day));
                 relation = native_mask_relation(&w, combined.eve_ts, combined.wav_ts);
             }
             bool same_stem = combined.eve_ts == combined.wav_ts;
@@ -6361,6 +6450,42 @@ static void associate_clusters(imp_cluster_t *clusters, int n,
                 empty_ann[i1] = ann_cluster_is_empty(&clusters[i1]) ? 1 : 0;
             if (empty_ann[i1] == 1)
                 drop_mask[i1] |= (1u << j);
+        }
+    }
+    apply_assoc_drops(a, n, drop_mask);
+
+    /* Pass C — Single-annotation multi-wave split on verified machine:
+     * When one annotation cluster sits in a long STR MaskOn..MaskOff interval
+     * that spans multiple separate waveform clusters (e.g. an AS10 night where
+     * flow split without writing a new EVE/CSL), pair the annotation cluster
+     * with the unique earliest wave cluster at/after eve_ts and release later
+     * full/overlapping wave clusters as standalone wave-only sessions.  Disjoint
+     * >2 s splits (e.g. BRP then PLD+SAD) do not overlap in wave kinds and
+     * still defer safely. */
+    for (int i = 0; i < n; i++) {
+        if (clusters[i].eve_ts < 0 || a->claims[i] <= 1) continue;
+        int j_min = -1;
+        bool tied = false;
+        for (int j = 0; j < n; j++) {
+            if (!assoc_is_verified_pair((imp_assoc_t)a->decision[i][j])) continue;
+            if (clusters[j].wav_ts < clusters[i].eve_ts) continue;
+            if (j_min < 0 || clusters[j].wav_ts < clusters[j_min].wav_ts) {
+                j_min = j;
+                tied = false;
+            } else if (clusters[j].wav_ts == clusters[j_min].wav_ts) {
+                tied = true;
+            }
+        }
+        if (j_min < 0 || tied || a->claims[j_min] != 1) continue;
+        for (int j2 = 0; j2 < n; j2++) {
+            if (j2 == j_min) continue;
+            if (!assoc_is_verified_pair((imp_assoc_t)a->decision[i][j2]) ||
+                a->claims[j2] != 1)
+                continue;
+            if (clusters[j2].wav_ts > clusters[j_min].wav_ts &&
+                wave_kinds_overlap(&clusters[j_min], &clusters[j2])) {
+                drop_mask[i] |= (1u << j2);
+            }
         }
     }
     apply_assoc_drops(a, n, drop_mask);
