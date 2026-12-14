@@ -2957,7 +2957,10 @@ function openSbConfig() {
           : 'Leave blank for an open (passwordless) card.';
       var cur = d.result.as10_tz || 'UTC0';
       sbTzFill(cur);
-      sbMachPick(sbParseTz(cur) === 0 ? 'as10' : 'as11');
+      var mach = (typeof d.result.mtime_local === 'boolean' && (d.result.schema || 0) >= 2)
+                 ? (d.result.mtime_local ? 'as10' : 'as11')
+                 : (sbParseTz(cur) === 0 ? 'as10' : 'as11');
+      sbMachPick(mach);
       sbRenderAps();
       sbCfgMsg('');
     } else {
@@ -2993,7 +2996,7 @@ var sbTzZones=[[-12,0,'Baker Island'],[-11,0,'American Samoa'],
 /* POSIX TZ sign is inverted (west-positive): UTC+2 -> "UTC-2" */
 function sbPosixTz(off){if(!off)return 'UTC0';var s=off>0?'-':'+';
 var a=Math.abs(off),h=Math.floor(a/60),m=a%60;
-return 'UTC'+s+h+(m?':'+m:'');}
+return 'UTC'+s+h+(m?':'+(m<10?'0':'')+m:'');}
 function sbParseTz(v){if(v==='UTC0'||v==='GMT0')return 0;
 var m=/^[A-Za-z]{3,}([+-])(\d{1,2})(?::(\d{1,2}))?$/.exec(v||'');
 if(!m)return null;return (m[1]==='+'?-1:1)*((+m[2])*60+(+m[3]||0));}
@@ -3155,9 +3158,10 @@ function sbCfgSave() {
     args.clear_password = true;
     args.allow_open_wifi = true;
   }
+  args.mtime_local = (sbMach === 'as10');
   args.as10_tz = (sbMach === 'as11')
                  ? document.getElementById('sb-cfg-tz').value
-                 : 'UTC0';
+                 : sbPosixTz(-new Date().getTimezoneOffset());
   args.timezone_confirmed = true;
   var btn = document.getElementById('sb-cfg-save-btn');
   if (btn) btn.disabled = true;

@@ -4755,6 +4755,45 @@ static void phase_as10_and_cross_noon_fixes(void)
               "AS10 UTC0 device rule recorded");
         cJSON_Delete(m);
     }
+
+    /* 1b. Companion SomnoBridge local-mtime sidecar (timezone_rule="UTC+6",
+     *     mtime_local=true, clock_drift_ms=36445) under CST6CDT also yields
+     *     +36445 ms shift and device_tz_delta_ms == 0. */
+    fresh_tree();
+    snprintf(dir, sizeof(dir), "%s/20261206", DATALOG_DAY);
+    build_session_dir(dir, "20261206_213657", "20261206_213650", true,
+                      2026, 12, 6);
+    set_fixture_recording_id(dir, "SRN=22161122334 MID=24 VID=1");
+    snprintf(p0, sizeof(p0), "%s/_bridge_drift.json", dir);
+    df = fopen(p0, "w");
+    CHECK(df != NULL, "write AS10 UTC+6 local-mtime bridge drift sidecar");
+    if (df) {
+        fputs("{\"estimate\":{\"estimate_state\":\"provisional\","
+              "\"clock_drift_ms\":36445,\"accuracy_half_ms\":198,"
+              "\"timezone_rule\":\"UTC+6\",\"timezone_confirmed\":true,"
+              "\"mtime_local\":true}}", df);
+        fclose(df);
+    }
+    c = edf_import_ctx_create();
+    t = drain(c, &units);
+    edf_import_ctx_destroy(c);
+    snprintf(p1, sizeof(p1), "%s/20261206/20261206_213726_session.json",
+             SD_STREAMS_DIR);
+    m = parse_json_file(p1);
+    CHECK(t.sessions_imported == 1 && m != NULL,
+          "AS10 UTC+6 local-mtime session imports at real CST time");
+    if (m) {
+        const cJSON *v = cJSON_GetObjectItemCaseSensitive(m, "clock_drift_ms");
+        CHECK(v && (int64_t)v->valuedouble == 36445,
+              "AS10 UTC+6 local-mtime preserves +36445ms true RTC drift");
+        v = cJSON_GetObjectItemCaseSensitive(m, "device_tz_delta_ms");
+        CHECK(v && (int64_t)v->valuedouble == 0,
+              "AS10 UTC+6 local-mtime sets device_tz_delta_ms=0");
+        v = cJSON_GetObjectItemCaseSensitive(m, "device_tz_rule");
+        CHECK(v && cJSON_IsString(v) && !strcmp(v->valuestring, "UTC+6"),
+              "AS10 UTC+6 device rule recorded");
+        cJSON_Delete(m);
+    }
     setenv("TZ", "UTC", 1);
     tzset();
 

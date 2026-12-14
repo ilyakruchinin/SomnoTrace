@@ -69,6 +69,7 @@
 #include "nvs.h"
 
 #include "cJSON.h"
+#include "as11_time.h"
 #include "bsp_display.h"
 #include "edf_import.h"
 #include "nvs_writer.h"
@@ -572,12 +573,18 @@ static int64_t time_round(void)
 {
     if (!time_sync_is_synced()) return -1;
 
-    uint8_t pkt[8 + 4 + 4];
+    /* 16-byte base payload {t1:u64, unc:u32, epoch:u32} plus an optional
+     * trailing i32 local UTC offset (seconds east of UTC) ignored by older
+     * SomnoBridge builds (n < 16 check) and used by newer builds only when
+     * AS10 local-mtime mode is enabled. */
+    uint8_t pkt[8 + 4 + 4 + 4];
     const int64_t t1 = utc_now_us();
     const uint32_t epoch = time_sync_source_epoch();
+    const int32_t tz_off_s = as11_time_esp_utc_offset(t1 / 1000000);
     wr_u64(pkt, (uint64_t)t1);
     wr_u32(pkt + 8, 25000);          /* source uncertainty: 25 ms */
     wr_u32(pkt + 12, epoch);
+    wr_u32(pkt + 16, (uint32_t)tz_off_s);
 
     const uint32_t rid = ++s_rid;
     s_time_rid = rid;
