@@ -3113,6 +3113,7 @@ static void oxyii_forget(void)
     s_synced_this_idle = false;
     s_pull_fail_count = 0;
     s_connect_fail_count = 0;
+    ESP_LOGI(TAG, "unpaired ring '%s' (serial=%s)", s_ble_name, s_serial);
     s_serial[0] = '\0';
     s_firmware[0] = '\0';
     s_name_prefix[0] = '\0';
