@@ -261,7 +261,7 @@ static upload_result_t map_http_status(int status)
 {
     if (status < 0) return UPLOAD_ERR_TRANSIENT;
     if (status == 401 || status == 403 || status == 451) return UPLOAD_ERR_PERMANENT;
-    if (status == 400 || status == 413) return UPLOAD_ERR_UNIT_REJECTED;
+    if (status == 400 || status == 409 || status == 413) return UPLOAD_ERR_UNIT_REJECTED;
     if (status == 429 || status >= 500) return UPLOAD_ERR_TRANSIENT;
     if (status < 200 || status >= 300) return UPLOAD_ERR_TRANSIENT;
     return UPLOAD_OK;
