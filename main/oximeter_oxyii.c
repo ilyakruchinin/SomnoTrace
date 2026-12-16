@@ -137,6 +137,9 @@ static const ble_uuid128_t OXYII_NOTIFY_UUID =
 /* Forward declaration for auth payload derivation */
 static char s_serial[32];
 
+/* O2Ring fw 2D010004 rejects an AUTH key built from the serial prefix (16-byte
+ * reply) but accepts the "0000" form used before the serial is known. */
+static bool s_auth_no_serial = false;
 /* AES-128 session encryption state (OxyII Gen2 newer fw) */
 static bool s_encrypted = false;
 static uint8_t s_session_key[16];
@@ -210,7 +213,8 @@ static void oxyii_auth_payload(uint8_t *out16)
      * takes the serial and time as arguments so the #177 known-answer
      * vectors can test it.  time_t was only ever used for its low 32
      * bits here, so the cast changes no byte. */
-    oxyii_auth_payload_for(s_serial, (uint32_t)time(NULL), out16);
+    oxyii_auth_payload_for(s_auth_no_serial ? NULL : s_serial,
+                           (uint32_t)time(NULL), out16);
 }
 
 /* ── SET_UTC_TIME payload (8 bytes) ────────────────────────────────── */
@@ -283,6 +287,10 @@ static char s_name_prefix[16];
 static char s_ble_name[40];      /* BLE advertised name (e.g. "SHQO2Pro 0897") */
 static char s_paired_addr[18];
 static volatile bool s_paired = false;
+/* Set once the paired ring stops answering unauthenticated LIVE_B but answers
+ * after OP_AUTH (seen on O2Ring fw 2D010004). Persistent-mode reconnects then
+ * log in up front instead of polling unauthenticated. */
+static bool s_live_b_needs_auth = false;
 static bool s_presence_served = false;
 static bool s_synced_this_idle = false;
 static bool s_ring_present = false;
@@ -1088,6 +1096,9 @@ static esp_err_t oxyii_request(uint8_t op, const uint8_t *payload, int plen,
  * LIVE_B replies even with no AUTH; GET_INFO needs this prefix. */
 static esp_err_t oxyii_session_open(void)
 {
+    /* Already logged in on this connection (s_encrypted is cleared on
+     * disconnect) — re-sending OP_AUTH would reset the AES session. */
+    if (s_encrypted) return ESP_OK;
     s_seq = 0;
     oxyii_crypto_reset();
 
@@ -1120,6 +1131,13 @@ static esp_err_t oxyii_session_open(void)
     } else if (rc == ESP_OK) {
         ESP_LOGW(TAG, "auth: OP_AUTH response too short (%d bytes, want >= 20)",
                  s_resp_payload_len);
+        /* A short reply means the ring rejected the key. Retry once with the
+         * serial-less key form if we used the serial-based one. */
+        if (!s_auth_no_serial && s_serial[0]) {
+            s_auth_no_serial = true;
+            ESP_LOGW(TAG, "auth: retrying with serial-less key");
+            return oxyii_session_open();
+        }
     }
 
     if (!s_encrypted) {
@@ -1130,6 +1148,17 @@ static esp_err_t oxyii_session_open(void)
             return ESP_FAIL;
     }
     return ESP_OK;
+}
+
+/* Persistent mode connects without MTU exchange or AUTH. For rings that
+ * require AUTH before LIVE_B, do both on the held connection. */
+static bool oxyii_persistent_auth(void)
+{
+    clear_op_sem();
+    ble_gattc_exchange_mtu(s_conn_handle, on_mtu, NULL);
+    wait_op(1500);
+    if (oxyii_session_open() != ESP_OK) return false;
+    return s_encrypted;
 }
 
 /* File-session prep. Only after LIVE_B says off-finger.
@@ -1591,6 +1620,8 @@ static void pair_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
+
+    s_live_b_needs_auth = s_encrypted;
 
     char serial[32] = {0}, firmware[16] = {0};
     if (oxyii_get_info(serial, sizeof(serial), firmware, sizeof(firmware)) != ESP_OK) {
@@ -2723,6 +2754,15 @@ static void pull_task(void *arg)
         }
         s_connect_fail_count = 0;
 
+        bool persist_authed = false;
+        if (s_probe_mode == OX_PROBE_PERSISTENT && s_live_b_needs_auth) {
+            persist_authed = oxyii_persistent_auth();
+            ESP_LOGI(TAG, "watch: persistent AUTH %s", persist_authed ? "ok" : "failed");
+            /* Ring didn't negotiate a key: it is a plaintext ring after all,
+             * so go back to unauthenticated LIVE_B next time. */
+            if (!persist_authed) s_live_b_needs_auth = false;
+        }
+
         bool session_opened = false;
         bool auto_seen = false;
         bool auto_rearmed = false;
@@ -2940,6 +2980,12 @@ static void pull_task(void *arg)
                         vTaskDelay(pdMS_TO_TICKS(500));
                         continue;
                     }
+                    /* Ring ignores unauthenticated LIVE_B (fw 2D010004): drop and
+                     * reconnect with AUTH up front from now on. */
+                    if (!mode_live && !persist_authed && !s_live_b_needs_auth) {
+                        s_live_b_needs_auth = true;
+                        ESP_LOGW(TAG, "watch: LIVE_B unanswered x3 — will AUTH first on reconnect");
+                    }
                     ESP_LOGW(TAG, "watch: LIVE_B error x3 — dropping connection");
                     break;
                 }
@@ -3116,6 +3162,8 @@ static void oxyii_forget(void)
     ESP_LOGI(TAG, "unpaired ring '%s' (serial=%s)", s_ble_name, s_serial);
     s_serial[0] = '\0';
     s_firmware[0] = '\0';
+    s_live_b_needs_auth = false;
+    s_auth_no_serial = false;
     s_name_prefix[0] = '\0';
     s_ble_name[0] = '\0';
     s_paired_addr[0] = '\0';
