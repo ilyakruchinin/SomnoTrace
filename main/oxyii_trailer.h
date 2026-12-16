@@ -41,12 +41,20 @@ extern "C" {
 #define OXYII_TRAILER_INTERVAL_OFFSET     16   /* u8: seconds per sample             */
 #define OXYII_TRAILER_AVG_SPO2_OFFSET     34   /* u8: rounded integer mean SpO2      */
 #define OXYII_TRAILER_MIN_SPO2_OFFSET     35   /* u8: minimum valid SpO2             */
-#define OXYII_TRAILER_DROPS_3_OFFSET      36   /* u8: count of >=3% desat events     */
-#define OXYII_TRAILER_DROPS_4_OFFSET      37   /* u8: count of >=4% desat events     */
+#define OXYII_TRAILER_DROPS_3_OFFSET      36   /* u8: count of >3% desat events      */
+#define OXYII_TRAILER_DROPS_4_OFFSET      37   /* u8: count of >4% desat events      */
+#define OXYII_TRAILER_PCT_BELOW_90_OFFSET 38   /* u8: integer percent with SpO2<90   */
 #define OXYII_TRAILER_SEC_BELOW_90_OFFSET 39   /* u16 LE: valid seconds with SpO2<90 */
 #define OXYII_TRAILER_EP_BELOW_90_OFFSET  41   /* u8: distinct SpO2<90 episodes      */
-#define OXYII_TRAILER_O2_SCORE_OFFSET     42   /* u8: O2 Score x 10 (0..100)         */
+#define OXYII_TRAILER_O2_SCORE_OFFSET     42   /* u8: O2 Score x 10 (0..100, or 0xFF if <30 min) */
 #define OXYII_TRAILER_AVG_HR_OFFSET       47   /* u8: integer mean HR (bpm)          */
+
+#define OXYII_TRAILER_O2_SCORE_NA          0xffu
+#define OXYII_TRAILER_O2_SCORE_MIN_SAMPLES 1800u
+#define OXYII_STATS_SPO2_MIN               50u
+#define OXYII_STATS_SPO2_MAX              100u
+#define OXYII_STATS_SPO2_BINS              51u
+#define OXYII_STATS_THRESH_CNT             47u
 
 /* Cadences above this are rejected as implausible rather than trusted. The
  * interval is a one-byte field, so a corrupted trailer can present any value;
@@ -64,6 +72,7 @@ typedef struct {
     uint8_t  min_spo2;
     uint8_t  drops_3;
     uint8_t  drops_4;
+    uint8_t  pct_below_90;
     uint16_t seconds_below_90;
     uint8_t  episodes_below_90;
     uint8_t  o2_score_x10;
@@ -76,37 +85,26 @@ typedef struct {
     uint8_t  min_spo2;
     uint8_t  drops_3;
     uint8_t  drops_4;
+    uint8_t  pct_below_90;
     uint16_t seconds_below_90;
     uint8_t  episodes_below_90;
     uint8_t  o2_score_x10;
     uint8_t  avg_hr;
 } oxyii_trailer_stats_t;
 
-/* O(1)-RAM streaming accumulator for Format-A body checksum + session stats. */
+/* O(1)-RAM single-pass streaming accumulator for Format-A body checksum + session stats. */
 typedef struct {
     uint32_t checksum;
+    uint32_t n_total;
     uint64_t sum_spo2;
     uint32_t n_spo2;
     uint8_t  min_spo2;
     uint64_t sum_hr;
     uint32_t n_hr;
     uint32_t sec_below_90;
-    uint32_t sec_below_80;
-    uint16_t ep_below_90;
-    bool     in_ep90;
-    uint8_t  ep90_gap;
-    uint8_t  base_ring[60];
-    uint8_t  base_pos;
-    uint8_t  base_cnt;
-    uint16_t base_sum;
-    bool     in_desat;
-    uint16_t ev_base_sum;
-    uint8_t  ev_base_cnt;
-    uint16_t ev_len;
-    uint16_t ev_below3;
-    uint8_t  ev_nadir;
-    uint16_t drops_3;
-    uint16_t drops_4;
+    uint32_t hist[OXYII_STATS_SPO2_BINS];
+    uint64_t ev_active;
+    uint16_t ev_count[OXYII_STATS_THRESH_CNT];
 } oxyii_stats_acc_t;
 
 void oxyii_stats_init(oxyii_stats_acc_t *acc, const uint8_t *hdr, size_t hdr_len);

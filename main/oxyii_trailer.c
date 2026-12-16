@@ -51,31 +51,6 @@ static void wr_u32_le(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)((v >> 24) & 0xffu);
 }
 
-static void base_ring_push(oxyii_stats_acc_t *acc, uint8_t spo2)
-{
-    if (acc->base_cnt == 60u) {
-        acc->base_sum = (uint16_t)(acc->base_sum - acc->base_ring[acc->base_pos]);
-    } else {
-        acc->base_cnt++;
-    }
-    acc->base_ring[acc->base_pos] = spo2;
-    acc->base_sum = (uint16_t)(acc->base_sum + spo2);
-    acc->base_pos = (uint8_t)((acc->base_pos + 1u) % 60u);
-}
-
-static void close_desat(oxyii_stats_acc_t *acc)
-{
-    if (!acc->in_desat) return;
-    if (acc->ev_below3 >= 4u && acc->ev_len >= 6u) {
-        acc->drops_3++;
-        if ((uint32_t)acc->ev_base_sum >=
-            (uint32_t)(acc->ev_nadir + 4u) * acc->ev_base_cnt) {
-            acc->drops_4++;
-        }
-    }
-    acc->in_desat = false;
-}
-
 void oxyii_stats_init(oxyii_stats_acc_t *acc, const uint8_t *hdr, size_t hdr_len)
 {
     if (!acc) return;
@@ -92,13 +67,14 @@ void oxyii_stats_feed(oxyii_stats_acc_t *acc, uint8_t spo2, uint8_t hr, uint8_t 
 {
     if (!acc) return;
     acc->checksum += (uint32_t)spo2 + (uint32_t)hr + (uint32_t)flags;
+    acc->n_total++;
 
     if (hr >= 25u && hr <= 220u) {
         acc->sum_hr += hr;
         acc->n_hr++;
     }
 
-    if (spo2 >= 50u && spo2 <= 100u) {
+    if (spo2 >= OXYII_STATS_SPO2_MIN && spo2 <= OXYII_STATS_SPO2_MAX) {
         acc->sum_spo2 += spo2;
         acc->n_spo2++;
         if (spo2 < acc->min_spo2) {
@@ -106,92 +82,94 @@ void oxyii_stats_feed(oxyii_stats_acc_t *acc, uint8_t spo2, uint8_t hr, uint8_t 
         }
         if (spo2 < 90u) {
             acc->sec_below_90++;
-            if (spo2 < 80u) {
-                acc->sec_below_80++;
+        }
+        acc->hist[spo2 - OXYII_STATS_SPO2_MIN]++;
+
+        /* Track entry/recovery hysteresis across all candidate thresholds T in [50..96]
+         * in one pass so finish() can read exact counts once baseline B is known:
+         * enter on spo2 <= T (idx >= spo2 - 50), recover on spo2 >= T + 2 (idx <= spo2 - 52). */
+        const uint64_t all_mask = (1ULL << OXYII_STATS_THRESH_CNT) - 1ULL;
+        if (spo2 >= 52u) {
+            unsigned hi = (unsigned)(spo2 - 52u);
+            if (hi >= OXYII_STATS_THRESH_CNT) {
+                hi = OXYII_STATS_THRESH_CNT - 1u;
             }
-            if (!acc->in_ep90) {
-                acc->in_ep90 = true;
-                acc->ep_below_90++;
-            }
-            acc->ep90_gap = 0;
-        } else if (acc->in_ep90) {
-            acc->ep90_gap++;
-            if (acc->ep90_gap > 2u) {
-                acc->in_ep90 = false;
+            uint64_t rec_mask = (hi == OXYII_STATS_THRESH_CNT - 1u)
+                              ? all_mask
+                              : ((1ULL << (hi + 1u)) - 1ULL);
+            uint64_t rec = acc->ev_active & rec_mask;
+            acc->ev_active &= ~rec;
+            while (rec != 0ULL) {
+                unsigned idx = (unsigned)__builtin_ctzll(rec);
+                if (acc->ev_count[idx] < 0xffffu) {
+                    acc->ev_count[idx]++;
+                }
+                rec &= rec - 1ULL;
             }
         }
-
-        if (!acc->in_desat) {
-            if (acc->base_cnt >= 10u &&
-                (uint32_t)acc->base_sum >= (uint32_t)(spo2 + 3u) * acc->base_cnt) {
-                acc->in_desat = true;
-                acc->ev_base_sum = acc->base_sum;
-                acc->ev_base_cnt = acc->base_cnt;
-                acc->ev_len = 1u;
-                acc->ev_below3 = 1u;
-                acc->ev_nadir = spo2;
-            } else {
-                base_ring_push(acc, spo2);
-            }
-        } else {
-            acc->ev_len++;
-            if (spo2 < acc->ev_nadir) {
-                acc->ev_nadir = spo2;
-            }
-            if ((uint32_t)acc->ev_base_sum >= (uint32_t)(spo2 + 3u) * acc->ev_base_cnt) {
-                acc->ev_below3++;
-            }
-            if ((uint32_t)(spo2 + 2u) * acc->ev_base_cnt >= (uint32_t)acc->ev_base_sum ||
-                acc->ev_len >= 180u) {
-                close_desat(acc);
-                base_ring_push(acc, spo2);
-            }
+        if (spo2 <= 96u) {
+            unsigned lo = (unsigned)(spo2 - OXYII_STATS_SPO2_MIN);
+            uint64_t enter_mask = all_mask & ~((1ULL << lo) - 1ULL);
+            acc->ev_active |= enter_mask;
         }
     } else {
-        close_desat(acc);
-        if (acc->in_ep90) {
-            acc->ep90_gap++;
-            if (acc->ep90_gap > 2u) {
-                acc->in_ep90 = false;
-            }
-        }
+        /* Unrecovered events aborted on invalid/off-finger samples are not counted. */
+        acc->ev_active = 0ULL;
     }
 }
 
 void oxyii_stats_finish(oxyii_stats_acc_t *acc, oxyii_trailer_stats_t *out)
 {
     if (!acc || !out) return;
-    close_desat(acc);
     memset(out, 0, sizeof(*out));
     out->checksum = acc->checksum;
     if (acc->n_hr > 0u) {
         out->avg_hr = (uint8_t)(acc->sum_hr / acc->n_hr);
     }
     if (acc->n_spo2 > 0u) {
-        out->avg_spo2 = (uint8_t)((acc->sum_spo2 + acc->n_spo2 / 2u) / acc->n_spo2);
+        uint8_t avg_spo2 = (uint8_t)((acc->sum_spo2 + acc->n_spo2 / 2u) / acc->n_spo2);
+        out->avg_spo2 = avg_spo2;
         out->min_spo2 = acc->min_spo2;
-        out->drops_3 = acc->drops_3 > 255u ? 255u : (uint8_t)acc->drops_3;
-        out->drops_4 = acc->drops_4 > 255u ? 255u : (uint8_t)acc->drops_4;
+
+        /* Session baseline is the mode among valid bins >= avg_spo2 (highest wins ties). */
+        uint8_t base = avg_spo2;
+        uint32_t best_cnt = 0u;
+        for (uint8_t s = avg_spo2; s <= OXYII_STATS_SPO2_MAX; s++) {
+            uint32_t c = acc->hist[s - OXYII_STATS_SPO2_MIN];
+            if (c > 0u && c >= best_cnt) {
+                best_cnt = c;
+                base = s;
+            }
+        }
+
+        uint16_t d3 = (base >= 54u) ? acc->ev_count[(base - 4u) - OXYII_STATS_SPO2_MIN] : 0u;
+        uint16_t d4 = (base >= 55u) ? acc->ev_count[(base - 5u) - OXYII_STATS_SPO2_MIN] : 0u;
+        uint16_t ep90 = acc->ev_count[89u - OXYII_STATS_SPO2_MIN];
+
+        out->drops_3 = d3 > 255u ? 255u : (uint8_t)d3;
+        out->drops_4 = d4 > 255u ? 255u : (uint8_t)d4;
+        uint64_t pct90 = ((uint64_t)acc->sec_below_90 * 100ULL) / acc->n_total;
+        out->pct_below_90 = pct90 > 100ULL ? 100u : (uint8_t)pct90;
         out->seconds_below_90 = acc->sec_below_90 > 65535u
                               ? 65535u : (uint16_t)acc->sec_below_90;
-        out->episodes_below_90 = acc->ep_below_90 > 255u
-                               ? 255u : (uint8_t)acc->ep_below_90;
+        out->episodes_below_90 = ep90 > 255u ? 255u : (uint8_t)ep90;
 
-        double valid_s = (double)acc->n_spo2;
-        double odi3 = (double)acc->drops_3 * 3600.0 / valid_s;
-        double odi4 = (double)acc->drops_4 * 3600.0 / valid_s;
-        double pct90 = (double)acc->sec_below_90 * 100.0 / valid_s;
-        double pct80 = (double)acc->sec_below_80 * 100.0 / valid_s;
-        double depth = (acc->min_spo2 < 90u)
-                     ? (double)(90u - acc->min_spo2) * 0.5 : 0.0;
-        double score = 100.0 - (0.5 * odi3 + 1.0 * odi4 + 2.0 * pct90 +
-                                5.0 * pct80 + depth);
-        if (score > 99.0 && (acc->drops_3 > 0u || acc->sec_below_90 > 0u)) {
-            score = 99.0;
+        if (acc->n_total < OXYII_TRAILER_O2_SCORE_MIN_SAMPLES) {
+            out->o2_score_x10 = OXYII_TRAILER_O2_SCORE_NA;
+        } else {
+            uint64_t def_b3 = 0ULL;
+            if (base > 53u) {
+                uint8_t top = (uint8_t)(base - 4u);
+                for (uint8_t s = OXYII_STATS_SPO2_MIN; s <= top; s++) {
+                    uint64_t c = acc->hist[s - OXYII_STATS_SPO2_MIN];
+                    if (c > 0ULL) {
+                        def_b3 += (uint64_t)((base - 3u) - s) * c;
+                    }
+                }
+            }
+            uint64_t pen = (240ULL * def_b3 + acc->n_total - 1ULL) / acc->n_total;
+            out->o2_score_x10 = (pen >= 100ULL) ? 0u : (uint8_t)(100ULL - pen);
         }
-        if (score > 100.0) score = 100.0;
-        if (score < 10.0) score = 10.0;
-        out->o2_score_x10 = (uint8_t)(score + 0.5);
     }
 }
 
@@ -218,6 +196,7 @@ void oxyii_trailer_build_with_stats(uint8_t trailer[OXYII_TRAILER_BYTES],
         trailer[OXYII_TRAILER_MIN_SPO2_OFFSET] = stats->min_spo2;
         trailer[OXYII_TRAILER_DROPS_3_OFFSET] = stats->drops_3;
         trailer[OXYII_TRAILER_DROPS_4_OFFSET] = stats->drops_4;
+        trailer[OXYII_TRAILER_PCT_BELOW_90_OFFSET] = stats->pct_below_90;
         wr_u16_le(trailer + OXYII_TRAILER_SEC_BELOW_90_OFFSET, stats->seconds_below_90);
         trailer[OXYII_TRAILER_EP_BELOW_90_OFFSET] = stats->episodes_below_90;
         trailer[OXYII_TRAILER_O2_SCORE_OFFSET] = stats->o2_score_x10;
@@ -242,6 +221,7 @@ bool oxyii_trailer_parse(const uint8_t *trailer, size_t len, oxyii_trailer_t *ou
     t.min_spo2 = trailer[OXYII_TRAILER_MIN_SPO2_OFFSET];
     t.drops_3 = trailer[OXYII_TRAILER_DROPS_3_OFFSET];
     t.drops_4 = trailer[OXYII_TRAILER_DROPS_4_OFFSET];
+    t.pct_below_90 = trailer[OXYII_TRAILER_PCT_BELOW_90_OFFSET];
     t.seconds_below_90 = rd_u16_le(trailer + OXYII_TRAILER_SEC_BELOW_90_OFFSET);
     t.episodes_below_90 = trailer[OXYII_TRAILER_EP_BELOW_90_OFFSET];
     t.o2_score_x10 = trailer[OXYII_TRAILER_O2_SCORE_OFFSET];

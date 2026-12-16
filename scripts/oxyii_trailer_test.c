@@ -178,17 +178,20 @@ static void test_stats_builder_and_checksum(void)
     oxyii_stats_init(&acc, hdr10, sizeof(hdr10));
 
     uint32_t expected_sum = 8u; /* sum(hdr10) */
-    uint32_t n = 1200u;
+    uint32_t n = 3600u;
     for (uint32_t i = 0; i < n; i++) {
         uint8_t spo2 = 97u;
         uint8_t hr = 64u;
         uint8_t mot = 0u;
         if (i >= 100u && i < 110u) {
-            /* 10s of 3% drop to 94% (does not reach 4%) */
-            spo2 = 94u;
+            /* 10s of >3% drop to 93% (does not reach >4% at 92%) */
+            spo2 = 93u;
         } else if (i >= 300u && i < 314u) {
-            /* 14s dip including 6s < 90% down to 88% (both >=3% and >=4%) */
+            /* 14s dip including 6s < 90% down to 88% (both >3% and >4%) */
             spo2 = (i >= 304u && i < 310u) ? 88u : 91u;
+        } else if (i >= 500u && i < 510u) {
+            /* Exact 3% dip (94%) must not trigger drops_3 (>3%) */
+            spo2 = 94u;
         } else if (i >= 600u && i < 605u) {
             /* No-finger samples: excluded from stats, included in byte sum */
             spo2 = 0xffu;
@@ -209,14 +212,95 @@ static void test_stats_builder_and_checksum(void)
     CHECK(out.checksum == expected_sum, "checksum must equal sum of hdr10 + all body bytes");
     CHECK(out.avg_spo2 == 97u, "avg_spo2 must be rounded valid mean (97)");
     CHECK(out.min_spo2 == 88u, "min_spo2 must exclude 0xff and match 88");
-    CHECK(out.drops_3 == 2u, "drops_3 must detect both 3% and 8% drops");
+    CHECK(out.drops_3 == 2u, "drops_3 must detect only >3% drops (93% and 91/88%)");
     CHECK(out.drops_4 == 1u && out.drops_4 <= out.drops_3,
-          "drops_4 must detect only >=4% drop");
+          "drops_4 must detect only >4% drop");
+    CHECK(out.pct_below_90 == 0u, "6/3600s < 90% rounds down to 0%");
     CHECK(out.seconds_below_90 == 6u, "seconds_below_90 must equal 6s");
     CHECK(out.episodes_below_90 == 1u, "episodes_below_90 must equal 1");
-    CHECK(out.o2_score_x10 >= 10u && out.o2_score_x10 <= 99u,
-          "o2_score_x10 must be in [10, 99] with drops present");
+    CHECK(out.o2_score_x10 == 95u,
+          "o2_score_x10 must equal 95 (100 - ceil(240*70/3600))");
     CHECK(out.avg_hr == 64u, "avg_hr must equal valid mean 64");
+}
+
+static void test_stats_hysteresis_and_abort(void)
+{
+    static const uint8_t hdr10[10] =
+        { 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00 };
+    oxyii_stats_acc_t acc;
+    oxyii_stats_init(&acc, hdr10, sizeof(hdr10));
+
+    /* Synthetic night with baseline 97%:
+     * - Bouncing 92 -> 94 -> 92 -> 96 stays <= 95 (never recovers >3% threshold),
+     *   while 94 recovers >4% threshold (T=92 + 2 = 94) twice => 1x drops_3, 2x drops_4.
+     * - 89 -> 90 -> 89 -> 91 counts as 1 episode < 90 (recovers at >= 91).
+     * - Unrecovered drop terminated by 0xff and another at EOF are aborted, not counted. */
+    for (uint32_t i = 0; i < 200u; i++) oxyii_stats_feed(&acc, 97u, 60u, 0u);
+    const uint8_t bounce[] = { 92u, 94u, 92u, 96u };
+    for (size_t i = 0; i < sizeof(bounce); i++) oxyii_stats_feed(&acc, bounce[i], 60u, 0u);
+    for (uint32_t i = 0; i < 50u; i++) oxyii_stats_feed(&acc, 97u, 60u, 0u);
+    const uint8_t ep90_seq[] = { 89u, 90u, 89u, 91u, 95u };
+    for (size_t i = 0; i < sizeof(ep90_seq); i++) oxyii_stats_feed(&acc, ep90_seq[i], 60u, 0u);
+    for (uint32_t i = 0; i < 50u; i++) oxyii_stats_feed(&acc, 97u, 60u, 0u);
+    oxyii_stats_feed(&acc, 92u, 60u, 0u);
+    oxyii_stats_feed(&acc, 0xffu, 0xffu, 0u);
+    for (uint32_t i = 0; i < 50u; i++) oxyii_stats_feed(&acc, 97u, 60u, 0u);
+    oxyii_stats_feed(&acc, 91u, 60u, 0u); /* unrecovered at EOF */
+
+    oxyii_trailer_stats_t stats;
+    oxyii_stats_finish(&acc, &stats);
+    CHECK(stats.drops_3 == 2u, "hysteresis + abort must yield 1 bounce + 1 ep90 drops_3");
+    CHECK(stats.drops_4 == 3u, "bouncing 92<->94 must count 2x drops_4 plus 1x from 89");
+    CHECK(stats.episodes_below_90 == 1u, "89->90->89->91 must count as 1 episode <90");
+    CHECK(stats.seconds_below_90 == 2u, "only 2 samples were < 90%");
+}
+
+static void test_stats_baseline_mode_above_avg(void)
+{
+    static const uint8_t hdr10[10] =
+        { 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00 };
+    oxyii_stats_acc_t acc;
+    oxyii_stats_init(&acc, hdr10, sizeof(hdr10));
+
+    /* Construct bimodal synthetic session:
+     * 100 samples at 92% and 120 samples at 96%/97% split (60 at 96%, 60 at 97%).
+     * Global mode is 92%, rounded avg_spo2 is 94%. Restricted to s >= 94%, mode tie
+     * at 96/97 picks highest (97%), so an isolated drop to 93%->96% counts as >3%. */
+    for (uint32_t i = 0; i < 100u; i++) oxyii_stats_feed(&acc, 92u, 65u, 0u);
+    for (uint32_t i = 0; i < 60u; i++) oxyii_stats_feed(&acc, 96u, 65u, 0u);
+    for (uint32_t i = 0; i < 60u; i++) oxyii_stats_feed(&acc, 97u, 65u, 0u);
+    oxyii_stats_feed(&acc, 93u, 65u, 0u);
+    oxyii_stats_feed(&acc, 97u, 65u, 0u);
+
+    oxyii_trailer_stats_t stats;
+    oxyii_stats_finish(&acc, &stats);
+    CHECK(stats.avg_spo2 == 94u, "rounded mean must be 94");
+    /* First transition 92->96 counts once for threshold 93 (= 97-4), then 93->97 counts again. */
+    CHECK(stats.drops_3 == 2u, "baseline must select 97 (highest mode >= avg_spo2)");
+}
+
+static void test_stats_short_recording_o2_score_na_and_pct90(void)
+{
+    static const uint8_t hdr10[10] =
+        { 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00 };
+    oxyii_stats_acc_t acc;
+    oxyii_stats_init(&acc, hdr10, sizeof(hdr10));
+
+    for (uint32_t i = 0; i < 600u; i++) {
+        uint8_t spo2 = (i >= 100u && i < 160u) ? 89u : 96u;
+        oxyii_stats_feed(&acc, spo2, 70u, 0u);
+    }
+
+    oxyii_trailer_stats_t stats;
+    oxyii_stats_finish(&acc, &stats);
+
+    uint8_t raw[OXYII_TRAILER_BYTES];
+    oxyii_trailer_build_with_stats(raw, 1795827295u, 600u, 1u, &stats);
+    oxyii_trailer_t out;
+    CHECK(oxyii_trailer_parse(raw, sizeof(raw), &out), "short recording trailer parses");
+    CHECK(out.o2_score_x10 == OXYII_TRAILER_O2_SCORE_NA,
+          "recording < 1800 samples must yield O2_SCORE_NA (0xff)");
+    CHECK(out.pct_below_90 == 10u, "60/600s < 90% must store pct_below_90 == 10");
 }
 
 static void test_stats_clean_night_and_all_invalid(void)
@@ -313,6 +397,9 @@ int main(void)
     test_builder_roundtrip_and_wall_timestamp();
     test_stats_builder_and_checksum();
     test_stats_clean_night_and_all_invalid();
+    test_stats_hysteresis_and_abort();
+    test_stats_baseline_mode_above_avg();
+    test_stats_short_recording_o2_score_na_and_pct90();
     test_spo2_warmup_window_filter();
 
     if (g_failures) {
