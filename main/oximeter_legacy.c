@@ -259,9 +259,13 @@ static volatile bool s_connecting = false;
 static volatile ox_probe_mode_t s_probe_mode = OX_PROBE_PERSISTENT;
 static uint16_t s_write_handle;
 static uint8_t s_write_props;
+static bool s_force_write_no_rsp = false;
 static uint16_t s_notify_handle;
 static uint16_t s_cccd_handle;
 static uint16_t s_svc_start, s_svc_end;
+static volatile uint32_t s_rx_notify_pkts = 0;
+static volatile uint32_t s_rx_notify_bytes = 0;
+static uint8_t s_rx_first_bytes[8];
 
 /* Scan state */
 static struct ox_scan_result *s_scan;
@@ -403,6 +407,13 @@ static int gap_event(struct ble_gap_event *event, void *arg);
 
 static void handle_notify_rx(const uint8_t *data, int len)
 {
+    uint32_t prev_bytes = s_rx_notify_bytes;
+    for (int i = 0; i < len && prev_bytes + (uint32_t)i < sizeof(s_rx_first_bytes); i++) {
+        s_rx_first_bytes[prev_bytes + (uint32_t)i] = data[i];
+    }
+    s_rx_notify_pkts++;
+    s_rx_notify_bytes = prev_bytes + (uint32_t)len;
+
     if (s_resp_len + len > LEGACY_MAX_FRAME) {
         ESP_LOGW(TAG, "notify overflow: resp_len=%d + %d > %d",
                  s_resp_len, len, LEGACY_MAX_FRAME);
@@ -618,6 +629,15 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 }
 
 /* ── GATT discovery callbacks ──────────────────────────────────────── */
+static int on_mtu(uint16_t conn, const struct ble_gatt_error *err,
+                  uint16_t mtu, void *arg)
+{
+    (void)conn; (void)mtu; (void)arg;
+    s_op_status = err ? err->status : 0;
+    xSemaphoreGive(s_op_sem);
+    return 0;
+}
+
 static int on_disc_svc(uint16_t conn, const struct ble_gatt_error *err,
                        const struct ble_gatt_svc *svc, void *arg)
 {
@@ -790,7 +810,16 @@ static esp_err_t do_connect_and_discover(ble_addr_t *target)
                  cdesc.supervision_timeout, cdesc.supervision_timeout * 10);
     }
 
-    /* No MTU exchange needed for Legacy (20-byte writes are default). */
+    /* Best-effort MTU exchange (Checkme O2 Max sends large INFO replies;
+     * older Gen1 rings may decline while keeping 20-byte writes safe). */
+    clear_op_sem();
+    if (ble_gattc_exchange_mtu(s_conn_handle, on_mtu, NULL) == 0) {
+        (void)wait_op(1500);
+    }
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        set_error("disconnected during MTU exchange");
+        return ESP_FAIL;
+    }
 
     /* Discover Legacy service by UUID */
     clear_op_sem();
@@ -812,7 +841,8 @@ static esp_err_t do_connect_and_discover(ble_addr_t *target)
     if (s_write_handle == 0 || s_notify_handle == 0) {
         set_error("write/notify char not found"); return ESP_FAIL;
     }
-    ESP_LOGI(TAG, "write=%d notify=%d", s_write_handle, s_notify_handle);
+    ESP_LOGI(TAG, "write=%d (props=0x%02x) notify=%d",
+             s_write_handle, s_write_props, s_notify_handle);
 
     /* Discover CCCD for notify characteristic */
     clear_op_sem();
@@ -832,13 +862,43 @@ static esp_err_t do_connect_and_discover(ble_addr_t *target)
         set_error("enable notify failed"); return ESP_FAIL;
     }
     ESP_LOGI(TAG, "notifications enabled (cccd=%d)", s_cccd_handle);
+    /* Give slower peripherals (e.g. Checkme O2 Max) a short settle window
+     * after enabling CCCD before dispatching the first command. */
+    vTaskDelay(pdMS_TO_TICKS(500));
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        set_error("disconnected after enable notify");
+        return ESP_FAIL;
+    }
     return ESP_OK;
+}
+
+static void log_response_timeout(uint8_t cmd, bool use_no_rsp)
+{
+    uint32_t pkts = s_rx_notify_pkts;
+    uint32_t bytes = s_rx_notify_bytes;
+    if (bytes == 0) {
+        ESP_LOGE(TAG, "response timeout cmd=0x%02x (props=0x%02x no_rsp=%d rx=0 bytes)",
+                 cmd, s_write_props, use_no_rsp ? 1 : 0);
+        return;
+    }
+    char head[3 * sizeof(s_rx_first_bytes) + 1];
+    size_t n = bytes < sizeof(s_rx_first_bytes) ? bytes : sizeof(s_rx_first_bytes);
+    size_t pos = 0;
+    for (size_t i = 0; i < n && pos + 3 < sizeof(head); i++) {
+        pos += (size_t)snprintf(head + pos, sizeof(head) - pos,
+                                i ? " %02x" : "%02x", s_rx_first_bytes[i]);
+    }
+    head[pos] = '\0';
+    ESP_LOGE(TAG, "response timeout cmd=0x%02x (props=0x%02x no_rsp=%d rx=%lu pkts/%lu bytes head=%s)",
+             cmd, s_write_props, use_no_rsp ? 1 : 0,
+             (unsigned long)pkts, (unsigned long)bytes, head);
 }
 
 /* ── Protocol request/response ─────────────────────────────────────── */
 /* Send a Legacy request and optionally wait for a response.
- * Uses write-with-response (Legacy protocol uses WRITE_REQ, not WRITE_CMD).
- * Frames larger than 20 bytes are split into multiple writes. */
+ * Uses write-with-response by default when WRITE is advertised, falling back
+ * to write-without-response when only WRITE_NO_RSP is advertised or after
+ * an initial CMD_INFO timeout fallback. Frames > 20 bytes are split. */
 static esp_err_t legacy_request(uint8_t cmd, uint16_t block,
                                  const uint8_t *payload, int plen,
                                  bool expect_reply, int timeout_ms)
@@ -851,12 +911,14 @@ static esp_err_t legacy_request(uint8_t cmd, uint16_t block,
     if (expect_reply) {
         while (xSemaphoreTake(s_resp_sem, 0) == pdTRUE) { }
         s_resp_len = 0;
+        s_rx_notify_pkts = 0;
+        s_rx_notify_bytes = 0;
+        memset(s_rx_first_bytes, 0, sizeof(s_rx_first_bytes));
     }
 
-    /* Use Write Without Response when the ring advertises WRITE_NO_RSP without
-     * WRITE (e.g. Oxyfit 0677), saving an ATT ACK round-trip per chunk. */
-    bool use_no_rsp = ((s_write_props & BLE_GATT_CHR_PROP_WRITE) == 0u) &&
-                      ((s_write_props & BLE_GATT_CHR_PROP_WRITE_NO_RSP) != 0u);
+    bool can_no_rsp = (s_write_props & BLE_GATT_CHR_PROP_WRITE_NO_RSP) != 0u;
+    bool can_write  = (s_write_props & BLE_GATT_CHR_PROP_WRITE) != 0u;
+    bool use_no_rsp = can_no_rsp && (!can_write || s_force_write_no_rsp);
     int offset = 0;
     while (offset < flen) {
         int chunk = flen - offset;
@@ -894,11 +956,11 @@ static esp_err_t legacy_request(uint8_t cmd, uint16_t block,
     while (true) {
         TickType_t now = xTaskGetTickCount();
         if ((int32_t)(deadline - now) <= 0) {
-            ESP_LOGE(TAG, "response timeout cmd=0x%02x", cmd);
+            log_response_timeout(cmd, use_no_rsp);
             return ESP_ERR_TIMEOUT;
         }
         if (xSemaphoreTake(s_resp_sem, deadline - now) != pdTRUE) {
-            ESP_LOGE(TAG, "response timeout cmd=0x%02x", cmd);
+            log_response_timeout(cmd, use_no_rsp);
             return ESP_ERR_TIMEOUT;
         }
         if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE)
@@ -919,7 +981,19 @@ static esp_err_t legacy_get_info(char *serial, size_t serial_sz,
                                   char *current_time, size_t current_time_sz,
                                   bool *file_list_truncated)
 {
-    if (legacy_request(CMD_INFO, 0, NULL, 0, true, 5000) != ESP_OK)
+    esp_err_t err = legacy_request(CMD_INFO, 0, NULL, 0, true, 5000);
+    if (err == ESP_ERR_TIMEOUT && s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        if ((s_write_props & BLE_GATT_CHR_PROP_WRITE) != 0u &&
+            (s_write_props & BLE_GATT_CHR_PROP_WRITE_NO_RSP) != 0u &&
+            !s_force_write_no_rsp) {
+            s_force_write_no_rsp = true;
+            ESP_LOGW(TAG, "CMD_INFO timed out with WRITE_REQ — retrying with WRITE_NO_RSP");
+        } else {
+            ESP_LOGW(TAG, "CMD_INFO timed out — retrying once");
+        }
+        err = legacy_request(CMD_INFO, 0, NULL, 0, true, 5000);
+    }
+    if (err != ESP_OK)
         return ESP_FAIL;
 
     /* Response is ASCII JSON.  Parse it. */
@@ -1259,6 +1333,7 @@ static void pair_task(void *arg)
 
     xSemaphoreTake(s_ops_mtx, portMAX_DELAY);
     set_state(OX_STATUS_CONNECTING);
+    s_force_write_no_rsp = false;
 
     if (!parse_addr(addr_str, &target)) {
         set_error("invalid address: %s", addr_str);
@@ -1337,6 +1412,10 @@ static void pair_task(void *arg)
         strlcpy(prefix, "O2Ring", sizeof(prefix));
     else if (strncmp(serial, "KidsO2", 6) == 0)
         strlcpy(prefix, "KidsO2", sizeof(prefix));
+    else if (ble_name && (strncmp(ble_name, "O2M", 3) == 0 ||
+                          strstr(ble_name, "Checkme") != NULL ||
+                          strstr(ble_name, "CHECKME") != NULL))
+        strlcpy(prefix, "CheckmeO2", sizeof(prefix));
     else
         strlcpy(prefix, "O2Ring", sizeof(prefix));
 
@@ -1382,6 +1461,7 @@ static void pair_task(void *arg)
     s_synced_this_idle = false;
     s_pull_fail_count = 0;
     s_connect_fail_count = 0;
+    s_force_write_no_rsp = false;
     s_absent_scans = 0;
 
     do_disconnect();
@@ -2549,6 +2629,7 @@ static void legacy_forget(void)
     s_synced_this_idle = false;
     s_pull_fail_count = 0;
     s_connect_fail_count = 0;
+    s_force_write_no_rsp = false;
     ESP_LOGI(TAG, "unpaired ring '%s' (serial=%s)", s_ble_name, s_serial);
     s_serial[0] = '\0';
     s_firmware[0] = '\0';

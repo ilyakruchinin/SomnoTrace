@@ -31,6 +31,7 @@
 #define OX_VLD3_HEADER_LEN 40u
 #define OX_VLD3_RECORD_LEN 5u
 #define OX_VLD3_VERSION 3u
+#define OX_VLD5_VERSION 5u
 
 typedef struct {
     uint8_t version;

@@ -79,8 +79,8 @@ bool ox_vld3_parse_header(const uint8_t *data, size_t len, size_t source_size,
                             parsed.hour <= 23 && parsed.minute <= 59 && parsed.second <= 59;
     parsed.declared_size_matches = parsed.declared_size == source_size;
 
-    if (parsed.version != OX_VLD3_VERSION || parsed.mode > 1 ||
-        parsed.sample_count == 0 || parsed.duration_seconds == 0)
+    if ((parsed.version != OX_VLD3_VERSION && parsed.version != OX_VLD5_VERSION) ||
+        parsed.mode > 1 || parsed.sample_count == 0 || parsed.duration_seconds == 0)
         return false;
 
     uint64_t period_num = (uint64_t)parsed.duration_seconds * 1000000ULL;

@@ -136,6 +136,21 @@ int main(void)
     assert(ox_vld3_parse_header(header, sizeof(header), 45, &parsed));
     assert(parsed.sample_count == 1 && parsed.period_us == 2000000);
 
+    /* FileVer 5 (Checkme O2 Max): mode 0, 2 s sample interval, matching size. */
+    make_header(header, 0, 2026, 12, 2, 900, 1800);
+    header[0] = OX_VLD5_VERSION;
+    assert(ox_vld3_parse_header(header, sizeof(header), 4540, &parsed));
+    assert(parsed.version == OX_VLD5_VERSION && parsed.mode == 0);
+    assert(parsed.sample_count == 900 && parsed.period_us == 2000000);
+    assert(parsed.datetime_valid && parsed.declared_size_matches);
+
+    /* Unsupported FileVer values must still be rejected. */
+    const uint8_t bad_vers[] = { 0, 2, 4, 6, 255 };
+    for (size_t i = 0; i < sizeof(bad_vers); i++) {
+        header[0] = bad_vers[i];
+        assert(!ox_vld3_parse_header(header, sizeof(header), 4540, &parsed));
+    }
+
     assert(!ox_vld3_parse_header(NULL, sizeof(header), 640, &parsed));
     assert(!ox_vld3_parse_header(header, sizeof(header), 640, NULL));
 
