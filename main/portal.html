@@ -922,28 +922,15 @@ BreathingRoom Upload
 <span class="card-logo"><svg viewBox="0 0 24 24"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg></span>
 Project S Upload <span class="badge badge-orange" style="margin-top:0;margin-left:auto">Closed Beta</span>
 </div>
-<div class="toggle-row">
-<label for="ps-enabled">Enable Project S Upload</label>
-<label class="toggle"><input type="checkbox" id="ps-enabled" checked onchange="markDirty(this);toggleCardDisabled('ps-card','ps-enabled')"><span class="toggle-slider"></span></label>
-</div>
-<p class="card-desc">Automatically upload CPAP (SNTv4) sessions and Live PPG recordings (invite-only closed beta). When enabled with a key, a paired O2 Ring automatically records Live PPG; otherwise it uses standard download-after-sleep mode.</p>
-<div class="form-group">
-<label class="pw-label"><span>Project S Key</span><button type="button" id="ps-key-clear" class="pw-clear-btn" style="display:none" onclick="clearStoredPw('ps-key')">Clear</button></label>
-<div class="pw-wrap">
-<input type="password" class="form-control" id="ps-key" placeholder="ps1_…" data-dirty="false" data-has-stored="false" onkeydown="handleStoredPwKeydown(event,this)" oninput="markDirty(this)">
-<button type="button" class="pw-toggle" onclick="togglePw('ps-key')" aria-label="Toggle key visibility">
-<svg viewBox="0 0 24 24" class="eye-open"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></svg>
-<svg viewBox="0 0 24 24" class="eye-closed" style="display:none"><path d="M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46A11.8 11.8 0 0 0 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27zM7.53 9.8l1.55 1.55c-.05.21-.08.43-.08.65 0 1.66 1.34 3 3 3 .22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53-2.76 0-5-2.24-5-5 0-.79.2-1.53.53-2.2zm4.31-.78l3.15 3.15.02-.16c0-1.66-1.34-3-3-3l-.17.01z"/></svg>
-</button>
-</div>
-</div>
-<div style="margin-top:12px">
-<button type="button" class="btn btn-sm" id="ps-test-btn" onclick="testUploadConnection('ps')">Test connection</button>
-<span id="ps-test-status" class="status-msg" style="margin-left:8px;text-align:left"></span>
-</div>
+<p class="card-desc">Uploads finished CPAP (SNTv4) sessions and oximetry to a destination you pair with. Raw PPG is sent only where the destination accepts it. While a paired slot is on, a paired O2 Ring records Live PPG; otherwise it uses download-after-sleep.</p>
+<div id="ps-slot-a" class="ps-slot"><span class="status-msg">Loading…</span></div>
+<details class="advanced-section" id="ps-adv" style="margin-top:14px">
+<summary>Advanced → Second destination</summary>
+<p class="card-desc" style="margin-top:8px">A second, independent destination (for example a test environment). It has its own pairing, history and progress, and is off until you pair it.</p>
+<div id="ps-slot-b" class="ps-slot"></div>
+</details>
 <div style="margin-top:14px;padding:10px 14px;border-radius:8px;background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.35);font-size:.8rem;line-height:1.5;color:var(--text-muted)">
-<div style="margin-bottom:6px"><span style="font-weight:600;color:var(--warning,#fbbf24)">Closed Beta — invite only.</span> Project S is currently limited to invited beta testers; public sign-ups are not open yet.</div>
-<div>If you have a beta invite, paste your <code>ps1_…</code> setup key above. Live PPG recordings and SNTv4 CPAP streams are uploaded automatically to Project S; other upload destinations continue to receive standard 1 Hz oximetry files.</div>
+<div><span style="font-weight:600;color:var(--warning,#fbbf24)">Closed Beta — invite only.</span> Type the domain you were given, copy the pairing request into your account there, then type the 8-character code it shows. Other upload destinations keep receiving standard 1 Hz oximetry files.</div>
 </div>
 </div>
 <div class="card sta-only" id="partner-links-card" style="grid-column:1/-1">
@@ -1988,7 +1975,7 @@ function markDirty(el) {
     isDirty.tz = true;
   } else {
     var card = el ? el.closest('.card') : null;
-    if (card && (card.id === 'smb-card' || card.id === 'shq-card' || card.id === 'aer-card' || card.id === 'br-card' || card.id === 'ps-card' || card.id === 'ftp-card' || card.id === 'upload-window-card' || card.classList.contains('card-smb') || card.classList.contains('card-shq') || card.classList.contains('card-aer') || card.classList.contains('card-br') || card.classList.contains('card-ps') || card.classList.contains('card-upload') || (el && el.id === 'upload-max-days'))) {
+    if (card && (card.id === 'smb-card' || card.id === 'shq-card' || card.id === 'aer-card' || card.id === 'br-card' || card.id === 'ftp-card' || card.id === 'upload-window-card' || card.classList.contains('card-smb') || card.classList.contains('card-shq') || card.classList.contains('card-aer') || card.classList.contains('card-br') || card.classList.contains('card-upload') || (el && el.id === 'upload-max-days'))) {
       isDirty.upload = true;
     } else {
       isDirty.wifi = true;
@@ -2721,10 +2708,6 @@ function saveAll() {
       breathingroom: {
         enabled: document.getElementById('br-enabled').checked,
         key: saveSecret('br-key')
-      },
-      projects: {
-        enabled: document.getElementById('ps-enabled').checked,
-        key: saveSecret('ps-key')
       },
       ftp: {
         enabled: document.getElementById('ftp-enabled').checked,
@@ -4020,15 +4003,13 @@ function testUploadConnection(id) {
     putSecret('aer_key', 'aer-key');
   } else if (id === 'br') {
     putSecret('br_key', 'br-key');
-  } else if (id === 'ps') {
-    putSecret('ps_key', 'ps-key');
   } else {
     put('shq_client_id', 'shq-cid');
     putSecret('shq_client_secret', 'shq-secret');
   }
   if (st) { st.textContent = 'Testing…'; st.style.color = 'var(--text-muted)'; }
   if (btn) btn.disabled = true;
-  fetch('/api/uploads/test-' + (id === 'shq' ? 'sleephq' : id === 'aer' ? 'aerivue' : id === 'br' ? 'breathingroom' : id === 'ps' ? 'projects' : id), {
+  fetch('/api/uploads/test-' + (id === 'shq' ? 'sleephq' : id === 'aer' ? 'aerivue' : id === 'br' ? 'breathingroom' : id), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
@@ -4047,7 +4028,160 @@ function testUploadConnection(id) {
 }
 
 /* ── Upload Config ─────────────────────────────────────────────── */
+/* ── Project S slots ───────────────────────────────────────────────
+ * Each slot pairs with its own destination.  The device never shows a
+ * credential: only the pairing request (a digest) while pairing is pending. */
+var psView = { a: {}, b: {}, maxDays: 30 };
+
+function psPost(body) {
+  return fetch('/api/projects', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  }).then(function(r) { return r.json(); });
+}
+
+function psLoad() {
+  fetch('/api/projects', { cache: 'no-store' }).then(function(r) { return r.json(); })
+    .then(function(d) {
+      psView.maxDays = d.max_days || 30;
+      psView.clockOk = d.clock_ok;
+      (d.slots || []).forEach(function(s) { psRender(s); });
+    }).catch(function() {
+      var el = document.getElementById('ps-slot-a');
+      if (el) el.innerHTML = '<span class="status-msg">Could not load Project S status.</span>';
+    });
+}
+
+function psMsg(l, text, ok) {
+  var el = document.getElementById('ps-msg-' + l);
+  if (!el) return;
+  el.textContent = text || '';
+  el.style.color = ok === false ? 'var(--danger)' : ok ? 'var(--success)' : 'var(--text-muted)';
+}
+
+function psRun(l, body, done) {
+  body.slot = l;
+  psMsg(l, 'Working…');
+  psPost(body).then(function(d) {
+    if (d.slot_state) psRender(d.slot_state);
+    psMsg(l, d.message, d.ok);
+    if (done) done(d);
+  }).catch(function() { psMsg(l, 'The device did not answer.', false); });
+}
+
+function psDomainForm(l, s, again) {
+  return '<div class="form-group"><label for="ps-dom-' + l + '">Domain</label>' +
+    '<input type="text" class="form-control" id="ps-dom-' + l + '" placeholder="example.com" autocomplete="off" autocapitalize="off" spellcheck="false" value="' +
+    escHtml(again ? (s.domain || '') : '') + '"></div>' +
+    '<div id="ps-confirm-' + l + '"></div>' +
+    '<button type="button" class="btn btn-sm" onclick="psCheck(\'' + l + '\')">Next</button>';
+}
+
+function psCheck(l) {
+  var dom = document.getElementById('ps-dom-' + l).value;
+  psPost({ slot: l, action: 'check', domain: dom }).then(function(d) {
+    var box = document.getElementById('ps-confirm-' + l);
+    if (!d.ok) { psMsg(l, d.message, false); box.innerHTML = ''; return; }
+    psMsg(l, '');
+    psView[l].pendingDomain = d.domain;
+    box.innerHTML = '<div style="margin:8px 0;padding:8px 12px;border-radius:8px;border:1px solid var(--card-border,rgba(148,163,184,.25))">' +
+      'Destination: <strong>https://' + escHtml(d.host) + '</strong><br>' +
+      '<span style="font-size:.8rem;color:var(--text-muted)">Only continue if this is exactly the domain you were given.</span><div style="margin-top:8px">' +
+      '<button type="button" class="btn btn-sm" onclick="psRun(\'' + l + '\',{action:\'pair\',domain:psView.' + l + '.pendingDomain})">Confirm and pair</button> ' +
+      '<button type="button" class="btn btn-sm btn-secondary" onclick="document.getElementById(\'ps-confirm-' + l + '\').innerHTML=\'\'">Cancel</button></div></div>';
+  }).catch(function() { psMsg(l, 'The device did not answer.', false); });
+}
+
+function psCopy(l) {
+  var el = document.getElementById('ps-req-' + l);
+  var text = el.value;
+  var ok = function() { psMsg(l, 'Pairing request copied.', true); };
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(ok, function() { el.select(); });
+  } else {
+    el.select();
+    try { if (document.execCommand('copy')) ok(); } catch (e) { /* user copies by hand */ }
+  }
+}
+
+function psToday(offsetDays) {
+  var d = new Date(Date.now() + offsetDays * 86400000);
+  return d.toISOString().slice(0, 10);
+}
+
+function psPreview(l) {
+  var from = document.getElementById('ps-from-' + l).value;
+  if (!from) { psMsg(l, 'Pick a start date.', false); return; }
+  psPost({ slot: l, action: 'preview', from: from }).then(function(d) {
+    if (!d.ok) { psMsg(l, d.message, false); return; }
+    var t = d.nights + ' CPAP night(s) and ' + d.oximetry + ' oximetry recording(s) from ' + from + '.';
+    t += d.raw_ppg ? ' Raw PPG only for recordings ending after ' + (d.raw_ppg_from || '').slice(0, 10) + '.'
+                   : ' No raw PPG (this destination does not accept it).';
+    psMsg(l, t);
+  });
+}
+
+function psSave(l) {
+  var hist = document.querySelector('input[name="ps-hist-' + l + '"]:checked');
+  var body = { action: 'enable', enabled: document.getElementById('ps-en-' + l).checked,
+               history: hist ? hist.value : 'new' };
+  if (body.history === 'from') body.from = document.getElementById('ps-from-' + l).value;
+  psRun(l, body);
+}
+
+function psRender(s) {
+  var l = s.slot, el = document.getElementById('ps-slot-' + l);
+  if (!el) return;
+  psView[l] = { pendingDomain: psView[l] && psView[l].pendingDomain };
+  var h = '';
+  if (l === 'b' && s.state !== 'none') {
+    var adv = document.getElementById('ps-adv');
+    if (adv) adv.open = true;
+  }
+  if (s.error) h += '<div class="status-msg" style="color:var(--warning);margin-bottom:8px">' + escHtml(s.error) + '</div>';
+  if (s.state === 'pending') {
+    h += '<p class="card-desc">Pairing with <strong>https://' + escHtml(s.host) + '</strong>. Copy this request into your account there:</p>' +
+      '<div style="display:flex;gap:8px"><input type="text" class="form-control" readonly id="ps-req-' + l + '" value="' + escHtml(s.request || '') + '">' +
+      '<button type="button" class="btn btn-sm" onclick="psCopy(\'' + l + '\')">Copy</button></div>' +
+      '<div class="form-group" style="margin-top:10px"><label for="ps-code-' + l + '">Code shown there</label>' +
+      '<input type="text" class="form-control" id="ps-code-' + l + '" maxlength="12" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="8 characters"></div>' +
+      '<button type="button" class="btn btn-sm" onclick="psRun(\'' + l + '\',{action:\'activate\',code:document.getElementById(\'ps-code-' + l + '\').value})">Pair</button> ' +
+      '<button type="button" class="btn btn-sm btn-secondary" onclick="psRun(\'' + l + '\',{action:\'cancel\'})">Cancel pairing</button>';
+  } else if (s.state === 'active') {
+    var c = s.counts || {}, a = s.accept;
+    var minFrom = psToday(-(psView.maxDays - 1));
+    h += '<div class="info-row"><span class="info-label">Destination</span><span class="info-value">https://' + escHtml(s.host) + '</span></div>' +
+      '<div class="info-row"><span class="info-label">Uploaded</span><span class="info-value">' + (c.accepted || 0) + ' accepted, ' + (c.processing || 0) + ' processing' +
+      (c.rejected ? ', ' + c.rejected + ' rejected' : '') + (c.invalid ? ', ' + c.invalid + ' refused' : '') + (c.conflict ? ', ' + c.conflict + ' conflicting' : '') + '</span></div>';
+    if (a) h += '<div class="info-row"><span class="info-label">Accepts</span><span class="info-value">' +
+      [a.cpap ? 'CPAP' : '', a.ox ? 'oximetry' : '', a.ppg ? 'raw PPG' : ''].filter(Boolean).join(', ') + '</span></div>';
+    if (c.stale) h += '<div class="status-msg" style="color:var(--warning)">' + c.stale + ' upload(s) have waited over 7 days for processing.</div>';
+    if (s.hold_s > 0) h += '<div class="status-msg" style="color:var(--warning)">Waiting ' + Math.ceil(s.hold_s / 60) + ' min before the next try.</div>';
+    h += '<div class="toggle-row" style="margin-top:10px"><label for="ps-en-' + l + '">Upload to this destination</label>' +
+      '<label class="toggle"><input type="checkbox" id="ps-en-' + l + '"' + (s.enabled ? ' checked' : '') + '><span class="toggle-slider"></span></label></div>' +
+      '<div class="form-group"><label><input type="radio" name="ps-hist-' + l + '" value="new"' + (s.history !== 'from' ? ' checked' : '') + '> New recordings only' +
+      (s.since ? ' (from ' + escHtml(s.since.slice(0, 10)) + ')' : '') + '</label><br>' +
+      '<label><input type="radio" name="ps-hist-' + l + '" value="from"' + (s.history === 'from' ? ' checked' : '') + '> Upload earlier recordings from </label> ' +
+      '<input type="date" id="ps-from-' + l + '" min="' + minFrom + '" max="' + psToday(0) + '" value="' + escHtml(s.from || '') + '"> ' +
+      '<button type="button" class="btn btn-sm btn-secondary" onclick="psPreview(\'' + l + '\')">Preview</button></div>' +
+      '<button type="button" class="btn btn-sm" onclick="psSave(\'' + l + '\')">Save</button> ' +
+      '<button type="button" class="btn btn-sm btn-secondary" onclick="psRun(\'' + l + '\',{action:\'refresh\'})">Check now</button> ' +
+      '<button type="button" class="btn btn-sm btn-secondary" onclick="document.getElementById(\'ps-repair-' + l + '\').style.display=\'block\'">Pair again</button> ' +
+      '<button type="button" class="btn btn-sm btn-danger" onclick="if(confirm(\'Remove this destination from the device? Recordings stay on the card.\'))psRun(\'' + l + '\',{action:\'unpair\'})">Remove</button>' +
+      '<div id="ps-repair-' + l + '" style="display:none;margin-top:10px">' + psDomainForm(l, s, true) + '</div>';
+  } else {
+    if (s.state === 'stopped') {
+      h += '<p class="card-desc">This destination stopped accepting the device. Pair again to resume.</p>' + psDomainForm(l, s, true) +
+        ' <button type="button" class="btn btn-sm btn-danger" onclick="psRun(\'' + l + '\',{action:\'unpair\'})">Remove</button>';
+    } else {
+      h += psDomainForm(l, s, false);
+    }
+  }
+  h += '<div id="ps-msg-' + l + '" class="status-msg" style="margin-top:8px;text-align:left"></div>';
+  el.innerHTML = h;
+}
+
 function loadUploadConfig() {
+  psLoad();
   fetch('/api/uploads/config').then(function(r){ return r.json(); }).then(function(d) {
     function setVal(id, v) { var el = document.getElementById(id); if (el) el.value = v || ''; }
     function setChecked(id, v) { var el = document.getElementById(id); if (el) el.checked = !!v; }
@@ -4098,12 +4232,6 @@ function loadUploadConfig() {
       if (d.breathingroom.key === PW_SENTINEL_UPLOAD) setStoredPw('br-key');
       else setClearPw('br-key', d.breathingroom.key);
       toggleCardDisabled('br-card', 'br-enabled');
-    }
-    if (d.projects) {
-      setChecked('ps-enabled', d.projects.enabled !== false);
-      if (d.projects.key === PW_SENTINEL_UPLOAD) setStoredPw('ps-key');
-      else setClearPw('ps-key', d.projects.key);
-      toggleCardDisabled('ps-card', 'ps-enabled');
     }
     if (d.ftp) {
       setChecked('ftp-enabled', d.ftp.enabled !== false);
