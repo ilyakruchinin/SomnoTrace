@@ -188,10 +188,6 @@ struct uploader_config_s {
     bool br_enabled;         /* toggle: include BreathingRoom in the cycle  */
     char br_key[80];         /* personal access token ("slp_" + 64 chars)   */
 
-    /* Project S */
-    bool ps_enabled;         /* toggle: include Project S in the cycle      */
-    char ps_key[256];        /* opaque setup key ("ps1_...")                */
-
     /* Built-in FTP server */
     bool ftp_enabled;        /* toggle: start FTP server at boot            */
     bool ftp_anonymous;      /* true = anonymous, false = user/pass auth    */
@@ -252,6 +248,8 @@ esp_err_t uploader_save_config(const uploader_config_t *cfg);
 typedef esp_err_t (*uploader_nvs_task_fn_t)(void *arg);
 typedef esp_err_t (*uploader_nvs_exec_fn_t)(uploader_nvs_task_fn_t fn, void *arg);
 void uploader_set_nvs_executor(uploader_nvs_exec_fn_t exec);
+/* Run fn on the NVS executor (or directly before one is set). */
+esp_err_t uploader_nvs_run(uploader_nvs_task_fn_t fn, void *arg);
 
 /* Storage-lease hooks (injected for the same reason as the NVS executor:
  * this component does not depend on the app).
@@ -290,12 +288,10 @@ bool uploader_is_smb_configured(void);
 bool uploader_is_sleephq_configured(void);
 bool uploader_is_aerivue_configured(void);
 bool uploader_is_breathingroom_configured(void);
-bool uploader_is_projects_configured(void);
 bool uploader_is_smb_enabled(void);
 bool uploader_is_sleephq_enabled(void);
 bool uploader_is_aerivue_enabled(void);
 bool uploader_is_breathingroom_enabled(void);
-bool uploader_is_projects_enabled(void);
 
 /* Check if FTP server is enabled in config. */
 bool uploader_is_ftp_enabled(void);

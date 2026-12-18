@@ -577,6 +577,19 @@ esp_err_t upload_index_clear(void)
     return ESP_OK;
 }
 
+void upload_index_reset_backend(int slot)
+{
+    if (slot < 0 || slot >= UPLOAD_MAX_BACKENDS) return;
+    for (int i = 0; i < s_n_days; i++) {
+        upload_day_t *d = s_days[i];
+        for (int g = 0; g < d->n_groups; g++)
+            memset(&d->groups[g].be[slot], 0, sizeof(d->groups[g].be[slot]));
+        d->dirty = true;
+    }
+    upload_index_save_all();
+    upload_index_set_bundle_ok(slot, 0);
+}
+
 /* ── Aggregates ───────────────────────────────────────────────────── */
 
 void upload_index_backend_progress(int slot, int max_days,

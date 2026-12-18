@@ -157,7 +157,10 @@ run_test session_detect_test -I"$SHIM" -I"$MAIN_DIR" scripts/session_detect_test
 run_test session_stream_guard_test -I"$SHIM" -I"$MAIN_DIR" scripts/session_stream_guard_test.c
 run_test legacy_file_list_test -I"$SHIM" -I"$MAIN_DIR" scripts/legacy_file_list_test.c "$MAIN_DIR/legacy_file_list.c"
 run_test upload_park_test -I"$UPLOADER_DIR" scripts/upload_park_test.c
-run_test projects_key_test -I"$UPLOADER_DIR" scripts/projects_key_test.c "$UPLOADER_DIR/projects_key.c"
+# Upload v2 core (domain, pairing, unit ids, dispositions, ledger) with a
+# host SHA-256 standing in for mbedTLS.
+run_test projects_core_test -I"$UPLOADER_DIR" scripts/projects_core_test.c \
+    "$UPLOADER_DIR/projects_core.c" scripts/test_include/ps_crypto_host.c
 if command -v node >/dev/null 2>&1; then
     run_check dashboard_panel_test node scripts/dashboard_panel_test.js
     run_check connect_bridge_test node scripts/connect_bridge_test.js
@@ -176,6 +179,15 @@ elif [ -f /usr/include/cjson/cJSON.h ]; then
     CJ_INC="-I/usr/include/cjson"; CJ_SRC=""; CJ_LIB="-lcjson"
 else
     CJ_INC=""; CJ_SRC=""; CJ_LIB=""
+fi
+
+# Upload v2 protocol driver against an in-memory fake server and S3 emulator.
+if [ -n "$CJ_INC" ]; then
+    run_test projects_proto_test $CJ_INC -I"$UPLOADER_DIR" scripts/projects_proto_test.c \
+        "$UPLOADER_DIR/projects_proto.c" "$UPLOADER_DIR/projects_core.c" \
+        scripts/test_include/ps_crypto_host.c $CJ_SRC $CJ_LIB
+else
+    skip_test projects_proto_test "no cJSON"
 fi
 
 # SomnoBridge wire helpers: frame header, v2 block codecs, IMPORT path mapping.

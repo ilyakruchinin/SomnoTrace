@@ -1,5 +1,5 @@
 /*
- * SomnoTrace - Project S setup-key decoder (host + bearer token)
+ * SomnoTrace - Project S slots: portal API and live-capture query
  * Copyright (C) 2026 Ilya Kruchinin <https://github.com/ilyakruchinin>
  *
  * This file is part of SomnoTrace.
@@ -24,19 +24,21 @@
 #pragma once
 
 #include <stdbool.h>
-#include <stddef.h>
+#include "esp_err.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Decode a `ps1_<base64url(host + "|" + sc_tok_...)>` setup key into
- * `host_out` and `tok_out`. Pure C11 with no ESP-IDF dependencies so host unit
- * tests can exercise it directly. Returns true only when both host and token
- * pass syntax validation and fit in their output buffers. */
-bool projects_parse_key(const char *key,
-                      char *host_out, size_t host_cap,
-                      char *tok_out, size_t tok_cap);
+/* True when a paired, enabled slot may take raw PPG (live capture). */
+bool projects_live_capture_wanted(void);
+
+/* Both slots' status for the portal (malloc'd JSON, no secrets). */
+char *projects_status_json(void);
+
+/* Run one portal action: {"slot":"a|b","action":"check|pair|activate|cancel|
+ * enable|preview|refresh|unpair", ...}.  *json_out is malloc'd. */
+esp_err_t projects_action(const char *json_in, char **json_out);
 
 #ifdef __cplusplus
 }

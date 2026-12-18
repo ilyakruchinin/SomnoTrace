@@ -31,6 +31,7 @@
 #include "oximeter.h"
 #include "oximeter_internal.h"
 #include "uploader.h"
+#include "uploader_projects.h"
 
 #include "esp_log.h"
 #include "nvs_flash.h"
@@ -414,12 +415,9 @@ static esp_err_t oximeter_set_probe_mode(ox_probe_mode_t mode)
 
 ox_probe_mode_t oximeter_sync_probe_mode(void)
 {
-    /* Read directly from NVS rather than uploader_is_projects_configured():
-     * oximeter_init() runs at boot before uploader_init() populates s_config,
-     * and ps_enabled defaults to true even when no Project S key is stored. */
-    uploader_config_t cfg;
-    bool ps_active = (uploader_load_config(&cfg) == ESP_OK &&
-                      cfg.ps_enabled && cfg.ps_key[0] != '\0');
+    /* Slot settings load from NVS on first use, so this is valid at boot
+     * before the uploader starts. */
+    bool ps_active = projects_live_capture_wanted();
     ox_probe_mode_t target = ps_active ? OX_PROBE_LIVE_PPG : OX_PROBE_PERSISTENT;
     oximeter_set_probe_mode(target);
     ESP_LOGI(TAG, "recording mode: %s (Project S %s)",

@@ -121,6 +121,10 @@ esp_err_t upload_index_load(int max_days);
 /* Drop all state, on disk and in memory (the "reset upload state" action). */
 esp_err_t upload_index_clear(void);
 
+/* Forget one backend's statuses (every group back to pending) and its root
+ * bundle mark.  Scheduler task only. */
+void upload_index_reset_backend(int slot);
+
 /* ── Backend identity ─────────────────────────────────────────────────
  * Backends are addressed by slot.  Slots are assigned on first use and
  * persisted by name, so adding a backend later cannot renumber existing

@@ -1,5 +1,5 @@
 /*
- * SomnoTrace - Project S upload backend (presigned S3 streaming + concealed setup key)
+ * SomnoTrace - Project S upload backend: two paired slots on upload v2
  * Copyright (C) 2026 Ilya Kruchinin <https://github.com/ilyakruchinin>
  *
  * This file is part of SomnoTrace.
@@ -21,830 +21,1464 @@
  * (https://github.com/ilyakruchinin)." See the NOTICE file for details.
  */
 
+/* Two independent instances of one uploader (slot A = "projects_a", slot B =
+ * "projects_b").  Each slot has its own domain, device credential, server
+ * installation, destination, unit salt, history window, ledger, cooldown and
+ * TLS state.  The wire protocol lives in projects_proto.c and the pure rules
+ * in projects_core.c; this file binds them to NVS, the SD card, esp-tls and
+ * the upload scheduler.
+ *
+ * Secrets: the device bearer lives only in the slot's NVS namespace.  It is
+ * never logged, never returned to the portal and never written to the card. */
+
 #include "uploader.h"
-#include "upload_paths.h"
+#include "uploader_projects.h"
+#include "projects_core.h"
+#include "projects_crypto.h"
+#include "projects_proto.h"
 #include "upload_http.h"
 #include "upload_index.h"
 #include "upload_ox.h"
+#include "upload_paths.h"
 #include "upload_sched.h"
-#include "projects_key.h"
 
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
+#include "cJSON.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "esp_mac.h"
+#include "esp_random.h"
 #include "esp_tls.h"
-#include "mbedtls/sha256.h"
-#include "cJSON.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "nvs.h"
 
 static const char *TAG = "upload_ps";
 
 #define PS_API_TIMEOUT_MS   20000
 #define PS_PUT_TIMEOUT_MS   60000
-#define PS_TEST_TIMEOUT_MS  10000
-#define PS_HDR_CAP          8192
-#define PS_RESP_CAP         32768
-#define PS_INIT_BUF_CAP     (PS_RESP_CAP + 4096)
-#define PS_MAX_FILES        8
+#define PS_API_BUF          16384
+#define PS_API_BODY         12288
+#define PS_PUT_BODY         1024
+#define PS_PAUSE_S          (6 * 3600)
+#define PS_RECEIPTS_PER_PASS 24
 #define PS_MAX_SESSIONS_DAY 16
+#define PS_CLOCK_MIN        1735689600LL   /* 2025-01-01: TLS needs a real clock */
+#define PS_PATH_MAX         320
 
-static char s_host[128];
-static char s_token[96];
+/* ── Slot state ──────────────────────────────────────────────────────── */
 
-static esp_tls_t *s_api_tls;
-static bool       s_api_peer_close;
-static esp_tls_t *s_s3_tls;
-static char       s_s3_host[128];
-static bool       s_s3_peer_close;
+/* What NVS holds for a slot.  `tok` is the bearer: active or pending. */
+typedef struct {
+    uint8_t  st;                         /* ps_slot_state_t                 */
+    uint8_t  en;                         /* uploads enabled by the owner    */
+    char     dom[PS_DOMAIN_MAX + 1];     /* canonical base domain           */
+    char     tok[PS_BEARER_LEN + 1];
+    char     inst[PS_ID_LEN + 1];        /* installation_id (active)        */
+    char     dest[PS_ID_LEN + 1];        /* destination_id (active)         */
+    char     prev[PS_ID_LEN + 1];        /* installation a pairing replaces */
+    uint8_t  salt[16];
+    uint8_t  has_salt;
+    int64_t  since;                      /* history: recordings from here   */
+    uint32_t from;                       /* history: or nights >= YYYYMMDD  */
+    char     exp[24];                    /* credential expiry (display)     */
+} ps_saved_t;
 
-/* Irreversible GDPR-safe per-device identifier: SHA-256("somnotrace-device:" || STA MAC),
- * truncated to 12 hex characters ("st_<12hex>"). */
-static void ps_device_hash(char out[20])
+typedef struct {
+    char        letter;                  /* 'a' | 'b'                        */
+    const char *be_id;
+    const char *ns;
+    const char *ledger_path;
+
+    SemaphoreHandle_t mu;                /* guards everything below          */
+    bool        loaded;
+    ps_saved_t  cfg;
+    uint32_t    gen;                     /* bumped by every owner change     */
+    int64_t     hold_until;              /* pause or long Retry-After        */
+    char        err[96];                 /* last problem, for the portal     */
+    bool        have_status;
+    ps_status_t status;
+    bool        ledger_reset;            /* clear before the next use        */
+    psl_counts_t counts;                 /* cached for the portal            */
+
+    /* Scheduler task only. */
+    psl_t       ledger;
+    bool        ledger_loaded;
+    ps_saved_t  run;                     /* snapshot for the running pass    */
+    uint32_t    run_gen;
+    char        host[PS_HOST_MAX + 1];
+    esp_tls_t  *api_tls;
+    bool        api_dead;
+    esp_tls_t  *s3_tls;
+    char        s3_host[256];
+    bool        s3_dead;
+    int         receipts_polled;
+} ps_inst_t;
+
+static ps_inst_t s_slots[2] = {
+    { .letter = 'a', .be_id = "projects_a", .ns = "ps_a",
+      .ledger_path = UPLOAD_STATE_DIR "/ps_a.ledger" },
+    { .letter = 'b', .be_id = "projects_b", .ns = "ps_b",
+      .ledger_path = UPLOAD_STATE_DIR "/ps_b.ledger" },
+};
+static portMUX_TYPE s_init_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static int64_t now_s(void) { return (int64_t)time(NULL); }
+static bool clock_ok(void) { return now_s() >= PS_CLOCK_MIN; }
+
+static ps_inst_t *slot_by_letter(char c)
 {
-    static bool s_ready = false;
-    static char s_cached[20] = "st_unknown";
-    if (!s_ready) {
-        uint8_t mac[6] = {0};
-        if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
-            static const char k_salt[] = "somnotrace-device:";
-            uint8_t digest[32] = {0};
-            mbedtls_sha256_context ctx;
-            mbedtls_sha256_init(&ctx);
-            mbedtls_sha256_starts(&ctx, 0);
-            mbedtls_sha256_update(&ctx, (const unsigned char *)k_salt, sizeof(k_salt) - 1);
-            mbedtls_sha256_update(&ctx, mac, sizeof(mac));
-            mbedtls_sha256_finish(&ctx, digest);
-            mbedtls_sha256_free(&ctx);
-            snprintf(s_cached, sizeof(s_cached),
-                     "st_%02x%02x%02x%02x%02x%02x",
-                     digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]);
-        }
-        s_ready = true;
-    }
-    strlcpy(out, s_cached, 20);
+    return c == 'a' ? &s_slots[0] : c == 'b' ? &s_slots[1] : NULL;
 }
 
-static void ps_sanitize_fw(const char *raw, char out[40])
+/* ── NVS ─────────────────────────────────────────────────────────────── */
+
+typedef struct {
+    const char *ns;
+    ps_saved_t *cfg;
+    bool        erase;
+} nvs_job_t;
+
+static esp_err_t nvs_load_job(void *arg)
 {
-    size_t j = 0;
-    if (raw) {
-        for (size_t i = 0; raw[i] && j + 1 < 40; i++) {
-            unsigned char c = (unsigned char)raw[i];
-            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
-                (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_' || c == '+') {
-                out[j++] = (char)c;
-            }
-        }
+    nvs_job_t *j = arg;
+    ps_saved_t c;
+    memset(&c, 0, sizeof(c));
+    nvs_handle_t h;
+    if (nvs_open(j->ns, NVS_READONLY, &h) != ESP_OK) {
+        *j->cfg = c;
+        return ESP_OK;                   /* never paired */
     }
-    if (j == 0) {
-        strlcpy(out, "0", 40);
+    size_t n;
+    nvs_get_u8(h, "st", &c.st);
+    nvs_get_u8(h, "en", &c.en);
+    n = sizeof(c.dom);  nvs_get_str(h, "dom", c.dom, &n);
+    n = sizeof(c.tok);  nvs_get_str(h, "tok", c.tok, &n);
+    n = sizeof(c.inst); nvs_get_str(h, "inst", c.inst, &n);
+    n = sizeof(c.dest); nvs_get_str(h, "dest", c.dest, &n);
+    n = sizeof(c.prev); nvs_get_str(h, "prev", c.prev, &n);
+    n = sizeof(c.exp);  nvs_get_str(h, "exp", c.exp, &n);
+    n = sizeof(c.salt);
+    c.has_salt = nvs_get_blob(h, "salt", c.salt, &n) == ESP_OK && n == sizeof(c.salt);
+    nvs_get_i64(h, "since", &c.since);
+    nvs_get_u32(h, "from", &c.from);
+    nvs_close(h);
+    if (c.st > PS_ST_STOPPED) c.st = PS_ST_NONE;
+    *j->cfg = c;
+    return ESP_OK;
+}
+
+static esp_err_t nvs_save_job(void *arg)
+{
+    nvs_job_t *j = arg;
+    const ps_saved_t *c = j->cfg;
+    nvs_handle_t h;
+    esp_err_t e = nvs_open(j->ns, NVS_READWRITE, &h);
+    if (e != ESP_OK) return e;
+    if (j->erase) {
+        e = nvs_erase_all(h);
     } else {
-        out[j] = '\0';
+        e = nvs_set_u8(h, "st", c->st);
+        if (e == ESP_OK) e = nvs_set_u8(h, "en", c->en);
+        if (e == ESP_OK) e = nvs_set_str(h, "dom", c->dom);
+        if (e == ESP_OK) e = nvs_set_str(h, "tok", c->tok);
+        if (e == ESP_OK) e = nvs_set_str(h, "inst", c->inst);
+        if (e == ESP_OK) e = nvs_set_str(h, "dest", c->dest);
+        if (e == ESP_OK) e = nvs_set_str(h, "prev", c->prev);
+        if (e == ESP_OK) e = nvs_set_str(h, "exp", c->exp);
+        if (e == ESP_OK && c->has_salt) e = nvs_set_blob(h, "salt", c->salt, sizeof(c->salt));
+        if (e == ESP_OK) e = nvs_set_i64(h, "since", c->since);
+        if (e == ESP_OK) e = nvs_set_u32(h, "from", c->from);
     }
+    if (e == ESP_OK) e = nvs_commit(h);
+    nvs_close(h);
+    return e;
 }
 
-static void ps_build_client_headers(char *out, size_t out_cap)
+/* Caller holds s->mu. */
+static esp_err_t slot_save(ps_inst_t *s)
 {
-    const esp_app_desc_t *desc = esp_app_get_description();
-    char fw[40];
-    ps_sanitize_fw(desc ? desc->version : NULL, fw);
-
-    char dev_id[20];
-    ps_device_hash(dev_id);
-
-    char stats[48] = {0};
-    int slot = upload_index_backend_slot("projects");
-    if (slot >= 0) {
-        int max_days = uploader_max_days();
-        int c_done = 0, c_tot = 0, o_done = 0, o_tot = 0;
-        upload_index_backend_progress(slot, max_days, &c_done, &c_tot);
-        int c_skip = upload_index_backend_skipped(slot, max_days);
-        upload_ox_backend_progress(slot, max_days, &o_done, &o_tot);
-        int o_skip = upload_ox_backend_skipped(slot, max_days);
-        int pend = upload_index_backend_pending(slot, max_days) + upload_ox_cached_pending(slot);
-        snprintf(stats, sizeof(stats), ";st=c%d/%d/%d,o%d/%d/%d,p%d",
-                 c_done, c_tot, c_skip, o_done, o_tot, o_skip, pend);
-    }
-
-    snprintf(out, out_cap,
-             "User-Agent: SomnoTrace/%s (ESP32-S3; id=%s)\r\n"
-             "X-SomnoTrace-Client: fw=%s;id=%s;snt=4%s\r\n",
-             fw, dev_id, fw, dev_id, stats);
+    nvs_job_t j = { .ns = s->ns, .cfg = &s->cfg, .erase = false };
+    esp_err_t e = uploader_nvs_run(nvs_save_job, &j);
+    if (e != ESP_OK) ESP_LOGE(TAG, "slot %c: saving settings failed (%d)", s->letter, e);
+    return e;
 }
 
-static void ps_close_api(void)
+static void slot_lock(ps_inst_t *s)
 {
-    if (s_api_tls) {
-        uph_disconnect(s_api_tls);
-        s_api_tls = NULL;
-    }
-    s_api_peer_close = false;
-}
-
-static void ps_close_s3(void)
-{
-    if (s_s3_tls) {
-        uph_disconnect(s_s3_tls);
-        s_s3_tls = NULL;
-    }
-    s_s3_host[0] = '\0';
-    s_s3_peer_close = false;
-}
-
-static bool ps_ensure_api(void)
-{
-    if (s_api_tls && !s_api_peer_close) return true;
-    ps_close_api();
-    s_api_tls = uph_connect(s_host, PS_API_TIMEOUT_MS);
-    if (!s_api_tls && s_s3_tls) {
-        /* Free the S3 socket if internal TLS heap is tight, then retry once. */
-        ps_close_s3();
-        s_api_tls = uph_connect(s_host, PS_API_TIMEOUT_MS);
-    }
-    return s_api_tls != NULL;
-}
-
-static bool ps_ensure_s3(const char *host)
-{
-    if (s_s3_tls && !s_s3_peer_close && strcmp(s_s3_host, host) == 0) {
-        return true;
-    }
-    ps_close_s3();
-    s_s3_tls = uph_connect(host, PS_PUT_TIMEOUT_MS);
-    if (!s_s3_tls && s_api_tls) {
-        /* Free the API socket if internal TLS heap is tight, then retry once. */
-        ps_close_api();
-        s_s3_tls = uph_connect(host, PS_PUT_TIMEOUT_MS);
-    }
-    if (!s_s3_tls) return false;
-    strlcpy(s_s3_host, host, sizeof(s_s3_host));
-    return true;
-}
-
-static int ps_api_post(const char *path, const char *body,
-                       size_t buf_cap, size_t body_cap, char **resp_out)
-{
-    if (resp_out) *resp_out = NULL;
-    bool reused = (s_api_tls != NULL && !s_api_peer_close);
-    if (!ps_ensure_api()) return -1;
-
-    char extra_hdrs[256];
-    ps_build_client_headers(extra_hdrs, sizeof(extra_hdrs));
-
-    bool pc = false;
-    int status = uph_request_ex(s_api_tls, s_host, "POST", path, NULL,
-                                s_token, "application/json", extra_hdrs, body,
-                                "application/json", buf_cap, body_cap,
-                                resp_out, NULL, &pc);
-    if (pc) s_api_peer_close = true;
-    if (status < 0 && reused) {
-        if (resp_out) {
-            free(*resp_out);
-            *resp_out = NULL;
+    if (!s->mu) {
+        portENTER_CRITICAL(&s_init_mux);
+        if (!s->mu) {
+            static StaticSemaphore_t bufs[2];
+            s->mu = xSemaphoreCreateMutexStatic(&bufs[s == &s_slots[0] ? 0 : 1]);
         }
-        s_api_peer_close = true;
-        if (!ps_ensure_api()) return -1;
-        pc = false;
-        status = uph_request_ex(s_api_tls, s_host, "POST", path, NULL,
-                                s_token, "application/json", extra_hdrs, body,
-                                "application/json", buf_cap, body_cap,
-                                resp_out, NULL, &pc);
-        if (pc) s_api_peer_close = true;
+        portEXIT_CRITICAL(&s_init_mux);
     }
-    return status;
+    xSemaphoreTake(s->mu, portMAX_DELAY);
+    if (!s->loaded) {
+        nvs_job_t j = { .ns = s->ns, .cfg = &s->cfg };
+        uploader_nvs_run(nvs_load_job, &j);
+        s->loaded = true;
+    }
 }
 
-static int ps_s3_put(const char *full_url, const char *local_path, const char *md5_b64)
+static void slot_unlock(ps_inst_t *s) { xSemaphoreGive(s->mu); }
+
+static void set_err(ps_inst_t *s, const char *msg)
 {
-    char host[128];
-    const char *path_q = NULL;
-    if (!uph_parse_https_url(full_url, host, sizeof(host), &path_q)) {
-        return -1;
-    }
-
-    bool reused = (s_s3_tls != NULL && !s_s3_peer_close && strcmp(s_s3_host, host) == 0);
-    if (!ps_ensure_s3(host)) return -1;
-
-    bool pc = false;
-    int status = uph_put_raw_on_conn(s_s3_tls, host, path_q, local_path,
-                                     "application/octet-stream", md5_b64,
-                                     true, &pc);
-    if (pc) s_s3_peer_close = true;
-    if (status < 0 && reused) {
-        s_s3_peer_close = true;
-        if (!ps_ensure_s3(host)) return -1;
-        pc = false;
-        status = uph_put_raw_on_conn(s_s3_tls, host, path_q, local_path,
-                                         "application/octet-stream", md5_b64,
-                                         true, &pc);
-        if (pc) s_s3_peer_close = true;
-    }
-    return status;
+    strlcpy(s->err, msg ? msg : "", sizeof(s->err));
 }
 
-static void format_iso_date(const char *yyyymmdd, char out[12])
+/* ── Transport (ps_io_t on esp-tls) ──────────────────────────────────── */
+
+typedef struct {
+    ps_inst_t  *s;
+    const char *host;
+    const char *bearer;
+    const char *inst;          /* "" for activation / pending status       */
+    esp_tls_t **api;           /* connection cache (scheduler or one-shot) */
+    bool       *api_dead;
+} io_ctx_t;
+
+static void fw_version(char out[33])
 {
-    if (!yyyymmdd || strlen(yyyymmdd) != 8) {
-        out[0] = '\0';
+    const esp_app_desc_t *d = esp_app_get_description();
+    size_t j = 0;
+    for (const char *p = d ? d->version : ""; *p && j < 32; p++) {
+        char c = *p;
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            c == '.' || c == '-' || c == '_' || c == '+')
+            out[j++] = c;
+    }
+    if (!j) out[j++] = '0';
+    out[j] = '\0';
+}
+
+static int io_api(void *ctx, const char *method, const char *path, const char *json,
+                  char **resp, int *retry_after)
+{
+    io_ctx_t *c = ctx;
+    *resp = NULL;
+    *retry_after = -1;
+    char fw[33];
+    fw_version(fw);
+    char hdrs[96];
+    if (c->inst && c->inst[0])
+        snprintf(hdrs, sizeof(hdrs), "User-Agent: SomnoTrace/%s\r\nX-Installation: %s\r\n", fw, c->inst);
+    else
+        snprintf(hdrs, sizeof(hdrs), "User-Agent: SomnoTrace/%s\r\n", fw);
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        bool reused = *c->api && !*c->api_dead;
+        if (!reused) {
+            if (*c->api) uph_disconnect(*c->api);
+            *c->api = uph_connect(c->host, PS_API_TIMEOUT_MS);
+            *c->api_dead = false;
+            if (!*c->api) return -1;
+        }
+        bool pc = false;
+        int st = uph_request_ra(*c->api, c->host, method, path, NULL, c->bearer,
+                                "application/json", hdrs, json,
+                                json ? "application/json" : NULL,
+                                PS_API_BUF, PS_API_BODY, resp, NULL, &pc, retry_after);
+        if (pc) *c->api_dead = true;
+        /* A kept-alive socket the server already closed fails before any
+         * byte is processed; one fresh connection is safe for every route
+         * except activation, which never reuses a socket. */
+        if (st >= 0 || !reused) return st;
+        free(*resp);
+        *resp = NULL;
+        *c->api_dead = true;
+    }
+    return -1;
+}
+
+static int io_put(void *ctx, const char *url, const char *headers, const char *path, char **resp)
+{
+    io_ctx_t *c = ctx;
+    ps_inst_t *s = c->s;
+    *resp = NULL;
+    char host[256];
+    const char *pq = NULL;
+    if (!uph_parse_https_url(url, host, sizeof(host), &pq)) return 400;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        bool reused = s->s3_tls && !s->s3_dead && strcmp(s->s3_host, host) == 0;
+        if (!reused) {
+            if (s->s3_tls) uph_disconnect(s->s3_tls);
+            s->s3_tls = uph_connect(host, PS_PUT_TIMEOUT_MS);
+            if (!s->s3_tls && *c->api) {
+                /* Internal RAM for two TLS contexts can be tight. */
+                uph_disconnect(*c->api);
+                *c->api = NULL;
+                s->s3_tls = uph_connect(host, PS_PUT_TIMEOUT_MS);
+            }
+            s->s3_dead = false;
+            if (!s->s3_tls) {
+                s->s3_host[0] = '\0';
+                return -1;
+            }
+            strlcpy(s->s3_host, host, sizeof(s->s3_host));
+        }
+        bool pc = false;
+        int st = uph_put_signed(s->s3_tls, host, pq, headers, path, resp, PS_PUT_BODY, &pc);
+        if (pc) s->s3_dead = true;
+        if (st == UPH_PUT_CHANGED) return PS_IO_CHANGED;
+        if (st >= 0 || !reused) return st;
+        free(*resp);
+        *resp = NULL;
+        s->s3_dead = true;
+    }
+    return -1;
+}
+
+static void io_sleep(void *ctx, uint32_t sec)
+{
+    (void)ctx;
+    vTaskDelay(pdMS_TO_TICKS(sec * 1000));
+}
+
+static uint32_t io_rand(void *ctx)
+{
+    (void)ctx;
+    return esp_random();
+}
+
+static ps_io_t make_io(io_ctx_t *c)
+{
+    ps_io_t io = { .ctx = c, .api = io_api, .put = io_put, .sleep_s = io_sleep, .rand32 = io_rand };
+    return io;
+}
+
+static void close_conns(ps_inst_t *s)
+{
+    if (s->api_tls) uph_disconnect(s->api_tls);
+    if (s->s3_tls) uph_disconnect(s->s3_tls);
+    s->api_tls = s->s3_tls = NULL;
+    s->api_dead = s->s3_dead = false;
+    s->s3_host[0] = '\0';
+}
+
+/* ── Ledger on the card ──────────────────────────────────────────────── */
+
+static void ledger_save(ps_inst_t *s)
+{
+    if (!s->ledger.dirty) return;
+    char tmp[96];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", s->ledger_path);
+    FILE *f = fopen(tmp, "w");
+    bool ok = f && psl_write(&s->ledger, f);
+    if (f && fclose(f) != 0) ok = false;
+    if (ok) {
+        unlink(s->ledger_path);
+        ok = rename(tmp, s->ledger_path) == 0;
+    }
+    if (!ok) {
+        ESP_LOGW(TAG, "slot %c: ledger write failed", s->letter);
+        unlink(tmp);
         return;
     }
-    snprintf(out, 12, "%.4s-%.2s-%.2s", yyyymmdd, yyyymmdd + 4, yyyymmdd + 6);
+    s->ledger.dirty = false;
+    psl_counts_t c;
+    psl_count(&s->ledger, &c);
+    slot_lock(s);
+    s->counts = c;
+    slot_unlock(s);
 }
 
-static upload_result_t map_http_status(int status)
+/* Scheduler task. */
+static void ledger_ready(ps_inst_t *s)
 {
-    if (status < 0) return UPLOAD_ERR_TRANSIENT;
-    if (status == 401 || status == 403 || status == 451) return UPLOAD_ERR_PERMANENT;
-    if (status == 400 || status == 409 || status == 413) return UPLOAD_ERR_UNIT_REJECTED;
-    if (status == 429 || status >= 500) return UPLOAD_ERR_TRANSIENT;
-    if (status < 200 || status >= 300) return UPLOAD_ERR_TRANSIENT;
-    return UPLOAD_OK;
+    slot_lock(s);
+    bool reset = s->ledger_reset;
+    s->ledger_reset = false;
+    slot_unlock(s);
+    if (reset) {
+        psl_clear(&s->ledger);
+        unlink(s->ledger_path);
+        s->ledger_loaded = true;
+        s->ledger.dirty = true;
+        ledger_save(s);
+        return;
+    }
+    if (s->ledger_loaded) return;
+    psl_init(&s->ledger);
+    FILE *f = fopen(s->ledger_path, "r");
+    if (f) {
+        if (!psl_read(&s->ledger, f)) {
+            ESP_LOGW(TAG, "slot %c: unreadable ledger, starting empty", s->letter);
+            psl_clear(&s->ledger);
+        }
+        fclose(f);
+    }
+    s->ledger_loaded = true;
+    psl_counts_t c;
+    psl_count(&s->ledger, &c);
+    slot_lock(s);
+    s->counts = c;
+    slot_unlock(s);
 }
 
-static char *read_small_file(const char *path, size_t max_bytes)
+/* ── Helpers ─────────────────────────────────────────────────────────── */
+
+static char *read_small(const char *path, size_t max)
 {
     FILE *f = fopen(path, "r");
     if (!f) return NULL;
     fseek(f, 0, SEEK_END);
-    long fsz = ftell(f);
+    long n = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (fsz <= 0 || (size_t)fsz > max_bytes) {
+    if (n <= 0 || (size_t)n > max) {
         fclose(f);
         return NULL;
     }
-    char *buf = heap_caps_malloc((size_t)fsz + 1, MALLOC_CAP_SPIRAM);
-    if (!buf) buf = malloc((size_t)fsz + 1);
-    if (!buf) {
+    char *b = heap_caps_malloc((size_t)n + 1, MALLOC_CAP_SPIRAM);
+    if (!b) b = malloc((size_t)n + 1);
+    if (!b) {
         fclose(f);
         return NULL;
     }
-    size_t nr = fread(buf, 1, (size_t)fsz, f);
+    size_t r = fread(b, 1, (size_t)n, f);
     fclose(f);
-    buf[nr] = '\0';
-    return buf;
+    b[r] = '\0';
+    return b;
 }
 
-static cJSON *build_cpap_device_meta(const char *day_dir, const char *sid)
+static bool is_snt4(const char *path)
 {
-    cJSON *out = cJSON_CreateObject();
-    if (!out) return NULL;
-
-    char *dm_raw = read_small_file(SD_DEVICE_METADATA_PATH, 16 * 1024);
-    if (dm_raw) {
-        cJSON *dm = cJSON_Parse(dm_raw);
-        free(dm_raw);
-        if (dm) {
-            cJSON *m = cJSON_GetObjectItem(dm, "model");
-            if (!m) m = cJSON_GetObjectItem(dm, "device_name");
-            if (cJSON_IsString(m) && m->valuestring[0]) {
-                cJSON_AddStringToObject(out, "model", m->valuestring);
-            }
-            cJSON_Delete(dm);
-        }
-    }
-
-    const char *suffixes[] = {
-        ".live.settings.json",
-        ".cached.settings.json",
-        "_settings.json",
-    };
-    char *set_raw = NULL;
-    for (int i = 0; i < 3; i++) {
-        char spath[384];
-        snprintf(spath, sizeof(spath), "%s/%s%s", day_dir, sid, suffixes[i]);
-        set_raw = read_small_file(spath, 32 * 1024);
-        if (set_raw) break;
-    }
-    if (set_raw) {
-        cJSON *root = cJSON_Parse(set_raw);
-        free(set_raw);
-        if (root) {
-            cJSON *sp = cJSON_GetObjectItem(root, "SettingProfiles");
-            cJSON *ap = sp ? cJSON_GetObjectItem(sp, "ActiveProfiles") : NULL;
-            cJSON *tp = sp ? cJSON_GetObjectItem(sp, "TherapyProfiles") : NULL;
-            cJSON *fp = sp ? cJSON_GetObjectItem(sp, "FeatureProfiles") : NULL;
-
-            cJSON *tpn = ap ? cJSON_GetObjectItem(ap, "TherapyProfile") : NULL;
-            if (cJSON_IsString(tpn)) {
-                cJSON_AddStringToObject(out, "mode", tpn->valuestring);
-            }
-            if (tp) {
-                cJSON *v;
-                cJSON *cpap = cJSON_GetObjectItem(tp, "CpapProfile");
-                if (cpap && (v = cJSON_GetObjectItem(cpap, "SetPressure")) && cJSON_IsNumber(v)) {
-                    cJSON_AddNumberToObject(out, "cpap_set", v->valuedouble);
-                }
-                cJSON *autoset = cJSON_GetObjectItem(tp, "AutoSetProfile");
-                if (autoset) {
-                    if ((v = cJSON_GetObjectItem(autoset, "MinPressure")) && cJSON_IsNumber(v)) {
-                        cJSON_AddNumberToObject(out, "auto_min", v->valuedouble);
-                    }
-                    if ((v = cJSON_GetObjectItem(autoset, "MaxPressure")) && cJSON_IsNumber(v)) {
-                        cJSON_AddNumberToObject(out, "auto_max", v->valuedouble);
-                    }
-                }
-            }
-            if (fp) {
-                cJSON *v;
-                cJSON *epr = cJSON_GetObjectItem(fp, "EprFeature");
-                if (epr) {
-                    if ((v = cJSON_GetObjectItem(epr, "EprEnable")) && cJSON_IsString(v)) {
-                        cJSON_AddBoolToObject(out, "epr_enable", strcmp(v->valuestring, "On") == 0);
-                    }
-                    if ((v = cJSON_GetObjectItem(epr, "EprPressure")) && cJSON_IsNumber(v)) {
-                        cJSON_AddNumberToObject(out, "epr_level", v->valuedouble);
-                    }
-                    if ((v = cJSON_GetObjectItem(epr, "EprType")) && cJSON_IsString(v)) {
-                        cJSON_AddStringToObject(out, "epr_type", v->valuestring);
-                    }
-                }
-            }
-            cJSON_Delete(root);
-        }
-    }
-
-    if (!out->child) {
-        cJSON_Delete(out);
-        return NULL;
-    }
-    return out;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    uint8_t h[4] = {0};
+    size_t n = fread(h, 1, sizeof(h), f);
+    fclose(f);
+    if (n >= 2 && h[0] == 0x1f && h[1] == 0x8b) return true;
+    return n == 4 && memcmp(h, "SNT4", 4) == 0;
 }
 
-static upload_result_t ps_upload_unit(const char *unit_type,
-                                      const char *day_yyyymmdd,
-                                      const char *unit_id,
-                                      cJSON *device_meta,
-                                      const char *const *local_paths,
-                                      const char *const *names,
-                                      int n_files)
+static bool file_ok(const char *path, struct stat *st)
 {
-    if (!s_host[0] || !s_token[0]) return UPLOAD_NOT_CONFIGURED;
-    if (n_files <= 0 || n_files > PS_MAX_FILES) return UPLOAD_ERR_UNIT_REJECTED;
+    return stat(path, st) == 0 && S_ISREG(st->st_mode) && st->st_size > 0;
+}
 
-    char iso_date[12];
-    format_iso_date(day_yyyymmdd, iso_date);
-    if (!iso_date[0]) return UPLOAD_ERR_UNIT_REJECTED;
-
-    cJSON *req_obj = cJSON_CreateObject();
-    if (!req_obj) return UPLOAD_ERR_TRANSIENT;
-    cJSON_AddStringToObject(req_obj, "unit_type", unit_type);
-    cJSON_AddStringToObject(req_obj, "session_date", iso_date);
-    cJSON_AddStringToObject(req_obj, "unit_id", unit_id);
-    if (device_meta) cJSON_AddItemReferenceToObject(req_obj, "device_meta", device_meta);
-
-    cJSON *files_arr = cJSON_AddArrayToObject(req_obj, "files");
-    for (int i = 0; i < n_files; i++) {
+/* Cheap change detector: paths, sizes and mtimes of the unit's files. */
+static uint64_t fingerprint(const ps_unit_t *u)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (int i = 0; i < u->n_files; i++) {
         struct stat st;
-        if (stat(local_paths[i], &st) != 0 || st.st_size <= 0) {
-            ESP_LOGW(TAG, "missing/empty file %s", local_paths[i]);
-            cJSON_Delete(req_obj);
-            return UPLOAD_ERR_UNIT_REJECTED;
+        int64_t v[2] = { -1, -1 };
+        if (stat(u->files[i].path, &st) == 0) {
+            v[0] = (int64_t)st.st_size;
+            v[1] = (int64_t)st.st_mtime;
         }
-        char md5_hex[33];
-        if (!uph_file_md5_hex(local_paths[i], md5_hex)) {
-            ESP_LOGW(TAG, "md5 failed for %s", local_paths[i]);
-            cJSON_Delete(req_obj);
-            return UPLOAD_ERR_TRANSIENT;
-        }
-        cJSON *fo = cJSON_CreateObject();
-        cJSON_AddStringToObject(fo, "name", names[i]);
-        cJSON_AddNumberToObject(fo, "size", (double)st.st_size);
-        cJSON_AddStringToObject(fo, "md5", md5_hex);
-        cJSON_AddItemToArray(files_arr, fo);
+        for (const char *p = u->files[i].path; *p; p++) h = (h ^ (uint8_t)*p) * 1099511628211ULL;
+        const uint8_t *b = (const uint8_t *)v;
+        for (size_t k = 0; k < sizeof(v); k++) h = (h ^ b[k]) * 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint32_t utc_night_num(int64_t t)
+{
+    struct tm tm;
+    time_t tt = (time_t)t;
+    gmtime_r(&tt, &tm);
+    return (uint32_t)((tm.tm_year + 1900) * 10000 + (tm.tm_mon + 1) * 100 + tm.tm_mday);
+}
+
+/* ── One unit ────────────────────────────────────────────────────────── */
+
+typedef enum { UNIT_DONE = 0, UNIT_TERMINAL, UNIT_TRANSIENT, UNIT_STOP, UNIT_PAUSE } unit_res_t;
+
+static void stop_slot(ps_inst_t *s, const char *why)
+{
+    slot_lock(s);
+    if (s->gen == s->run_gen) {
+        s->cfg.st = PS_ST_STOPPED;
+        slot_save(s);
+    }
+    set_err(s, why);
+    slot_unlock(s);
+    ESP_LOGW(TAG, "slot %c: credential refused — pair again", s->letter);
+}
+
+static void hold_slot(ps_inst_t *s, int64_t sec, const char *why)
+{
+    slot_lock(s);
+    s->hold_until = now_s() + sec;
+    set_err(s, why);
+    slot_unlock(s);
+}
+
+static void apply_receipt(psl_entry_t *e, const ps_result_t *r)
+{
+    e->ts = (uint32_t)now_s();
+    switch (r->o) {
+    case PSO_ACCEPTED: e->state = PSL_ACCEPTED; e->reason[0] = '\0'; break;
+    case PSO_REJECTED:
+        e->state = PSL_REJECTED;
+        strlcpy(e->reason, r->reason, sizeof(e->reason));
+        break;
+    default: break;
+    }
+}
+
+static void poll_receipt(ps_inst_t *s, const ps_io_t *io, const char *unit_id)
+{
+    psl_entry_t *e = psl_find(&s->ledger, unit_id);
+    if (!e || e->state != PSL_SEALED || (e->flags & PSL_F_STALE)) return;
+    if (s->receipts_polled >= PS_RECEIPTS_PER_PASS) return;
+    s->receipts_polled++;
+    ps_result_t r;
+    ps_receipt(io, e->receipt, &r);
+    e = psl_find(&s->ledger, unit_id);
+    if (!e) return;
+    if (r.o == PSO_ACCEPTED || r.o == PSO_REJECTED) {
+        apply_receipt(e, &r);
+        s->ledger.dirty = true;
+    } else if (r.o == PSO_SEALED && now_s() - (int64_t)e->ts > PSL_STALE_S) {
+        e->flags |= PSL_F_STALE;
+        s->ledger.dirty = true;
+    } else if (r.o == PSO_RESTART) {
+        /* Receipt unknown to the server: send this revision again. */
+        e->state = PSL_NONE;
+        e->idem_gen++;
+        s->ledger.dirty = true;
+    }
+}
+
+/* `ppg_withheld`: the recording has raw PPG that this destination did not
+ * accept (so a later opt-in can resend it). */
+static unit_res_t run_unit(ps_inst_t *s, const ps_io_t *io, ps_unit_t *u,
+                           const char *local, uint32_t night, bool ppg_withheld)
+{
+    char uid[PS_ID_LEN + 1];
+    ps_unit_id(s->run.salt, local, u->start_s, uid, sizeof(uid));
+    u->unit_id = uid;
+    uint64_t fp = fingerprint(u);
+
+    psl_entry_t *e = psl_find(&s->ledger, uid);
+    bool reopen = e && (e->flags & PSL_F_REOPEN);
+    ps_plan_t plan = reopen ? PSP_HASH : ps_plan_cheap(e, fp);
+    if (plan == PSP_SKIP) {
+        return (e->state == PSL_ACCEPTED || e->state == PSL_SEALED) ? UNIT_DONE : UNIT_TERMINAL;
+    }
+    if (plan == PSP_POLL) {
+        poll_receipt(s, io, uid);
+        return UNIT_DONE;
     }
 
-    char *init_body = cJSON_PrintUnformatted(req_obj);
-    cJSON_Delete(req_obj);
-    if (!init_body) return UPLOAD_ERR_TRANSIENT;
-
-    /* Reuse persistent keep-alive connections across the pass (auto-reconnecting
-     * on server idle close, and shedding the idle peer if RAM is tight). */
-    char *resp_body = NULL;
-    int status = ps_api_post("/api/v1/uploads/init", init_body,
-                             PS_INIT_BUF_CAP, PS_RESP_CAP, &resp_body);
-    cJSON_free(init_body);
-
-    upload_result_t res = map_http_status(status);
-    if (res != UPLOAD_OK || !resp_body) {
-        ESP_LOGW(TAG, "%s %s init HTTP %d", unit_type, unit_id, status);
-        free(resp_body);
-        return res != UPLOAD_OK ? res : UPLOAD_ERR_TRANSIENT;
+    if (!ps_unit_hash(u)) return UNIT_TRANSIENT;
+    e = psl_get(&s->ledger, uid);
+    if (!e) return UNIT_TRANSIENT;
+    strlcpy(e->local, local, sizeof(e->local));
+    e->night = night;
+    e->end_s = u->end_s;
+    int rev = 0;
+    if (reopen) {
+        e->flags &= (uint8_t)~PSL_F_REOPEN;
+        s->ledger.dirty = true;
+        plan = ps_plan_content(e, fp, u->content, &rev);
+    } else {
+        plan = ps_plan_content(e, fp, u->content, &rev);
+    }
+    if (plan != PSP_UPLOAD) {
+        s->ledger.dirty = true;
+        if (plan == PSP_POLL) poll_receipt(s, io, uid);
+        e = psl_find(&s->ledger, uid);
+        return (e && (e->state == PSL_ACCEPTED || e->state == PSL_SEALED)) ? UNIT_DONE : UNIT_TERMINAL;
     }
 
-    cJSON *init_json = cJSON_Parse(resp_body);
-    free(resp_body);
-    if (!init_json) return UPLOAD_ERR_TRANSIENT;
+    for (int round = 0; round < 3; round++) {
+        e = psl_find(&s->ledger, uid);
+        u->revision = rev;
+        ps_idem_key(s->run.salt, uid, rev, u->content, e->idem_gen, u->idem, sizeof(u->idem));
+        bool has_ppg = false;
+        for (int i = 0; i < u->n_files; i++)
+            if (strcmp(u->files[i].slot, "raw_ppg") == 0) has_ppg = true;
 
-    cJSON *bid = cJSON_GetObjectItem(init_json, "batch_id");
-    cJSON *uploads = cJSON_GetObjectItem(init_json, "uploads");
-    if (!cJSON_IsString(bid) || !cJSON_IsArray(uploads)) {
-        cJSON_Delete(init_json);
+        ps_result_t r;
+        ps_upload(io, u, &s->status, &r);
+        e = psl_find(&s->ledger, uid);
+        e->ts = (uint32_t)now_s();
+        s->ledger.dirty = true;
+        ESP_LOGI(TAG, "slot %c: %s unit %.6s… rev %d → %s%s%s", s->letter, u->kind, uid, rev,
+                 ps_outcome_name(r.o), r.reason[0] ? " " : "", r.reason);
+
+        switch (r.o) {
+        case PSO_ACCEPTED:
+        case PSO_SEALED:
+            e->state = r.o == PSO_ACCEPTED ? PSL_ACCEPTED : PSL_SEALED;
+            e->revision = (uint16_t)rev;
+            e->fp = fp;
+            memcpy(e->content, u->content, sizeof(e->content));
+            strlcpy(e->receipt, r.receipt, sizeof(e->receipt));
+            e->reason[0] = '\0';
+            e->flags &= (uint8_t)~(PSL_F_PPG_SENT | PSL_F_PPG_NOT_REQ | PSL_F_STALE);
+            if (has_ppg) e->flags |= PSL_F_PPG_SENT;
+            if (ppg_withheld) e->flags |= PSL_F_PPG_NOT_REQ;
+            ledger_save(s);
+            return UNIT_DONE;
+        case PSO_REJECTED:
+        case PSO_INVALID:
+        case PSO_TOO_LARGE:
+        case PSO_CONFLICT:
+            e->state = r.o == PSO_REJECTED ? PSL_REJECTED
+                     : r.o == PSO_CONFLICT ? PSL_CONFLICT : PSL_INVALID;
+            e->revision = (uint16_t)rev;
+            e->fp = fp;
+            memcpy(e->content, u->content, sizeof(e->content));
+            strlcpy(e->reason, r.reason[0] ? r.reason : ps_outcome_name(r.o), sizeof(e->reason));
+            ledger_save(s);
+            return UNIT_TERMINAL;
+        case PSO_PPG_NOT_PERMITTED:
+            /* The destination changed its mind about raw PPG since the status
+             * call: send the rest now, keep the PPG for a later opt-in. */
+            ps_unit_drop_ppg(u);
+            ppg_withheld = true;
+            if (ps_plan_content(e, fp, u->content, &rev) != PSP_UPLOAD) {
+                ledger_save(s);
+                return UNIT_DONE;
+            }
+            continue;
+        case PSO_RESTART:
+            e->idem_gen++;
+            continue;
+        case PSO_STOP:
+            ledger_save(s);
+            stop_slot(s, "The destination no longer accepts this device. Pair again.");
+            return UNIT_STOP;
+        case PSO_PAUSE:
+            ledger_save(s);
+            hold_slot(s, r.retry_after_s > PS_PAUSE_S ? r.retry_after_s : PS_PAUSE_S,
+                      "Uploads are paused by the destination.");
+            return UNIT_PAUSE;
+        case PSO_CHANGED:
+            ledger_save(s);
+            return UNIT_TRANSIENT;       /* re-hashed on the next pass */
+        case PSO_TRANSIENT:
+        default:
+            ledger_save(s);
+            if (r.retry_after_s > PS_INPASS_MAX_WAIT_S)
+                hold_slot(s, r.retry_after_s, "Destination busy; retrying later.");
+            return UNIT_TRANSIENT;
+        }
+    }
+    ledger_save(s);
+    return UNIT_TRANSIENT;
+}
+
+static upload_result_t to_result(unit_res_t r)
+{
+    switch (r) {
+    case UNIT_STOP:
+    case UNIT_PAUSE:     return UPLOAD_ERR_PERMANENT;
+    case UNIT_TRANSIENT: return UPLOAD_ERR_TRANSIENT;
+    default:             return UPLOAD_OK;
+    }
+}
+
+/* ── Backend callbacks ───────────────────────────────────────────────── */
+
+static bool usable_locked(const ps_inst_t *s)
+{
+    return s->cfg.st == PS_ST_ACTIVE && s->cfg.en && s->cfg.dom[0] &&
+           ps_bearer_valid(s->cfg.tok) && ps_is_id(s->cfg.inst) && s->cfg.has_salt &&
+           now_s() >= s->hold_until;
+}
+
+static bool inst_configured(ps_inst_t *s)
+{
+    slot_lock(s);
+    bool ok = usable_locked(s);
+    slot_unlock(s);
+    return ok;
+}
+
+/* Raw PPG with an end after the destination's minimum and the destination
+ * accepting it.  Called after session_begin refreshed the status. */
+static bool ppg_wanted(const ps_inst_t *s, int64_t end_s)
+{
+    return s->have_status && ps_ppg_allowed(s->status.accept_ppg, end_s, s->status.ppg_min_end);
+}
+
+/* Entries whose raw PPG was withheld and is now acceptable get one resend. */
+static void reopen_ppg(ps_inst_t *s)
+{
+    int n = 0;
+    for (int i = 0; i < s->ledger.n; i++) {
+        psl_entry_t *e = &s->ledger.e[i];
+        if (!(e->flags & PSL_F_PPG_NOT_REQ) || !ppg_wanted(s, e->end_s)) continue;
+        e->flags = (uint8_t)((e->flags & ~PSL_F_PPG_NOT_REQ) | PSL_F_REOPEN);
+        n++;
+    }
+    if (n) {
+        s->ledger.dirty = true;
+        ledger_save(s);
+        ESP_LOGI(TAG, "slot %c: %d recording(s) will be resent with raw PPG", s->letter, n);
+        upload_sched_request_backend_reset(s->be_id);
+    }
+}
+
+static upload_result_t inst_session_begin(ps_inst_t *s)
+{
+    close_conns(s);
+    s->receipts_polled = 0;
+    if (!clock_ok()) return UPLOAD_ERR_TRANSIENT;
+
+    slot_lock(s);
+    if (!usable_locked(s)) {
+        slot_unlock(s);
+        return UPLOAD_NOT_CONFIGURED;
+    }
+    s->run = s->cfg;
+    s->run_gen = s->gen;
+    slot_unlock(s);
+    if (!ps_upload_host(s->run.dom, s->host, sizeof(s->host))) return UPLOAD_ERR_PERMANENT;
+
+    ledger_ready(s);
+
+    io_ctx_t c = { .s = s, .host = s->host, .bearer = s->run.tok, .inst = s->run.inst,
+                   .api = &s->api_tls, .api_dead = &s->api_dead };
+    ps_io_t io = make_io(&c);
+    ps_status_t st;
+    char code[32] = "";
+    int http = ps_get_status(&io, &st, code, sizeof(code));
+    ps_disp_t d = ps_api_disposition(http, code);
+    if (http >= 200 && http < 300) {
+        if (strcmp(st.state, "active") != 0) {
+            stop_slot(s, "The destination no longer accepts this device. Pair again.");
+            return UPLOAD_ERR_PERMANENT;
+        }
+        slot_lock(s);
+        s->status = st;
+        s->have_status = true;
+        if (s->gen == s->run_gen && strcmp(s->cfg.exp, st.expires_at) != 0) {
+            strlcpy(s->cfg.exp, st.expires_at, sizeof(s->cfg.exp));
+            slot_save(s);
+        }
+        set_err(s, NULL);
+        slot_unlock(s);
+    } else if (d == PS_D_STOP) {
+        stop_slot(s, "The destination no longer accepts this device. Pair again.");
+        return UPLOAD_ERR_PERMANENT;
+    } else if (d == PS_D_PAUSE) {
+        hold_slot(s, PS_PAUSE_S, "Uploads are paused by the destination.");
+        return UPLOAD_ERR_PERMANENT;
+    } else {
+        slot_lock(s);
+        set_err(s, http < 0 ? "Cannot reach the destination." : "Destination error; retrying later.");
+        slot_unlock(s);
         return UPLOAD_ERR_TRANSIENT;
     }
 
-    char batch_id[48];
-    strlcpy(batch_id, bid->valuestring, sizeof(batch_id));
-
-    cJSON *item = NULL;
-    cJSON_ArrayForEach(item, uploads) {
-        cJSON *uname = cJSON_GetObjectItem(item, "name");
-        cJSON *uput  = cJSON_GetObjectItem(item, "put_url");
-        cJSON *uhdrs = cJSON_GetObjectItem(item, "headers");
-        if (!cJSON_IsString(uname) || !cJSON_IsString(uput)) {
-            cJSON_Delete(init_json);
-            return UPLOAD_ERR_TRANSIENT;
-        }
-        const char *local_match = NULL;
-        for (int i = 0; i < n_files; i++) {
-            if (strcmp(names[i], uname->valuestring) == 0) {
-                local_match = local_paths[i];
-                break;
-            }
-        }
-        if (!local_match) {
-            cJSON_Delete(init_json);
-            return UPLOAD_ERR_TRANSIENT;
-        }
-        const char *md5_b64 = NULL;
-        if (uhdrs) {
-            cJSON *cmd5 = cJSON_GetObjectItem(uhdrs, "Content-MD5");
-            if (cJSON_IsString(cmd5)) md5_b64 = cmd5->valuestring;
-        }
-        ESP_LOGI(TAG, "uploading %s", uname->valuestring);
-        int put_st = ps_s3_put(uput->valuestring, local_match, md5_b64);
-        if (put_st < 200 || put_st >= 300) {
-            ESP_LOGW(TAG, "PUT %s failed HTTP %d", uname->valuestring, put_st);
-            cJSON_Delete(init_json);
-            return UPLOAD_ERR_TRANSIENT;
-        }
+    /* Forget entries far outside the upload window, then settle receipts
+     * left sealed by earlier passes. */
+    uint32_t keep_from = utc_night_num(now_s() - (int64_t)(uploader_max_days() + 14) * 86400);
+    if (psl_prune(&s->ledger, keep_from) > 0) ledger_save(s);
+    for (int i = 0; i < s->ledger.n && s->receipts_polled < PS_RECEIPTS_PER_PASS; i++) {
+        if (s->ledger.e[i].state != PSL_SEALED || (s->ledger.e[i].flags & PSL_F_STALE)) continue;
+        char uid[PS_ID_LEN + 1];
+        memcpy(uid, s->ledger.e[i].unit_id, sizeof(uid));
+        poll_receipt(s, &io, uid);
     }
-    cJSON_Delete(init_json);
-
-    char comp_path[96];
-    snprintf(comp_path, sizeof(comp_path), "/api/v1/uploads/%s/complete", batch_id);
-
-    int comp_st = ps_api_post(comp_path, "{}", PS_HDR_CAP, 4096, NULL);
-
-    res = map_http_status(comp_st);
-    if (res == UPLOAD_OK) {
-        ESP_LOGI(TAG, "uploaded %s unit %s (%s)", unit_type, unit_id, iso_date);
-    } else {
-        ESP_LOGW(TAG, "%s %s complete HTTP %d", unit_type, unit_id, comp_st);
-    }
-    return res;
-}
-
-static bool ps_is_configured(void)
-{
-    if (!uploader_is_projects_configured()) return false;
-    uploader_config_t cfg;
-    if (uploader_load_config(&cfg) != ESP_OK) return false;
-    char h[128], t[96];
-    return projects_parse_key(cfg.ps_key, h, sizeof(h), t, sizeof(t));
-}
-
-static upload_result_t ps_session_begin(void)
-{
-    ps_close_api();
-    ps_close_s3();
-    uploader_config_t cfg;
-    if (uploader_load_config(&cfg) != ESP_OK || !cfg.ps_enabled || !cfg.ps_key[0]) {
-        return UPLOAD_NOT_CONFIGURED;
-    }
-    if (!projects_parse_key(cfg.ps_key, s_host, sizeof(s_host), s_token, sizeof(s_token))) {
-        ESP_LOGW(TAG, "invalid setup key format");
-        return UPLOAD_ERR_PERMANENT;
-    }
+    ledger_save(s);
+    reopen_ppg(s);
     return UPLOAD_OK;
 }
 
-static upload_result_t ps_day_begin(const char *day)
+static void inst_session_end(ps_inst_t *s)
 {
-    (void)day;
-    return UPLOAD_OK;
+    if (s->ledger_loaded) ledger_save(s);
+    close_conns(s);
+    memset(s->run.tok, 0, sizeof(s->run.tok));
 }
 
-static upload_result_t ps_put_group(const char *day, const upload_group_ref_t *g)
+static bool history_ok(const ps_inst_t *s, int64_t start_s, uint32_t night)
 {
-    (void)day;
-    (void)g;
-    return UPLOAD_OK;
+    return ps_history_includes(start_s, night, s->run.since, s->run.from);
 }
 
-static upload_result_t ps_put_bundle(const char *day,
-                                     const upload_bundle_ref_t *b, bool changed)
+/* CPAP: one unit per finished SNTv4 session (overview + flow) of the day. */
+static upload_result_t inst_day_end(ps_inst_t *s, const char *day, bool any)
 {
-    (void)day;
-    (void)b;
-    (void)changed;
-    return UPLOAD_OK;
-}
-
-static bool ends_with(const char *s, const char *suffix)
-{
-    if (!s || !suffix) return false;
-    size_t sl = strlen(s);
-    size_t sufl = strlen(suffix);
-    return sl >= sufl && strcmp(s + sl - sufl, suffix) == 0;
-}
-
-static bool is_snt4_file(const char *path)
-{
-    if (!path || !path[0]) return false;
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
-    uint8_t hdr[4] = {0};
-    size_t nr = fread(hdr, 1, sizeof(hdr), f);
-    fclose(f);
-    if (nr >= 2 && hdr[0] == 0x1f && hdr[1] == 0x8b) return true;
-    if (nr == 4 && hdr[0] == 'S' && hdr[1] == 'N' && hdr[2] == 'T' && hdr[3] == '4') {
-        return true;
+    if (!any) return UPLOAD_OK;
+    if (!s->status.accept_cpap) {
+        slot_lock(s);
+        set_err(s, "The destination does not accept CPAP data at the moment.");
+        slot_unlock(s);
+        return UPLOAD_ERR_TRANSIENT;
     }
-    return false;
-}
+    uint32_t night = ps_night_num(day);
+    ps_unit_t u;
+    memset(&u, 0, sizeof(u));
+    if (!night || !ps_night_label(day, u.night, sizeof(u.night))) return UPLOAD_SKIPPED;
 
-static upload_result_t ps_day_end(const char *day, bool any_uploaded)
-{
-    if (!any_uploaded) return UPLOAD_OK;
-
-    char day_dir[256];
-    snprintf(day_dir, sizeof(day_dir), "%s/%s", SD_STREAMS_DIR, day);
-    DIR *d = opendir(day_dir);
+    char dir[160];
+    snprintf(dir, sizeof(dir), "%s/%s", SD_STREAMS_DIR, day);
+    DIR *d = opendir(dir);
     if (!d) return UPLOAD_SKIPPED;
-
-    char (*sids)[48] = heap_caps_calloc(PS_MAX_SESSIONS_DAY, sizeof(*sids), MALLOC_CAP_SPIRAM);
-    if (!sids) sids = calloc(PS_MAX_SESSIONS_DAY, sizeof(*sids));
+    char (*sids)[48] = calloc(PS_MAX_SESSIONS_DAY, sizeof(*sids));
     if (!sids) {
         closedir(d);
         return UPLOAD_ERR_TRANSIENT;
     }
-
-    int n_sids = 0;
-    const char *suf = "_session.json";
-    size_t slen = strlen(suf);
+    int n = 0;
     struct dirent *ent;
-    while ((ent = readdir(d)) != NULL && n_sids < PS_MAX_SESSIONS_DAY) {
-        size_t flen = strlen(ent->d_name);
-        if (flen <= slen || strcmp(ent->d_name + flen - slen, suf) != 0) continue;
-        size_t plen = flen - slen;
-        if (plen == 0 || plen >= sizeof(sids[0])) continue;
-        memcpy(sids[n_sids], ent->d_name, plen);
-        sids[n_sids][plen] = '\0';
-        n_sids++;
+    static const char suf[] = "_session.json";
+    while ((ent = readdir(d)) != NULL && n < PS_MAX_SESSIONS_DAY) {
+        size_t l = strlen(ent->d_name);
+        if (l <= sizeof(suf) - 1 || strcmp(ent->d_name + l - (sizeof(suf) - 1), suf) != 0) continue;
+        size_t pl = l - (sizeof(suf) - 1);
+        if (pl >= sizeof(sids[0])) continue;
+        memcpy(sids[n], ent->d_name, pl);
+        sids[n][pl] = '\0';
+        n++;
     }
     closedir(d);
 
-    static const char *const k_suffixes_v4[] = {
-        "_overview.snt",
-        "_flow.snt",
-        "_session.json",
-    };
+    ps_io_t io;
+    io_ctx_t c = { .s = s, .host = s->host, .bearer = s->run.tok, .inst = s->run.inst,
+                   .api = &s->api_tls, .api_dead = &s->api_dead };
+    io = make_io(&c);
 
-    int n_uploaded = 0;
-    upload_result_t overall = UPLOAD_OK;
-    for (int si = 0; si < n_sids; si++) {
-        char sj_path[384];
-        snprintf(sj_path, sizeof(sj_path), "%s/%s_session.json", day_dir, sids[si]);
-        char *sj_raw = read_small_file(sj_path, 8192);
-        if (!sj_raw) continue;
-        cJSON *sj = cJSON_Parse(sj_raw);
-        free(sj_raw);
-        if (!sj) continue;
-        cJSON *st = cJSON_GetObjectItem(sj, "state");
-        const char *st_str = cJSON_IsString(st) ? st->valuestring : "";
-        bool skip = (strcmp(st_str, "active") == 0 ||
-                     strcmp(st_str, "storage_failed") == 0 ||
-                     strncmp(st_str, "aborted_", 8) == 0);
-        cJSON_Delete(sj);
-        if (skip) continue;
-
-        char ov_path[384];
-        snprintf(ov_path, sizeof(ov_path), "%s/%s_overview.snt", day_dir, sids[si]);
-        struct stat ov_st;
-        if (stat(ov_path, &ov_st) != 0 || !S_ISREG(ov_st.st_mode) ||
-            ov_st.st_size <= 0 || !is_snt4_file(ov_path)) {
-            ESP_LOGI(TAG, "skipping legacy non-SNTv4 session %s", sids[si]);
-            continue;
-        }
-
-        char paths[PS_MAX_FILES][384];
-        char names[PS_MAX_FILES][72];
-        const char *path_ptrs[PS_MAX_FILES];
-        const char *name_ptrs[PS_MAX_FILES];
-        int nf = 0;
-
-        for (size_t fi = 0; fi < (sizeof(k_suffixes_v4) / sizeof(k_suffixes_v4[0])) && nf < PS_MAX_FILES; fi++) {
-            snprintf(names[nf], sizeof(names[nf]), "%s%s", sids[si], k_suffixes_v4[fi]);
-            snprintf(paths[nf], sizeof(paths[nf]), "%s/%s", day_dir, names[nf]);
-            struct stat fst;
-            if (stat(paths[nf], &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size > 0) {
-                if (ends_with(names[nf], ".snt") && !is_snt4_file(paths[nf])) {
-                    ESP_LOGW(TAG, "skipping non-SNTv4 file %s", names[nf]);
-                    continue;
-                }
-                path_ptrs[nf] = paths[nf];
-                name_ptrs[nf] = names[nf];
-                nf++;
-            }
-        }
-        if (nf == 0) continue;
-
-        cJSON *meta = build_cpap_device_meta(day_dir, sids[si]);
-        upload_result_t r = ps_upload_unit("cpap", day, sids[si], meta,
-                                           path_ptrs, name_ptrs, nf);
-        if (meta) cJSON_Delete(meta);
-        if (r != UPLOAD_OK) {
-            overall = r;
-            break;
-        }
-        n_uploaded++;
+    int considered = 0;
+    upload_result_t out = UPLOAD_OK;
+    char *ov = malloc(PS_PATH_MAX), *fl = malloc(PS_PATH_MAX), *sj = malloc(PS_PATH_MAX);
+    if (!ov || !fl || !sj) {
+        free(ov); free(fl); free(sj); free(sids);
+        return UPLOAD_ERR_TRANSIENT;
     }
+    for (int i = 0; i < n && out == UPLOAD_OK; i++) {
+        snprintf(sj, PS_PATH_MAX, "%s/%s_session.json", dir, sids[i]);
+        char *raw = read_small(sj, 8192);
+        cJSON *j = raw ? cJSON_Parse(raw) : NULL;
+        free(raw);
+        if (!j) continue;
+        const cJSON *jst = cJSON_GetObjectItem(j, "state");
+        const char *state = cJSON_IsString(jst) ? jst->valuestring : "";
+        const cJSON *js = cJSON_GetObjectItem(j, "start_epoch_ms");
+        const cJSON *je = cJSON_GetObjectItem(j, "end_epoch_ms");
+        bool usable = cJSON_IsTrue(cJSON_GetObjectItem(j, "clock_drift_usable")) ||
+                      cJSON_IsTrue(cJSON_GetObjectItem(j, "clock_drift_valid"));
+        int64_t start = cJSON_IsNumber(js) ? (int64_t)(js->valuedouble / 1000) : 0;
+        int64_t end = cJSON_IsNumber(je) ? (int64_t)(je->valuedouble / 1000) : 0;
+        cJSON_Delete(j);
+        if (strcmp(state, "active") == 0 || strcmp(state, "storage_failed") == 0 ||
+            strncmp(state, "aborted_", 8) == 0)
+            continue;
+        if (start <= 0 || end <= start || !history_ok(s, start, night)) continue;
 
-    free(sids);
-    if (overall == UPLOAD_OK && n_uploaded == 0) return UPLOAD_SKIPPED;
-    return overall;
+        struct stat st;
+        snprintf(ov, PS_PATH_MAX, "%s/%s_overview.snt", dir, sids[i]);
+        snprintf(fl, PS_PATH_MAX, "%s/%s_flow.snt", dir, sids[i]);
+        if (!file_ok(ov, &st) || !file_ok(fl, &st) || !is_snt4(ov) || !is_snt4(fl)) continue;
+        considered++;
+
+        u.kind = "cpap";
+        u.start_s = start;
+        u.end_s = end;
+        u.time_source = usable ? "ntp" : "rtc";
+        u.n_files = 2;
+        u.files[0] = (ps_file_t){ .slot = "overview", .path = ov };
+        u.files[1] = (ps_file_t){ .slot = "flow", .path = fl };
+        u.hashed = false;
+        char local[PS_PATH_MAX];
+        snprintf(local, sizeof(local), "%s/%s", dir, sids[i]);
+        out = to_result(run_unit(s, &io, &u, local, night, false));
+    }
+    free(ov); free(fl); free(sj); free(sids);
+    if (out == UPLOAD_OK && considered == 0) return UPLOAD_SKIPPED;
+    return out;
 }
 
-static upload_result_t ps_ox_day_end(const char *day, bool any_uploaded)
+/* Oximetry: vitals, plus raw PPG where the destination accepts it. */
+static upload_result_t inst_put_oximetry(ps_inst_t *s, const upload_ox_ref_t *ref)
 {
-    (void)day;
-    (void)any_uploaded;
+    if (!ref || !ref->recording_id[0]) return UPLOAD_ERR_UNIT_REJECTED;
+    if (!s->status.accept_ox) {
+        slot_lock(s);
+        set_err(s, "The destination does not accept oximetry at the moment.");
+        slot_unlock(s);
+        return UPLOAD_ERR_TRANSIENT;
+    }
+    uint32_t night = ps_night_num(ref->day);
+    ps_unit_t u;
+    memset(&u, 0, sizeof(u));
+    if (!night || !ps_night_label(ref->day, u.night, sizeof(u.night))) return UPLOAD_SKIPPED;
+
+    char vitals[PS_PATH_MAX], manifest[PS_PATH_MAX];
+    snprintf(vitals, sizeof(vitals), "%s/generations/%u/data/vitals.snt",
+             ref->root_path, (unsigned)ref->generation);
+    snprintf(manifest, sizeof(manifest), "%s/generations/%u/manifest.json",
+             ref->root_path, (unsigned)ref->generation);
+    struct stat st;
+    if (!file_ok(vitals, &st) || !is_snt4(vitals)) return UPLOAD_SKIPPED;
+
+    char *raw = read_small(manifest, 16384);
+    cJSON *j = raw ? cJSON_Parse(raw) : NULL;
+    free(raw);
+    const cJSON *t = j ? cJSON_GetObjectItem(j, "time") : NULL;
+    const cJSON *js = t ? cJSON_GetObjectItem(t, "start_epoch_ms") : NULL;
+    const cJSON *je = t ? cJSON_GetObjectItem(t, "end_epoch_ms") : NULL;
+    const cJSON *jc = t ? cJSON_GetObjectItem(t, "confidence") : NULL;
+    int64_t start = cJSON_IsNumber(js) ? (int64_t)(js->valuedouble / 1000) : 0;
+    int64_t end = cJSON_IsNumber(je) ? (int64_t)(je->valuedouble / 1000) : 0;
+    /* The ring's clock is set from this device's clock at pairing, so a time
+     * taken from the ring's own header is as good as the device clock; one
+     * recovered from a file name is not. */
+    bool from_header = cJSON_IsString(jc) &&
+                       (strcmp(jc->valuestring, "high") == 0 || strcmp(jc->valuestring, "device") == 0);
+    cJSON_Delete(j);
+    if (start <= 0 || end <= start) return UPLOAD_SKIPPED;
+    if (!history_ok(s, start, night)) return UPLOAD_SKIPPED;
+
+    u.kind = "ox";
+    u.start_s = start;
+    u.end_s = end;
+    u.time_source = from_header ? "ntp" : "rtc";
+    u.n_files = 1;
+    u.files[0] = (ps_file_t){ .slot = "vitals", .path = vitals };
+    bool withheld = false;
+    if (ref->has_ppg && ref->ppg_path[0] && file_ok(ref->ppg_path, &st) && is_snt4(ref->ppg_path)) {
+        if (ppg_wanted(s, end)) {
+            u.files[u.n_files++] = (ps_file_t){ .slot = "raw_ppg", .path = ref->ppg_path };
+        } else if (!s->status.accept_ppg) {
+            withheld = true;             /* resend if the owner opts in later */
+        }
+    }
+
+    io_ctx_t c = { .s = s, .host = s->host, .bearer = s->run.tok, .inst = s->run.inst,
+                   .api = &s->api_tls, .api_dead = &s->api_dead };
+    ps_io_t io = make_io(&c);
+    unit_res_t r = run_unit(s, &io, &u, ref->root_path, night, withheld);
+    if (r == UNIT_TERMINAL) return UPLOAD_SKIPPED;
+    return to_result(r);
+}
+
+static upload_result_t ps_ok_day(const char *day) { (void)day; return UPLOAD_OK; }
+static upload_result_t ps_ok_group(const char *day, const upload_group_ref_t *g)
+{
+    (void)day; (void)g;
+    return UPLOAD_OK;                    /* sessions go up whole at day_end */
+}
+static upload_result_t ps_ok_bundle(const char *day, const upload_bundle_ref_t *b, bool changed)
+{
+    (void)day; (void)b; (void)changed;
+    return UPLOAD_OK;                    /* upload v2 takes no root bundle */
+}
+static upload_result_t ps_ok_ox_day_end(const char *day, bool any)
+{
+    (void)day; (void)any;
     return UPLOAD_OK;
 }
 
-/* Upload one oximetry or live-PPG recording unit to Project S.
- *
- * On-SD files keep their legacy/canonical local layout so both old and new
- * recordings remain readable in SomnoTrace without SD migration:
- *   - vitals:  <root>/generations/<gen>/data/vitals.snt
- *   - raw PPG: ref->ppg_path (typically raw_ppg_<recording_id>.snt)
- *
- * When uploaded to Project S, both files are named using the verbatim
- * `<recording_id>_<kind>.snt` convention matching CPAP sessions
- * (`<session_id>_overview.snt`, `<session_id>_flow.snt`):
- *   - `<recording_id>_vitals.snt`
- *   - `<recording_id>_raw_ppg.snt`
- *
- * This avoids S3 key collisions across multiple oximetry/PPG sessions on the
- * same night with zero server-side file renaming or merging. */
-static upload_result_t ps_put_oximetry(const upload_ox_ref_t *ref)
+static bool ps_no_test(const uploader_config_t *cfg, char *msg, size_t n)
 {
-    if (!ref || !ref->recording_id[0]) {
-        return UPLOAD_ERR_UNIT_REJECTED;
-    }
-
-    char vitals_path[320];
-    snprintf(vitals_path, sizeof(vitals_path), "%s/generations/%u/data/vitals.snt",
-             ref->root_path, (unsigned)ref->generation);
-    struct stat vst;
-    if (stat(vitals_path, &vst) != 0 || !S_ISREG(vst.st_mode) ||
-        vst.st_size <= 0 || !is_snt4_file(vitals_path)) {
-        ESP_LOGI(TAG, "skipping legacy non-SNTv4 oximetry %s", ref->recording_id);
-        return UPLOAD_SKIPPED;
-    }
-
-    char vitals_name[96];
-    int vn = snprintf(vitals_name, sizeof(vitals_name), "%s_vitals.snt", ref->recording_id);
-    if (vn <= 0 || vn >= (int)sizeof(vitals_name)) {
-        ESP_LOGW(TAG, "recording_id too long for vitals upload name: %s", ref->recording_id);
-        return UPLOAD_ERR_UNIT_REJECTED;
-    }
-
-    const char *paths[2] = { vitals_path, NULL };
-    const char *names[2] = { vitals_name, NULL };
-    int nf = 1;
-    char ppg_name[96];
-    if (ref->has_ppg && ref->ppg_path[0]) {
-        struct stat pst;
-        if (stat(ref->ppg_path, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size > 0) {
-            const char *bn = strrchr(ref->ppg_path, '/');
-            const char *base = bn ? (bn + 1) : ref->ppg_path;
-            if (ends_with(base, ".snt") && is_snt4_file(ref->ppg_path)) {
-                int pn = snprintf(ppg_name, sizeof(ppg_name), "%s_raw_ppg.snt", ref->recording_id);
-                if (pn <= 0 || pn >= (int)sizeof(ppg_name)) {
-                    ESP_LOGW(TAG, "recording_id too long for PPG upload name: %s", ref->recording_id);
-                    return UPLOAD_ERR_UNIT_REJECTED;
-                }
-                paths[nf] = ref->ppg_path;
-                names[nf] = ppg_name;
-                nf++;
-            } else {
-                ESP_LOGI(TAG, "skipping non-SNTv4 PPG file %s", base);
-            }
-        }
-    }
-
-    const char *unit_type = (nf == 2) ? "ppg" : "ox";
-    char unit_id[96];
-    if (nf == 2) {
-        int un = snprintf(unit_id, sizeof(unit_id), "%s_raw_ppg", ref->recording_id);
-        if (un <= 0 || un >= (int)sizeof(unit_id)) {
-            return UPLOAD_ERR_UNIT_REJECTED;
-        }
-    } else {
-        strlcpy(unit_id, ref->recording_id, sizeof(unit_id));
-    }
-
-    return ps_upload_unit(unit_type, ref->day, unit_id, NULL, paths, names, nf);
+    (void)cfg;
+    snprintf(msg, n, "Use the Project S card to check this destination");
+    return false;
 }
 
-static void ps_session_end(void)
+#define PS_WRAPPERS(L, IDX)                                                              \
+    static bool L##_configured(void) { return inst_configured(&s_slots[IDX]); }          \
+    static upload_result_t L##_begin(void) { return inst_session_begin(&s_slots[IDX]); } \
+    static void L##_end(void) { inst_session_end(&s_slots[IDX]); }                       \
+    static upload_result_t L##_day_end(const char *d, bool a)                            \
+    { return inst_day_end(&s_slots[IDX], d, a); }                                        \
+    static upload_result_t L##_ox(const upload_ox_ref_t *r)                              \
+    { return inst_put_oximetry(&s_slots[IDX], r); }
+
+PS_WRAPPERS(psa, 0)
+PS_WRAPPERS(psb, 1)
+
+#define PS_BACKEND(NAME, ID, LABEL, L)       \
+    const upload_backend_t NAME = {          \
+        .id             = ID,                \
+        .label          = LABEL,             \
+        .bundle_only_ok = false,             \
+        .supports_ox    = true,              \
+        .ox_ppg_only    = false,             \
+        .supports_stage = false,             \
+        .stage_fmt      = UPLOAD_STAGE_FMT_CSV, \
+        .is_configured  = L##_configured,    \
+        .session_begin  = L##_begin,         \
+        .day_begin      = ps_ok_day,         \
+        .put_group      = ps_ok_group,       \
+        .ox_day_begin   = NULL,              \
+        .put_oximetry   = L##_ox,            \
+        .ox_day_end     = ps_ok_ox_day_end,  \
+        .stage_day_begin = NULL,             \
+        .put_stage      = NULL,              \
+        .stage_day_end  = NULL,              \
+        .put_bundle     = ps_ok_bundle,      \
+        .day_end        = L##_day_end,       \
+        .session_end    = L##_end,           \
+        .test           = ps_no_test,        \
+    };
+
+PS_BACKEND(projects_a_backend, "projects_a", "Project S (A)", psa)
+PS_BACKEND(projects_b_backend, "projects_b", "Project S (B)", psb)
+
+/* ── Live capture ────────────────────────────────────────────────────── */
+
+bool projects_live_capture_wanted(void)
 {
-    ps_close_api();
-    ps_close_s3();
-    memset(s_host, 0, sizeof(s_host));
-    memset(s_token, 0, sizeof(s_token));
-}
-
-static bool ps_test(const uploader_config_t *cfg, char *msg, size_t msg_len)
-{
-    if (!cfg || !cfg->ps_key[0]) {
-        snprintf(msg, msg_len, "Enter a Project S key first");
-        return false;
-    }
-
-    char host[128], tok[96];
-    if (!projects_parse_key(cfg->ps_key, host, sizeof(host), tok, sizeof(tok))) {
-        snprintf(msg, msg_len, "Invalid key format (expected ps1_...)");
-        return false;
-    }
-
-    esp_tls_t *tls = uph_connect(host, PS_TEST_TIMEOUT_MS);
-    if (!tls) {
-        snprintf(msg, msg_len, "Could not connect to upload server");
-        return false;
-    }
-
-    char extra_hdrs[256];
-    ps_build_client_headers(extra_hdrs, sizeof(extra_hdrs));
-
-    char *body = NULL;
-    int status = uph_request_ex(tls, host, "GET", "/api/v1/me", NULL, tok,
-                                "application/json", extra_hdrs, NULL, NULL,
-                                PS_HDR_CAP, 4096, &body, NULL, NULL);
-    uph_disconnect(tls);
-
-    if (status == 200) {
-        char label[64] = {0};
-        if (body) {
-            cJSON *j = cJSON_Parse(body);
-            if (j) {
-                cJSON *t = cJSON_GetObjectItem(j, "token");
-                cJSON *lbl = t ? cJSON_GetObjectItem(t, "label") : NULL;
-                if (cJSON_IsString(lbl) && lbl->valuestring[0]) {
-                    strlcpy(label, lbl->valuestring, sizeof(label));
-                }
-                cJSON_Delete(j);
-            }
-        }
-        free(body);
-        if (label[0]) {
-            snprintf(msg, msg_len, "Connected (%s)", label);
-        } else {
-            snprintf(msg, msg_len, "Connected");
-        }
-        return true;
-    }
-
-    free(body);
-    if (status == 401 || status == 403) {
-        snprintf(msg, msg_len, "Key rejected or revoked (HTTP %d)", status);
-    } else if (status == 451) {
-        snprintf(msg, msg_len, "Region unavailable (HTTP 451)");
-    } else if (status < 0) {
-        snprintf(msg, msg_len, "TLS / network error");
-    } else {
-        snprintf(msg, msg_len, "Server returned HTTP %d", status);
+    for (int i = 0; i < 2; i++) {
+        ps_inst_t *s = &s_slots[i];
+        slot_lock(s);
+        bool want = s->cfg.st == PS_ST_ACTIVE && s->cfg.en &&
+                    (!s->have_status || s->status.accept_ppg);
+        slot_unlock(s);
+        if (want) return true;
     }
     return false;
 }
 
-const upload_backend_t projects_backend = {
-    .id             = "projects",
-    .label          = "Project S",
-    .bundle_only_ok = false,
-    .supports_ox    = true,
-    .ox_ppg_only    = false,
-    .supports_stage = false,
-    .stage_fmt      = UPLOAD_STAGE_FMT_CSV,
-    .is_configured  = ps_is_configured,
-    .session_begin  = ps_session_begin,
-    .day_begin      = ps_day_begin,
-    .put_group      = ps_put_group,
-    .ox_day_begin   = NULL,
-    .put_oximetry   = ps_put_oximetry,
-    .ox_day_end     = ps_ox_day_end,
-    .stage_day_begin = NULL,
-    .put_stage      = NULL,
-    .stage_day_end  = NULL,
-    .put_bundle     = ps_put_bundle,
-    .day_end        = ps_day_end,
-    .session_end    = ps_session_end,
-    .test           = ps_test,
-};
+/* ── Portal API ──────────────────────────────────────────────────────── */
+
+static void add_iso(cJSON *o, const char *k, int64_t t)
+{
+    if (t <= 0) {
+        cJSON_AddNullToObject(o, k);
+        return;
+    }
+    char b[24];
+    ps_iso_utc(t, b, sizeof(b));
+    cJSON_AddStringToObject(o, k, b);
+}
+
+static cJSON *slot_json(ps_inst_t *s)
+{
+    cJSON *o = cJSON_CreateObject();
+    slot_lock(s);
+    const ps_saved_t *c = &s->cfg;
+    cJSON_AddStringToObject(o, "slot", s->letter == 'a' ? "a" : "b");
+    cJSON_AddStringToObject(o, "state", ps_state_name((ps_slot_state_t)c->st));
+    cJSON_AddBoolToObject(o, "enabled", c->en);
+    cJSON_AddStringToObject(o, "domain", c->dom);
+    char host[PS_HOST_MAX + 1] = "";
+    if (c->dom[0]) ps_upload_host(c->dom, host, sizeof(host));
+    cJSON_AddStringToObject(o, "host", host);
+    if (c->st == PS_ST_PENDING && ps_bearer_valid(c->tok)) {
+        char req[PS_REQUEST_MAX + 1];
+        if (ps_pairing_request(c->tok, c->dom, req, sizeof(req)))
+            cJSON_AddStringToObject(o, "request", req);
+    }
+    cJSON_AddStringToObject(o, "history", c->from ? "from" : "new");
+    if (c->from) {
+        char lbl[11];
+        char d[12];
+        snprintf(d, sizeof(d), "%08u", (unsigned)c->from);
+        if (ps_night_label(d, lbl, sizeof(lbl))) cJSON_AddStringToObject(o, "from", lbl);
+    }
+    add_iso(o, "since", c->since);
+    cJSON_AddStringToObject(o, "expires_at", c->exp);
+    int64_t hold = s->hold_until - now_s();
+    cJSON_AddNumberToObject(o, "hold_s", hold > 0 ? (double)hold : 0);
+    cJSON_AddStringToObject(o, "error", s->err);
+    if (s->have_status) {
+        cJSON *a = cJSON_AddObjectToObject(o, "accept");
+        cJSON_AddBoolToObject(a, "cpap", s->status.accept_cpap);
+        cJSON_AddBoolToObject(a, "ox", s->status.accept_ox);
+        cJSON_AddBoolToObject(a, "ppg", s->status.accept_ppg);
+        add_iso(a, "ppg_min_end", s->status.ppg_min_end);
+    }
+    cJSON *k = cJSON_AddObjectToObject(o, "counts");
+    cJSON_AddNumberToObject(k, "accepted", s->counts.accepted);
+    cJSON_AddNumberToObject(k, "processing", s->counts.sealed);
+    cJSON_AddNumberToObject(k, "stale", s->counts.stale);
+    cJSON_AddNumberToObject(k, "rejected", s->counts.rejected);
+    cJSON_AddNumberToObject(k, "conflict", s->counts.conflict);
+    cJSON_AddNumberToObject(k, "invalid", s->counts.invalid);
+    cJSON_AddNumberToObject(k, "ppg_not_requested", s->counts.ppg_not_requested);
+    slot_unlock(s);
+    return o;
+}
+
+char *projects_status_json(void)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON *arr = cJSON_AddArrayToObject(root, "slots");
+    for (int i = 0; i < 2; i++) cJSON_AddItemToArray(arr, slot_json(&s_slots[i]));
+    cJSON_AddNumberToObject(root, "max_days", uploader_max_days());
+    cJSON_AddBoolToObject(root, "clock_ok", clock_ok());
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return out;
+}
+
+/* Nights and recordings on or after `from` inside the upload window. */
+static void preview_counts(uint32_t from, int *nights, int *recordings)
+{
+    *nights = 0;
+    *recordings = 0;
+    int max = uploader_max_days();
+    int nd = upload_index_day_count();
+    for (int i = 0; i < nd && i < max; i++) {
+        upload_day_t *d = upload_index_day_at(i);
+        if (d && d->day >= from && d->n_groups > 0) (*nights)++;
+    }
+    *recordings = upload_ox_count_from(from);
+}
+
+typedef struct {
+    char  msg[160];
+    bool  ok;
+    cJSON *extra;
+} act_out_t;
+
+static void reply(act_out_t *o, bool ok, const char *msg)
+{
+    o->ok = ok;
+    strlcpy(o->msg, msg, sizeof(o->msg));
+}
+
+/* Caller holds s->mu.  Starts a fresh pending credential for `base`. */
+static bool begin_pairing(ps_inst_t *s, const char *base, act_out_t *o)
+{
+    uint8_t rnd[32];
+    esp_fill_random(rnd, sizeof(rnd));
+    char tok[PS_BEARER_LEN + 1];
+    ps_bearer_make(rnd, tok, sizeof(tok));
+    memset(rnd, 0, sizeof(rnd));
+
+    ps_saved_t *c = &s->cfg;
+    /* A new domain never learns anything about the old one: no `replaces`. */
+    bool same_domain = strcmp(c->dom, base) == 0;
+    if (same_domain && ps_is_id(c->inst)) strlcpy(c->prev, c->inst, sizeof(c->prev));
+    else if (!same_domain) c->prev[0] = '\0';
+    strlcpy(c->dom, base, sizeof(c->dom));
+    strlcpy(c->tok, tok, sizeof(c->tok));
+    memset(tok, 0, sizeof(tok));
+    c->st = PS_ST_PENDING;
+    c->en = 0;
+    s->gen++;
+    s->hold_until = 0;
+    s->have_status = false;
+    set_err(s, NULL);
+    if (slot_save(s) != ESP_OK) {
+        reply(o, false, "Could not save the pairing on this device.");
+        return false;
+    }
+    reply(o, true, "Copy the pairing request into the destination, then type the code it shows.");
+    return true;
+}
+
+static bool act_activate(ps_inst_t *s, const char *typed, act_out_t *o)
+{
+    char code[PS_CODE_LEN + 1];
+    if (!ps_code_normalise(typed, code, sizeof(code))) {
+        reply(o, false, "The code has 8 letters and digits.");
+        return false;
+    }
+    slot_lock(s);
+    if (s->cfg.st != PS_ST_PENDING || !ps_bearer_valid(s->cfg.tok)) {
+        slot_unlock(s);
+        reply(o, false, "Start pairing first.");
+        return false;
+    }
+    char host[PS_HOST_MAX + 1], tok[PS_BEARER_LEN + 1], prev[PS_ID_LEN + 1];
+    ps_upload_host(s->cfg.dom, host, sizeof(host));
+    strlcpy(tok, s->cfg.tok, sizeof(tok));
+    strlcpy(prev, s->cfg.prev, sizeof(prev));
+    uint32_t gen = s->gen;
+    slot_unlock(s);
+
+    esp_tls_t *tls = NULL;
+    bool dead = false;
+    ps_inst_t scratch = { .letter = s->letter };   /* own S3 slot, unused */
+    io_ctx_t c = { .s = &scratch, .host = host, .bearer = tok, .inst = "",
+                   .api = &tls, .api_dead = &dead };
+    ps_io_t io = make_io(&c);
+    char fw[33];
+    fw_version(fw);
+    ps_status_t st;
+    char ecode[32] = "";
+    int http = ps_activate(&io, code, prev[0] ? prev : NULL, fw, s->letter, &st, ecode, sizeof(ecode));
+    ps_activate_result_t res = ps_activate_classify(http, ecode, st.state);
+    if (res == PS_ACT_RES_RETRY && http < 0) {
+        /* The answer was lost: the code may have been used.  Ask. */
+        if (tls) uph_disconnect(tls);
+        tls = NULL;
+        int h2 = ps_get_status(&io, &st, ecode, sizeof(ecode));
+        if (h2 >= 200 && h2 < 300 && strcmp(st.state, "active") == 0) res = PS_ACT_RES_ACTIVE;
+    }
+    if (tls) uph_disconnect(tls);
+    memset(tok, 0, sizeof(tok));
+
+    slot_lock(s);
+    if (s->gen != gen) {
+        slot_unlock(s);
+        reply(o, false, "Pairing changed meanwhile; start again.");
+        return false;
+    }
+    bool ok = false;
+    switch (res) {
+    case PS_ACT_RES_ACTIVE: {
+        if (!ps_is_id(st.installation_id) || !ps_is_id(st.destination_id)) {
+            reply(o, false, "The destination sent an unusable answer.");
+            break;
+        }
+        ps_saved_t *cf = &s->cfg;
+        bool reset = ps_dest_decide(cf->dest, st.destination_id) == PS_DEST_RESET || !cf->has_salt;
+        strlcpy(cf->inst, st.installation_id, sizeof(cf->inst));
+        strlcpy(cf->dest, st.destination_id, sizeof(cf->dest));
+        strlcpy(cf->exp, st.expires_at, sizeof(cf->exp));
+        cf->prev[0] = '\0';
+        cf->st = PS_ST_ACTIVE;
+        if (reset) {
+            esp_fill_random(cf->salt, sizeof(cf->salt));
+            cf->has_salt = 1;
+            cf->since = now_s();
+            cf->from = 0;
+            cf->en = 0;
+            s->ledger_reset = true;
+            memset(&s->counts, 0, sizeof(s->counts));
+        }
+        s->status = st;
+        s->have_status = true;
+        s->gen++;
+        set_err(s, NULL);
+        ok = slot_save(s) == ESP_OK;
+        reply(o, ok, !ok ? "Paired, but saving failed. Pair again."
+                    : reset ? "Paired. Choose what to upload, then turn uploads on."
+                            : "Paired again with the same destination. Progress is kept.");
+        if (ok) upload_sched_request_backend_reset(s->be_id);
+        break;
+    }
+    case PS_ACT_RES_WRONG_CODE:
+        reply(o, false, "That code is not right. Check it and try again.");
+        break;
+    case PS_ACT_RES_RESTART:
+        memset(s->cfg.tok, 0, sizeof(s->cfg.tok));
+        s->cfg.st = s->cfg.inst[0] ? PS_ST_STOPPED : PS_ST_NONE;
+        s->gen++;
+        slot_save(s);
+        reply(o, false, "This pairing expired or was refused. Start again.");
+        break;
+    case PS_ACT_RES_BAD_REQUEST:
+        reply(o, false, "The destination did not understand the request.");
+        break;
+    default:
+        reply(o, false, http < 0 ? "Cannot reach the destination. Check the domain and the network."
+                                 : "The destination is busy. Try again shortly.");
+        break;
+    }
+    slot_unlock(s);
+    return ok;
+}
+
+static bool act_refresh(ps_inst_t *s, act_out_t *o)
+{
+    slot_lock(s);
+    bool active = s->cfg.st == PS_ST_ACTIVE && ps_bearer_valid(s->cfg.tok);
+    char host[PS_HOST_MAX + 1] = "", tok[PS_BEARER_LEN + 1] = "", inst[PS_ID_LEN + 1] = "";
+    if (active) {
+        ps_upload_host(s->cfg.dom, host, sizeof(host));
+        strlcpy(tok, s->cfg.tok, sizeof(tok));
+        strlcpy(inst, s->cfg.inst, sizeof(inst));
+    }
+    uint32_t gen = s->gen;
+    slot_unlock(s);
+    if (!active) {
+        reply(o, false, "This slot is not paired.");
+        return false;
+    }
+    esp_tls_t *tls = NULL;
+    bool dead = false;
+    ps_inst_t scratch = { .letter = s->letter };
+    io_ctx_t c = { .s = &scratch, .host = host, .bearer = tok, .inst = inst,
+                   .api = &tls, .api_dead = &dead };
+    ps_io_t io = make_io(&c);
+    ps_status_t st;
+    char code[32] = "";
+    int http = ps_get_status(&io, &st, code, sizeof(code));
+    if (tls) uph_disconnect(tls);
+    memset(tok, 0, sizeof(tok));
+    ps_disp_t d = ps_api_disposition(http, code);
+
+    slot_lock(s);
+    bool ok = false;
+    if (s->gen != gen) {
+        reply(o, false, "Settings changed meanwhile.");
+    } else if (http >= 200 && http < 300 && strcmp(st.state, "active") == 0) {
+        s->status = st;
+        s->have_status = true;
+        s->hold_until = 0;
+        set_err(s, NULL);
+        if (strcmp(s->cfg.exp, st.expires_at) != 0) {
+            strlcpy(s->cfg.exp, st.expires_at, sizeof(s->cfg.exp));
+            slot_save(s);
+        }
+        reply(o, ok = true, "Connected.");
+    } else if (d == PS_D_STOP || (http >= 200 && http < 300)) {
+        s->cfg.st = PS_ST_STOPPED;
+        s->gen++;
+        slot_save(s);
+        set_err(s, "The destination no longer accepts this device. Pair again.");
+        reply(o, false, s->err);
+    } else if (d == PS_D_PAUSE) {
+        s->hold_until = now_s() + PS_PAUSE_S;
+        set_err(s, "Uploads are paused by the destination.");
+        reply(o, false, s->err);
+    } else {
+        reply(o, false, http < 0 ? "Cannot reach the destination." : "The destination is busy.");
+    }
+    slot_unlock(s);
+    if (ok) upload_sched_request_pass();
+    return ok;
+}
+
+esp_err_t projects_action(const char *json_in, char **json_out)
+{
+    *json_out = NULL;
+    act_out_t o = { .ok = false };
+    cJSON *in = json_in ? cJSON_Parse(json_in) : NULL;
+    const cJSON *jslot = in ? cJSON_GetObjectItem(in, "slot") : NULL;
+    const cJSON *jact = in ? cJSON_GetObjectItem(in, "action") : NULL;
+    ps_inst_t *s = (cJSON_IsString(jslot) && strlen(jslot->valuestring) == 1)
+                   ? slot_by_letter(jslot->valuestring[0]) : NULL;
+    const char *act = cJSON_IsString(jact) ? jact->valuestring : "";
+    const cJSON *jdom = in ? cJSON_GetObjectItem(in, "domain") : NULL;
+    const char *dom_in = cJSON_IsString(jdom) ? jdom->valuestring : "";
+
+    if (!s) {
+        reply(&o, false, "Unknown slot.");
+    } else if (strcmp(act, "check") == 0 || strcmp(act, "pair") == 0) {
+        char base[PS_DOMAIN_MAX + 1], host[PS_HOST_MAX + 1];
+        ps_dom_err_t e = ps_domain_canon(dom_in, base, sizeof(base));
+        if (e != PS_DOM_OK) {
+            reply(&o, false, ps_domain_err_text(e));
+        } else if (!ps_upload_host(base, host, sizeof(host))) {
+            reply(&o, false, "Domain too long.");
+        } else if (strcmp(act, "check") == 0) {
+            o.extra = cJSON_CreateObject();
+            cJSON_AddStringToObject(o.extra, "domain", base);
+            cJSON_AddStringToObject(o.extra, "host", host);
+            reply(&o, true, "Confirm the destination.");
+        } else if (!clock_ok()) {
+            reply(&o, false, "The device clock is not set yet. Connect to the internet and wait a minute.");
+        } else {
+            slot_lock(s);
+            begin_pairing(s, base, &o);
+            slot_unlock(s);
+        }
+    } else if (strcmp(act, "activate") == 0) {
+        const cJSON *jc = cJSON_GetObjectItem(in, "code");
+        if (!clock_ok()) {
+            reply(&o, false, "The device clock is not set yet. Connect to the internet and wait a minute.");
+        } else if (!upload_sched_probe_begin()) {
+            reply(&o, false, "An upload is running. Try again in a minute.");
+        } else {
+            act_activate(s, cJSON_IsString(jc) ? jc->valuestring : "", &o);
+            upload_sched_probe_end();
+        }
+    } else if (strcmp(act, "refresh") == 0) {
+        if (!upload_sched_probe_begin()) {
+            reply(&o, false, "An upload is running. Try again in a minute.");
+        } else {
+            act_refresh(s, &o);
+            upload_sched_probe_end();
+        }
+    } else if (strcmp(act, "cancel") == 0) {
+        slot_lock(s);
+        if (s->cfg.st == PS_ST_PENDING) {
+            memset(s->cfg.tok, 0, sizeof(s->cfg.tok));
+            s->cfg.st = s->cfg.inst[0] ? PS_ST_STOPPED : PS_ST_NONE;
+            s->cfg.en = 0;
+            s->gen++;
+            slot_save(s);
+        }
+        slot_unlock(s);
+        reply(&o, true, "Pairing cancelled. Uploads stay off.");
+    } else if (strcmp(act, "enable") == 0) {
+        const cJSON *je = cJSON_GetObjectItem(in, "enabled");
+        const cJSON *jh = cJSON_GetObjectItem(in, "history");
+        const cJSON *jf = cJSON_GetObjectItem(in, "from");
+        slot_lock(s);
+        if (s->cfg.st != PS_ST_ACTIVE) {
+            reply(&o, false, "Pair this slot first.");
+        } else {
+            uint32_t from = s->cfg.from;
+            bool bad = false;
+            if (cJSON_IsString(jh) && strcmp(jh->valuestring, "new") == 0) {
+                from = 0;
+            } else if (cJSON_IsString(jh) && strcmp(jh->valuestring, "from") == 0) {
+                from = cJSON_IsString(jf) ? ps_night_num(jf->valuestring) : 0;
+                bad = from == 0;
+            }
+            if (bad) {
+                reply(&o, false, "Pick a start date.");
+            } else {
+                bool widen = from && (!s->cfg.from || from < s->cfg.from);
+                bool narrowed = from != s->cfg.from && !widen;
+                s->cfg.from = from;
+                if (cJSON_IsBool(je)) s->cfg.en = cJSON_IsTrue(je);
+                if (!s->cfg.since) s->cfg.since = now_s();
+                s->gen++;
+                bool saved = slot_save(s) == ESP_OK;
+                reply(&o, saved, saved ? (s->cfg.en ? "Uploads are on." : "Uploads are off.")
+                                       : "Could not save.");
+                /* Earlier nights were marked skipped for this slot: open them
+                 * again.  Narrowing needs nothing: it only stops future sends. */
+                if (saved && (widen || narrowed)) upload_sched_request_backend_reset(s->be_id);
+                else if (saved && s->cfg.en) upload_sched_request_pass();
+            }
+        }
+        slot_unlock(s);
+    } else if (strcmp(act, "preview") == 0) {
+        const cJSON *jf = cJSON_GetObjectItem(in, "from");
+        uint32_t from = cJSON_IsString(jf) ? ps_night_num(jf->valuestring) : 0;
+        if (!from) {
+            reply(&o, false, "Pick a start date.");
+        } else {
+            int nights, recs;
+            preview_counts(from, &nights, &recs);
+            o.extra = cJSON_CreateObject();
+            cJSON_AddNumberToObject(o.extra, "nights", nights);
+            cJSON_AddNumberToObject(o.extra, "oximetry", recs);
+            slot_lock(s);
+            bool ppg = s->have_status && s->status.accept_ppg;
+            int64_t min_end = s->have_status ? s->status.ppg_min_end : 0;
+            slot_unlock(s);
+            cJSON_AddBoolToObject(o.extra, "raw_ppg", ppg);
+            add_iso(o.extra, "raw_ppg_from", ppg ? min_end : 0);
+            reply(&o, true, "");
+        }
+    } else if (strcmp(act, "unpair") == 0) {
+        slot_lock(s);
+        nvs_job_t j = { .ns = s->ns, .cfg = &s->cfg, .erase = true };
+        esp_err_t e = uploader_nvs_run(nvs_save_job, &j);
+        memset(&s->cfg, 0, sizeof(s->cfg));
+        s->gen++;
+        s->hold_until = 0;
+        s->have_status = false;
+        s->ledger_reset = true;
+        memset(&s->counts, 0, sizeof(s->counts));
+        set_err(s, NULL);
+        slot_unlock(s);
+        upload_sched_request_backend_reset(s->be_id);
+        reply(&o, e == ESP_OK, e == ESP_OK
+              ? "Removed from this device. Also remove it in the destination's device list."
+              : "Could not erase the slot settings.");
+    } else {
+        reply(&o, false, "Unknown action.");
+    }
+    cJSON_Delete(in);
+
+    cJSON *out = o.extra ? o.extra : cJSON_CreateObject();
+    cJSON_AddBoolToObject(out, "ok", o.ok);
+    cJSON_AddStringToObject(out, "message", o.msg);
+    if (s) cJSON_AddItemToObject(out, "slot_state", slot_json(s));
+    *json_out = cJSON_PrintUnformatted(out);
+    cJSON_Delete(out);
+    return *json_out ? ESP_OK : ESP_ERR_NO_MEM;
+}

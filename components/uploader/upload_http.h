@@ -83,6 +83,9 @@ int uph_write_all(esp_tls_t *tls, const void *data, size_t len);
  * exactly what kills a long upload run mid-day otherwise. */
 int uph_read_response(esp_tls_t *tls, size_t buf_cap, size_t body_cap,
                       char **body_out, size_t *body_len, bool *peer_close);
+int uph_read_response_ra(esp_tls_t *tls, size_t buf_cap, size_t body_cap,
+                         char **body_out, size_t *body_len, bool *peer_close,
+                         int *retry_after);
 
 /* Send a simple GET/POST with optional string body; read the response.
  * bearer/accept/body/content_type may be NULL. Connection stays open
@@ -104,6 +107,17 @@ int uph_request_ex(esp_tls_t *tls, const char *host, const char *method,
                    const char *body, const char *content_type,
                    size_t buf_cap, size_t body_cap,
                    char **body_out, size_t *body_len, bool *peer_close);
+
+/* uph_request_ex() that also reports a Retry-After header in seconds
+ * (-1 when absent or given as an HTTP date). */
+int uph_request_ra(esp_tls_t *tls, const char *host, const char *method,
+                   const char *path, const char *query,
+                   const char *bearer, const char *accept,
+                   const char *extra_headers,
+                   const char *body, const char *content_type,
+                   size_t buf_cap, size_t body_cap,
+                   char **body_out, size_t *body_len, bool *peer_close,
+                   int *retry_after);
 
 /* Stream one local file to `req_path` as a multipart/form-data request with
  * the field layout both SleepHQ and Aerivue accept:
@@ -151,23 +165,20 @@ int uph_put_files_named(esp_tls_t *tls, const char *host, const char *req_path,
                         const char *extra_field, const char *extra_value,
                         char **resp_body_out, size_t resp_cap, bool *peer_close);
 
-/* Stream `local_path` in UPH_READ_CHUNK pieces to compute lowercase MD5 hex.
- * Returns true on success. */
-bool uph_file_md5_hex(const char *local_path, char hex_out[33]);
-
-/* Parse an `https://<host><path_and_query>` URL into host and path pointer. */
+/* Parse an `https://<host><path_and_query>` URL into host and path pointer.
+ * Refuses userinfo and explicit ports. */
 bool uph_parse_https_url(const char *full_url, char *host_out, size_t host_cap,
                          const char **path_out);
 
-/* Stream `local_path` via HTTP PUT over an already-open TLS connection. */
-int uph_put_raw_on_conn(esp_tls_t *tls, const char *host,
-                        const char *path_and_query, const char *local_path,
-                        const char *content_type, const char *content_md5_b64,
-                        bool keep_alive, bool *peer_close);
+/* uph_put_signed() result when the file no longer has the signed length. */
+#define UPH_PUT_CHANGED (-2)
 
-/* Stream `local_path` via HTTP PUT to a full `https://<host><path_and_query>`
- * presigned URL using its own dedicated TLS connection. `content_md5_b64` may
- * be NULL. Returns HTTP status (>=100) or -1 on transport/local error. */
-int uph_put_raw_url(const char *full_url, const char *local_path,
-                    const char *content_type, const char *content_md5_b64,
-                    int timeout_ms);
+/* Stream `local_path` via HTTP PUT over an already-open TLS connection,
+ * sending exactly the CRLF-terminated `headers` block the URL was signed
+ * with (it must carry Content-Length).  Returns the HTTP status, -1 on a
+ * transport/local error, or UPH_PUT_CHANGED when the file's size differs
+ * from the signed Content-Length.  *resp_body_out (optional) receives the
+ * response body, which S3 uses for error codes such as BadDigest. */
+int uph_put_signed(esp_tls_t *tls, const char *host, const char *path_and_query,
+                   const char *headers, const char *local_path,
+                   char **resp_body_out, size_t resp_cap, bool *peer_close);

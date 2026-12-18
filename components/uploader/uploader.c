@@ -75,7 +75,8 @@ extern const upload_backend_t smb_backend;
 extern const upload_backend_t sleephq_backend;
 extern const upload_backend_t aerivue_backend;
 extern const upload_backend_t breathingroom_backend;
-extern const upload_backend_t projects_backend;
+extern const upload_backend_t projects_a_backend;
+extern const upload_backend_t projects_b_backend;
 
 /* Injected NVS-write executor (the app's internal-stack nvs_writer). */
 static uploader_nvs_exec_fn_t s_nvs_exec = NULL;
@@ -98,7 +99,6 @@ static esp_err_t do_uploader_load_config(void *arg)
     local.shq_enabled   = true;
     local.aer_enabled   = true;
     local.br_enabled    = true;
-    local.ps_enabled    = true;
     local.ftp_enabled   = true;
     local.ftp_anonymous = true;
     local.max_days      = UPLOAD_DEFAULT_MAX_DAYS;
@@ -116,7 +116,6 @@ static esp_err_t do_uploader_load_config(void *arg)
     local.shq_enabled   = (nvs_get_u8(h, "shq_en", &u8val) == ESP_OK) ? u8val : 1;
     local.aer_enabled   = (nvs_get_u8(h, "aer_en", &u8val) == ESP_OK) ? u8val : 1;
     local.br_enabled    = (nvs_get_u8(h, "br_en", &u8val) == ESP_OK) ? u8val : 1;
-    local.ps_enabled    = (nvs_get_u8(h, "ps_en", &u8val) == ESP_OK) ? u8val : 1;
     local.ftp_enabled   = (nvs_get_u8(h, "ftp_en", &u8val) == ESP_OK) ? u8val : 1;
     local.ftp_anonymous = (nvs_get_u8(h, "ftp_anon", &u8val) == ESP_OK) ? u8val : 1;
 
@@ -147,8 +146,6 @@ static esp_err_t do_uploader_load_config(void *arg)
     nvs_get_str(h, "aer_key", local.aer_key, &len);
     len = sizeof(local.br_key);
     nvs_get_str(h, "br_key", local.br_key, &len);
-    len = sizeof(local.ps_key);
-    nvs_get_str(h, "ps_key", local.ps_key, &len);
     len = sizeof(local.ftp_user);
     nvs_get_str(h, "ftp_user", local.ftp_user, &len);
     len = sizeof(local.ftp_pass);
@@ -169,7 +166,6 @@ esp_err_t uploader_load_config(uploader_config_t *cfg)
     cfg->shq_enabled   = true;
     cfg->aer_enabled   = true;
     cfg->br_enabled    = true;
-    cfg->ps_enabled    = true;
     cfg->ftp_enabled   = true;
     cfg->ftp_anonymous = true;
     cfg->max_days      = UPLOAD_DEFAULT_MAX_DAYS;
@@ -230,6 +226,11 @@ void uploader_set_nvs_executor(uploader_nvs_exec_fn_t exec)
     s_nvs_exec = exec;
 }
 
+esp_err_t uploader_nvs_run(uploader_nvs_task_fn_t fn, void *arg)
+{
+    return s_nvs_exec ? s_nvs_exec(fn, arg) : fn(arg);
+}
+
 /* NVS-write portion — runs on the injected executor's task (internal stack)
  * when one is set, so it is safe even when uploader_save_config() is called
  * from the PSRAM-stacked httpd worker. */
@@ -245,7 +246,6 @@ static esp_err_t do_uploader_save_config(void *arg)
     nvs_set_u8(h, "shq_en", local.shq_enabled ? 1 : 0);
     nvs_set_u8(h, "aer_en", local.aer_enabled ? 1 : 0);
     nvs_set_u8(h, "br_en", local.br_enabled ? 1 : 0);
-    nvs_set_u8(h, "ps_en", local.ps_enabled ? 1 : 0);
     nvs_set_u8(h, "ftp_en", local.ftp_enabled ? 1 : 0);
     nvs_set_u8(h, "ftp_anon", local.ftp_anonymous ? 1 : 0);
     nvs_set_i32(h, "max_days", local.max_days);
@@ -258,7 +258,9 @@ static esp_err_t do_uploader_save_config(void *arg)
     nvs_set_str(h, "shq_secret", local.shq_client_secret);
     nvs_set_str(h, "aer_key", local.aer_key);
     nvs_set_str(h, "br_key", local.br_key);
-    nvs_set_str(h, "ps_key", local.ps_key);
+    /* The old single-slot setup key is gone; do not leave it behind. */
+    nvs_erase_key(h, "ps_key");
+    nvs_erase_key(h, "ps_en");
     nvs_set_str(h, "ftp_user", local.ftp_user);
     nvs_set_str(h, "ftp_pass", local.ftp_pass);
     nvs_commit(h);
@@ -305,11 +307,6 @@ bool uploader_is_breathingroom_configured(void)
     return s_config.br_enabled && s_config.br_key[0] != '\0';
 }
 
-bool uploader_is_projects_configured(void)
-{
-    return s_config.ps_enabled && s_config.ps_key[0] != '\0';
-}
-
 bool uploader_is_smb_enabled(void)
 {
     return s_config.smb_enabled;
@@ -328,11 +325,6 @@ bool uploader_is_aerivue_enabled(void)
 bool uploader_is_breathingroom_enabled(void)
 {
     return s_config.br_enabled;
-}
-
-bool uploader_is_projects_enabled(void)
-{
-    return s_config.ps_enabled;
 }
 
 bool uploader_is_ftp_enabled(void)
@@ -396,13 +388,6 @@ esp_err_t uploader_get_config_json(char **out_json)
     cJSON_AddBoolToObject(br, "configured",
                           cfg.br_enabled && cfg.br_key[0]);
     cJSON_AddItemToObject(root, "breathingroom", br);
-
-    cJSON *ps = cJSON_CreateObject();
-    cJSON_AddBoolToObject(ps, "enabled", cfg.ps_enabled);
-    cJSON_AddStringToObject(ps, "key", cfg.ps_key[0] ? "***" : "");
-    cJSON_AddBoolToObject(ps, "configured",
-                          cfg.ps_enabled && cfg.ps_key[0]);
-    cJSON_AddItemToObject(root, "projects", ps);
 
     cJSON_AddNumberToObject(root, "max_days", max_days);
     cJSON_AddNumberToObject(root, "max_days_cap", UPLOAD_MAX_DAYS_CAP);
@@ -490,16 +475,6 @@ esp_err_t uploader_save_config_json(const char *json_str)
         }
     }
 
-    cJSON *ps = cJSON_GetObjectItem(root, "projects");
-    if (ps) {
-        cJSON *v;
-        if ((v = cJSON_GetObjectItem(ps, "enabled")) && cJSON_IsBool(v))
-            cfg.ps_enabled = cJSON_IsTrue(v);
-        if ((v = cJSON_GetObjectItem(ps, "key")) && cJSON_IsString(v)) {
-            if (strcmp(v->valuestring, "***") != 0)
-                strlcpy(cfg.ps_key, v->valuestring, sizeof(cfg.ps_key));
-        }
-    }
 
     cJSON *md = cJSON_GetObjectItem(root, "max_days");
     if (md && cJSON_IsNumber(md)) {
@@ -619,7 +594,8 @@ esp_err_t uploader_init(void)
     uploader_register_backend(&sleephq_backend);
     uploader_register_backend(&aerivue_backend);
     uploader_register_backend(&breathingroom_backend);
-    uploader_register_backend(&projects_backend);
+    uploader_register_backend(&projects_a_backend);
+    uploader_register_backend(&projects_b_backend);
     for (int i = 0; i < s_n_backends; i++) {
         upload_index_backend_slot(s_backends[i]->id);
     }

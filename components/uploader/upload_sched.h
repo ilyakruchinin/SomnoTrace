@@ -76,6 +76,10 @@ void upload_sched_notify_invalidate(uint32_t day);
 /* Trigger 3: rescan now, or clear all state and re-upload from scratch. */
 void upload_sched_request_scan(void);
 void upload_sched_request_reset(void);
+/* Put one backend's units back to pending and run a pass (scheduler task). */
+void upload_sched_request_backend_reset(const char *backend_id);
+/* Run an upload pass soon. */
+void upload_sched_request_pass(void);
 
 /* Optional hook: return true while the SD card is busy with something that
  * should take priority (a live therapy recording).  Periodic scans are

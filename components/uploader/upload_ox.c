@@ -789,6 +789,31 @@ int upload_ox_reconcile(upload_ox_ref_t *out, int max_out, int max_days)
     return kept;
 }
 
+void upload_ox_reset_backend(int backend_slot)
+{
+    if (backend_slot < 0 || backend_slot >= OX_MAX_BACKENDS_LOCAL ||
+        !ox_lock_init()) return;
+    ox_lock();
+    for (ox_state_t *u = s_states; u; u = u->next) {
+        memset(&u->backend[backend_slot], 0, sizeof(u->backend[backend_slot]));
+        u->remote[backend_slot][0] = '\0';
+        u->dirty = true;
+    }
+    save_all_locked();
+    ox_unlock();
+}
+
+int upload_ox_count_from(uint32_t night)
+{
+    if (!ox_lock_init()) return 0;
+    int n = 0;
+    ox_lock();
+    for (ox_state_t *u = s_states; u; u = u->next)
+        if (u->in_window && (uint32_t)strtoul(u->day, NULL, 10) >= night) n++;
+    ox_unlock();
+    return n;
+}
+
 int upload_ox_status(const upload_ox_ref_t *ref, int backend_slot)
 {
     if (!ref || backend_slot < 0 || backend_slot >= OX_MAX_BACKENDS_LOCAL ||
