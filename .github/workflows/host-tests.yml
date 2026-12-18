@@ -56,6 +56,9 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends libcjson-dev libmbedtls-dev zlib1g-dev
 
+      - name: Naming audit
+        run: bash scripts/check_naming.sh
+
       - name: Run host tests
         # The runner's default shell is `bash -e` without pipefail, so the
         # script's exit status would be lost behind tee.  Both the status and
