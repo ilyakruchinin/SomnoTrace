@@ -3,69 +3,120 @@
 - **Status:** Implemented
 - **Author(s):** Ilya Kruchinin (@ilyakruchinin)
 - **Created:** 2026-12-08
-- **Last updated:** 2026-12-08
+- **Last updated:** 2026-12-19
 - **Related specs:** `0004-upload-smb.md`, `0005-upload-sleephq.md`, `0017-live-ppg-recording-and-format.md`
 
 ## 1. Summary
 
-The Project S uploader backend streams SNTv4 CPAP, 1 Hz oximetry (`ox.vitals`), and 150 Hz live-PPG (`ppg.raw` + optional `imu.acc`) session units to cloud storage using presigned S3 PUT URLs. All uploaded files follow a uniform collision-free `<id>_<kind>.<ext>` naming convention so multiple CPAP and oximetry/PPG sessions within the same sleep day never overwrite one another and require zero server-side file renaming or merging.
+Project S is an upload backend with **two independent slots** (`projects_a`, `projects_b`). Each slot is
+paired to one destination by typing its base domain and a short confirmation code, then uploads SNTv4 CPAP,
+1 Hz oximetry (`ox.vitals`) and, where the destination accepts it, 150 Hz raw PPG (`ppg.raw` + optional
+`imu.acc`) as **units** over the destination's upload v2 protocol: presigned PUTs with SHA-256 checksums,
+then a seal, then receipts. The firmware names no service, ships no default destination and has no
+discovery (`scripts/check_naming.sh`).
 
 ## 2. Motivation / goals
 
-- Allow multiple CPAP sessions and multiple oximetry/PPG recordings (for example, toilet-break restarts or split sleep blocks) on the same noon-to-noon sleep day to coexist cleanly in cloud storage.
-- Eliminate server-side file renaming or concatenation so AWS Lambda compute stays minimal.
-- Keep SomnoTrace's on-SD directory layout (`streams/`, `oximetry/recordings/<id>/generations/<gen>/data/vitals.snt`, and `raw_ppg_<id>.snt`) 100% unchanged so existing and new recordings continue to work identically in the local SomnoTrace UI.
+- Send recordings to a destination of the owner's choice (for example a test and a production
+  environment) without a credential ever passing through a person, a browser or a QR code.
+- Keep each destination's progress, permissions and credentials independent.
+- Keep SomnoTrace's on-SD layout (`streams/`, `oximetry/recordings/<id>/generations/<gen>/data/vitals.snt`,
+  `raw_ppg_<id>.snt`) unchanged.
 
 ## 3. Non-goals
 
-- Altering SomnoTrace's on-SD filenames or migrating legacy local SD-card files.
-- Uploading legacy non-SNTv4 (SNT2/SNT3/raw `.ppg.gz`) files to Project S.
+- Migrating the old single-slot setup (`ps_key`/`ps_en` NVS keys). They are erased on the next uploader
+  settings save; the slot is paired again.
+- Uploading non-SNTv4 (SNT2/SNT3/raw `.ppg.gz`) files.
+- A device-side revoke route: unpairing clears the slot on the device only.
 
 ## 4. Behaviour
 
-### 4.1 Standardized Upload Filenames
+### 4.1 Domain and pairing
 
-On upload to Project S, SomnoTrace maps local SD-card files to standardized object names (keeping `<session_id>` and `<recording_id>` verbatim):
+1. The owner opens a slot in the portal and types a base domain. The field is empty and has no example
+   service domain. `ps_domain_canon()` accepts lowercase DNS names only (labels of letters, digits and
+   hyphens, at least two labels, total ≤ 200 characters); schemes, ports, paths, trailing dots, IP addresses
+   and non-ASCII names are rejected. The device derives `https://upload.<base>` and shows it for
+   confirmation. Nothing is sent before **Confirm**.
+2. On **Confirm** the device makes a 32-byte random bearer `sc_dev_<base64url>`, stores it in the slot's
+   NVS namespace as pending and shows the pairing request `psr1.<base64url(SHA-256(bearer))>.<base>`.
+3. The owner registers the request in the destination's own app and receives an 8-symbol code
+   (`XXXX-XXXX`, 10 minutes).
+4. The owner types the code; the device calls `POST /v2/device/activate` with
+   `{code, replaces, fw, slot_hint}`. `replaces` is the old installation ID only when the domain is unchanged.
+5. On success the device stores `installation_id` and `destination_id`. Uploads stay **off** until the owner
+   saves the slot with "Upload to this destination" on. Cancelled, expired and failed pairings leave uploads off.
 
-| Modality / Unit Type | Local SD Path | Uploaded Project S Filename | Notes |
-|---|---|---|---|
-| CPAP (`cpap`) | `streams/<YYYYMMDD>/<session_id>_overview.snt` | `<session_id>_overview.snt` | SNTv4 `cpap.flow_mm`, `cpap.pld`, `EVENT_BLOCK` |
-| CPAP (`cpap`) | `streams/<YYYYMMDD>/<session_id>_flow.snt` | `<session_id>_flow.snt` | SNTv4 25 Hz `cpap.flow` |
-| CPAP (`cpap`) | `streams/<YYYYMMDD>/<session_id>_session.json` | `<session_id>_session.json` | Session metadata |
-| Oximetry / PPG (`ox`, `ppg`) | `oximetry/recordings/<recording_id>/generations/<gen>/data/vitals.snt` | `<recording_id>_vitals.snt` | SNTv4 `ox.vitals`; avoids `vitals.snt` collisions across sessions |
-| Live PPG (`ppg`, optional) | `<sd_ppg_path>` (`raw_ppg_<recording_id>.snt`) | `<recording_id>_raw_ppg.snt` | SNTv4 `ppg.raw` + optional `imu.acc` (backend ML only) |
+Re-pairing to the same `destination_id` keeps the slot's salt, ledger, history choice and enable flag. A
+different `destination_id` resets only that slot's ledger and history (new recordings only).
 
-### 4.2 Unit Identifiers & Atomicity
+### 4.2 Units
 
-- **CPAP (`unit_type = "cpap"`):** `unit_id = <session_id>`. Only finalized sessions (`state != "active"`) with a valid SNTv4 `_overview.snt` are uploaded in `ps_day_end`.
-- **Oximetry (`unit_type = "ox"`):** `unit_id = <recording_id>`. Uploads `[<recording_id>_vitals.snt]`.
-- **Oximetry + Raw PPG (`unit_type = "ppg"`):** `unit_id = <recording_id>_raw_ppg`. Uploads `[<recording_id>_vitals.snt, <recording_id>_raw_ppg.snt]` atomically in a single upload batch.
-- **Canonical flash-vs-Live-PPG dedup:** Because the O2 Ring's onboard flash opens ~8–11 s later under a different `recording_id`, `oximetry_canonical.c` skips flash conversion when existing `live_ppg` recordings cover `>= 80%` of its window (or leave `< 30 s` uncovered), while still converting/uploading flash recordings that extend past an early mid-night BLE disconnect.
-- Legacy non-SNTv4 recordings fail `is_snt4_file()` and return `UPLOAD_SKIPPED` so the scheduler records `UG_SKIPPED` (`"skipped"`) instead of falsely counting them as uploaded (`UG_OK`). The UI displays skipped legacy days separately (`(N legacy skipped)`), and any subsequent `EV_EXPORT` / EDF import re-opens `UG_SKIPPED` groups on that day.
+| Unit `kind` | Files (slot → local SD path) |
+|---|---|
+| `cpap` | `overview` → `streams/<YYYYMMDD>/<session_id>_overview.snt`; `flow` → `..._flow.snt` |
+| `ox` | `vitals` → `oximetry/recordings/<recording_id>/generations/<gen>/data/vitals.snt` |
+| `ox` with raw PPG | `vitals` as above + `raw_ppg` → `raw_ppg_<recording_id>.snt`, only when the destination's status says `accept.ppg` and the recording ended after `ppg_min_end` |
 
-### 4.3 Protocol Flow & Client Telemetry Headers
+- `unit_id` = base32(HMAC-SHA256(slot `unit_salt`, `"<path>|<start>"`))[:26]: opaque, stable across retries,
+  no serial or file name. `revision` increases when a unit's content changes after an accepted upload (for
+  example raw PPG accepted later).
+- Only finalized CPAP sessions with a valid SNTv4 overview are sent. Non-SNTv4 recordings are recorded as
+  skipped.
+- Canonical flash-vs-Live-PPG dedup: `oximetry_canonical.c` skips ring-flash conversion when `live_ppg`
+  recordings cover ≥ 80% of its window (or leave < 30 s uncovered).
 
-1. `GET /api/v1/me` (connection test), `POST /api/v1/uploads/init`, and `POST /api/v1/uploads/{batch_id}/complete` include:
-   - `User-Agent: SomnoTrace/<fw_version> (ESP32-S3; id=st_<12hex>)`
-   - `X-SomnoTrace-Client: fw=<fw_version>;id=st_<12hex>;snt=4;st=c<done>/<tot>/<skip>,o<done>/<tot>/<skip>,p<pend>`
-   where `st_<12hex>` is the truncated SHA-256 of `"somnotrace-device:" || wifi_sta_mac` (GDPR-safe irreversible device hash; raw MAC never leaves the device).
-2. `POST /api/v1/uploads/init` submits `{ unit_type, session_date, unit_id, files: [{ name, size, md5 }], device_meta? }` and receives presigned S3 PUT URLs + `batch_id`.
-3. Firmware streams each file directly from SD to S3 over persistent TLS (`Connection: keep-alive`).
-4. `POST /api/v1/uploads/{batch_id}/complete` verifies S3 object presence/sizes and triggers cloud packing & debounced ML analysis.
+### 4.3 Protocol
+
+All requests go to `https://upload.<base>` with TLS certificate and hostname verification, no redirects,
+`Authorization: Bearer <bearer>`, `User-Agent: SomnoTrace/<fw>` and, once active, `X-Installation:
+<installation_id>`. No MAC-derived identifier is sent.
+
+1. `GET /v2/device/status`: state, `accept` rules, `ppg_min_end` and per-role size limits.
+2. `POST /v2/uploads` `{idempotency_key, unit: {kind, unit_id, revision, night, start, end, time_source,
+   time_corrected}, files: [{slot, size, sha256}]}` → presigned PUTs. Each PUT sends exactly the signed headers (`Content-Type`,
+   `Content-Length`, `x-amz-checksum-sha256`, `If-None-Match`). A file whose size changed aborts the unit
+   without a seal; it is re-hashed on the next pass. Expired URLs are re-minted with `POST
+   /v2/uploads/{batch_id}/urls`.
+3. `POST /v2/uploads/{batch_id}/seal` → `receipt_id`; `GET /v2/receipts/{receipt_id}` is polled at the start
+   of a pass (up to 24) and from "Check now"; after 7 days a receipt is marked stale.
+4. Dispositions: at most 3 attempts per unit in a pass, only while the wait is ≤ 120 s; a longer
+   `Retry-After` ends the pass and holds the slot. A 403 pause holds the slot for at least 6 h. A 401 or a
+   non-active status stops the slot ("Pair again"). Rejected, invalid, too-large and revision-conflict units
+   are recorded as skipped and not retried until their files change.
+
+Passes run one slot at a time; a failure in one slot never changes the other.
+
+### 4.4 Time source
+
+Oximetry times from the ring's own header are sent as `ntp` (SomnoTrace sets the ring clock when pairing);
+times recovered from file names as `rtc`. CPAP sessions are `ntp` when `_session.json` has a usable drift
+estimate, otherwise `rtc`.
 
 ## 5. Acceptance criteria
 
-- [x] Multiple CPAP sessions on one sleep day upload with distinct `<session_id>_*.snt` keys.
-- [x] Multiple oximetry/PPG recordings on one sleep day upload as `<recording_id>_vitals.snt` and `<recording_id>_raw_ppg.snt` with zero S3 overwrites.
-- [x] On-SD files remain `data/vitals.snt` and `raw_ppg_<id>.snt` for full backwards compatibility with SomnoTrace's local viewer and EDF export.
-- [x] Truncated/oversized `<recording_id>` upload names are rejected before issuing API calls (`UPLOAD_ERR_UNIT_REJECTED`).
+- [x] Two slots, each with its own domain, credential, installation ID, destination ID, salt, ledger,
+      history choice, cooldowns and TLS state (`scripts/projects_core_test.c`, `scripts/projects_proto_test.c`).
+- [x] Domain canonicalisation and the 200-character maximum are tested on the host.
+- [x] Cancelled, expired and failed pairings leave uploads off.
+- [x] Interruption after init, mid-PUT, after PUT before seal, after seal before the response and while a
+      receipt is pending resumes without duplicates (host protocol tests).
+- [x] No service name or preset destination in tracked files or the built binary (`scripts/check_naming.sh`).
 
 ## 6. Security / privacy considerations
 
-- Authenticated with write-only Project S bearer tokens decoded from the setup key (`ps1_...`).
-- Transport uses TLS (`esp_tls`); S3 uploads use short-lived presigned PUT URLs bound to exact `Content-Length` and optional `Content-MD5`.
+- The bearer is generated on the device and stored only in the slot's NVS namespace (encrypted when NVS
+  encryption is enabled in the build). It never appears in the SD-card ledger, a portal response, logs or
+  exported settings; the portal shows only the slot's state.
+- A newly typed domain never receives an existing credential, recording or identifier; its first request
+  is activation with a new credential.
+- Codes, pairing requests, bearers and digests are not logged.
+- Uploads use short-lived presigned PUT URLs bound to the exact size and SHA-256 checksum.
 
 ## 7. Changelog
+
+- 2026-12-19: Rewritten for upload v2: two slots, domain field, pairing codes, SHA-256 checksums, seal and receipts. The `ps1_` setup key and the `/api/v1/uploads` protocol are removed.
 
 - 2026-12-09: Documented canonical `live_ppg` vs. ring flash (`>= 80%` / `< 30 s`) duplicate suppression to avoid uploading ~8–11 s offset duplicate `*_vitals.snt` sessions.
 - 2026-12-08: Documented standardized `<recording_id>_vitals.snt` and `<recording_id>_raw_ppg.snt` upload filenames while keeping SD-card paths unchanged.
