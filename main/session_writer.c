@@ -78,6 +78,7 @@
 #include "snt4_reader.h"
 #include "snt4_gzip.h"
 #include "as11_events.h"
+#include "event_json.h"
 #include "somno_ml.h"
 
 #include <stdio.h>
@@ -1084,6 +1085,19 @@ static void write_manifest(session_writer_t *s, const char *state)
 
 static int64_t parse_iso8601_utc_ms(const char *iso_str);
 
+/* One cpap.events line; integer t_us/dur_us (see event_json.h). Owns `data`. */
+static void write_event_line(session_writer_t *s, int64_t t_us, int64_t dur_us,
+                             const char *type, cJSON *data)
+{
+    size_t len = 0;
+    char *buf = event_json_line(t_us, dur_us, type, "resmed_as11", data, &len);
+    if (buf) {
+        if (snt4_writer_write_events(s->w_overview, 4u, buf, len) != 0)
+            io_fail(s, "event write");
+        free(buf);
+    }
+}
+
 static void storage_write_event(session_writer_t *s, const char *raw_json)
 {
     if (!s || !s->w_overview || !raw_json) return;
@@ -1124,59 +1138,15 @@ static void storage_write_event(session_writer_t *s, const char *raw_json)
             int64_t t_us = t_ms * 1000LL;
             if (dur_us > 0 && strstr(ev_name, "End")) t_us -= dur_us;
 
-            cJSON *out = cJSON_CreateObject();
             cJSON *data = cJSON_Duplicate(ev, true);
-            if (out && data) {
+            if (data) {
                 if (data_id[0]) cJSON_AddStringToObject(data, "dataId", data_id);
-                cJSON_AddNumberToObject(out, "t_us", (double)t_us);
-                cJSON_AddNumberToObject(out, "dur_us", (double)dur_us);
-                cJSON_AddStringToObject(out, "type", ev_name);
-                cJSON_AddStringToObject(out, "source", "resmed_as11");
-                cJSON_AddItemToObject(out, "data", data);
-                char *line = cJSON_PrintUnformatted(out);
-                if (line) {
-                    size_t ll = strlen(line);
-                    char *buf = malloc(ll + 2u);
-                    if (buf) {
-                        memcpy(buf, line, ll);
-                        buf[ll] = '\n';
-                        if (snt4_writer_write_events(s->w_overview, 4u, buf, ll + 1u) != 0)
-                            io_fail(s, "event write");
-                        free(buf);
-                    }
-                    cJSON_free(line);
-                }
-            } else {
-                cJSON_Delete(data);
+                write_event_line(s, t_us, dur_us, ev_name, data);
             }
-            cJSON_Delete(out);
         }
     } else {
-        cJSON *out = cJSON_CreateObject();
         cJSON *data = cJSON_Duplicate(msg, true);
-        if (out && data) {
-            cJSON_AddNumberToObject(out, "t_us", (double)(s->start_epoch_ms * 1000LL));
-            cJSON_AddNumberToObject(out, "dur_us", 0);
-            cJSON_AddStringToObject(out, "type", data_id);
-            cJSON_AddStringToObject(out, "source", "resmed_as11");
-            cJSON_AddItemToObject(out, "data", data);
-            char *line = cJSON_PrintUnformatted(out);
-            if (line) {
-                size_t ll = strlen(line);
-                char *buf = malloc(ll + 2u);
-                if (buf) {
-                    memcpy(buf, line, ll);
-                    buf[ll] = '\n';
-                    if (snt4_writer_write_events(s->w_overview, 4u, buf, ll + 1u) != 0)
-                        io_fail(s, "event write");
-                    free(buf);
-                }
-                cJSON_free(line);
-            }
-        } else {
-            cJSON_Delete(data);
-        }
-        cJSON_Delete(out);
+        if (data) write_event_line(s, s->start_epoch_ms * 1000LL, 0, data_id, data);
     }
     cJSON_Delete(msg);
 }

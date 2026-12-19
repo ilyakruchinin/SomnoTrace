@@ -181,6 +181,13 @@ else
     CJ_INC=""; CJ_SRC=""; CJ_LIB=""
 fi
 
+# cpap.events JSONL lines: integer t_us/dur_us whatever their size.
+if [ -n "$CJ_INC" ]; then
+    run_test event_json_test $CJ_INC -I"$MAIN_DIR" scripts/event_json_test.c "$MAIN_DIR/event_json.c" $CJ_SRC $CJ_LIB
+else
+    skip_test event_json_test "no cJSON"
+fi
+
 # Upload v2 protocol driver against an in-memory fake server and S3 emulator.
 if [ -n "$CJ_INC" ]; then
     run_test projects_proto_test $CJ_INC -I"$UPLOADER_DIR" scripts/projects_proto_test.c \
