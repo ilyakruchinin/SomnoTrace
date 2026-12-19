@@ -33,6 +33,16 @@ extern "C" {
  *   edf_generate_str_edf(...)
  */
 
+/* The settings STR.edf would record for one session's day, through the same
+ * scoped resolver and gates, as EDF digital values (`values` holds
+ * STR_DATA_COUNT; -1 where absent).  `serial` and `family` are the session's
+ * own verified machine identity.  *have is false when no trustworthy
+ * settings exist for the day (unknown identity, resolver unknown, blocked or
+ * conflicting records); an error is returned only for I/O or memory faults. */
+esp_err_t edf_summary_day_settings(const char *day, const char *session_id,
+                                   const char *serial, int family,
+                                   int16_t *values, bool *have);
+
 #ifdef __cplusplus
 }
 #endif

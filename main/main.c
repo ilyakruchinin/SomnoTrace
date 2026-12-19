@@ -45,6 +45,7 @@
 #include "ftp.h"
 #include "time_sync.h"
 #include "uploader.h"
+#include "upload_facts_sd.h"
 #include "log_stream.h"
 #include "device_settings.h"
 #include "bsp_audio.h"
@@ -480,6 +481,7 @@ void app_main(void)
                     ESP_LOGI(TAG, "FTP server disabled in config");
                 }
             }
+            upload_facts_register();
             uploader_init();
             uploader_set_progress_notify_fn(log_stream_request_upload_push);
             uploader_set_tz_name_fn(time_sync_get_tz_name);
@@ -574,7 +576,8 @@ void app_main(void)
                             ftp_server_start();
                         }
                     }
-                    uploader_init();
+                    upload_facts_register();
+            uploader_init();
                     uploader_set_progress_notify_fn(log_stream_request_upload_push);
                     post_connect_init_done = true;
 

@@ -153,6 +153,59 @@ static bool manifest_bridge_unverified(const cJSON *manifest, const char *serial
     return true;
 }
 
+static const char *json_str(const cJSON *o, const char *key)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
+    return cJSON_IsString(v) && v->valuestring && v->valuestring[0] ? v->valuestring : NULL;
+}
+
+void settings_provenance_session_identity(const char *day, const char *session,
+                                          char *serial, size_t serial_cap, int *family,
+                                          char *product, size_t product_cap)
+{
+    serial[0] = '\0';
+    product[0] = '\0';
+    *family = SETTINGS_FAMILY_UNKNOWN;
+    if (!day || strlen(day) != 8 || !session || !session[0] || strchr(session, '/')) return;
+    char path[420];
+    snprintf(path, sizeof(path), "%s/%s/%s_session.json", SD_STREAMS_DIR, day, session);
+    cJSON *manifest = read_manifest(path);
+    snprintf(path, sizeof(path), "%s/%s/%s_ident.json", SD_STREAMS_DIR, day, session);
+    cJSON *ident = read_manifest(path);
+    snprintf(path, sizeof(path), "%s/%s/%s.live.settings.json", SD_STREAMS_DIR, day, session);
+    cJSON *live = read_manifest(path);
+
+    const char *sn = NULL;
+    int fam = SETTINGS_FAMILY_UNKNOWN;
+    if (cJSON_GetObjectItemCaseSensitive(manifest, "import_source")) {
+        const char *f = json_str(manifest, "source_device_family");
+        if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(manifest, "source_identity_verified")) && f) {
+            fam = !strcmp(f, "AS10") ? SETTINGS_FAMILY_AS10
+                : !strcmp(f, "AS11") ? SETTINGS_FAMILY_AS11 : SETTINGS_FAMILY_UNKNOWN;
+            sn = json_str(manifest, "source_serial");
+        }
+    } else if (manifest && settings_provenance_is(ident, SETTINGS_SOURCE_LIVE_IDENT, day, session)) {
+        fam = settings_provenance_family(ident);
+        sn = json_str(ident, "SerialNumber");
+    }
+    /* Every record of the session that names a machine must name this one. */
+    const char *ident_sn = json_str(ident, "SerialNumber");
+    const char *live_sn = settings_provenance_serial(live);
+    bool agree = sn && fam != SETTINGS_FAMILY_UNKNOWN &&
+                 (!ident_sn || !strcmp(ident_sn, sn)) && (!live_sn || !strcmp(live_sn, sn)) &&
+                 (!ident || settings_provenance_family(ident) == SETTINGS_FAMILY_UNKNOWN ||
+                  settings_provenance_family(ident) == fam);
+    if (agree && strlen(sn) < serial_cap) {
+        memcpy(serial, sn, strlen(sn) + 1);
+        *family = fam;
+        const char *pn = json_str(ident, "ProductName");
+        if (pn && strlen(pn) < product_cap) memcpy(product, pn, strlen(pn) + 1);
+    }
+    cJSON_Delete(live);
+    cJSON_Delete(ident);
+    cJSON_Delete(manifest);
+}
+
 bool settings_provenance_session_is_bridge_unverified(const char *day, const char *session,
                                                       const char *serial, int family)
 {

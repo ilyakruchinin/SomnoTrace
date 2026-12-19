@@ -154,6 +154,15 @@ bool settings_provenance_session_is_bridge_unverified(const char *day, const cha
 bool settings_provenance_session_matches(const char *day, const char *session,
                                         const char *serial, int family);
 
+/* One session's own machine identity: the serial and platform family proven
+ * by its live identification (<session>_ident.json with live_ident
+ * provenance) or by its verified import manifest, and the product name from
+ * its identification when present.  serial[0] == '\0' when the identity is
+ * unknown or the session's records disagree.  Never logs the serial. */
+void settings_provenance_session_identity(const char *day, const char *session,
+                                          char *serial, size_t serial_cap, int *family,
+                                          char *product, size_t product_cap);
+
 /* Export must distinguish unavailable evidence from an actual conflict. */
 esp_err_t settings_provenance_session_checked(const char *day, const char *session,
                                               const char *serial, int family,

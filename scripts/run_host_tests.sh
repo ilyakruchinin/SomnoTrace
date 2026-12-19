@@ -189,6 +189,14 @@ if [ -n "$CJ_INC" ]; then
 else
     skip_test projects_proto_test "no cJSON"
 fi
+# Machine codes against spec/test-vectors/hw-v1.json, settings/1 and families.
+if [ -n "$CJ_INC" ]; then
+    run_test upload_facts_test $CJ_INC -I"$UPLOADER_DIR" -I"$MAIN_DIR" scripts/upload_facts_test.c \
+        "$MAIN_DIR/upload_facts.c" "$UPLOADER_DIR/projects_core.c" \
+        scripts/test_include/ps_crypto_host.c $CJ_SRC $CJ_LIB
+else
+    skip_test upload_facts_test "no cJSON"
+fi
 
 # SomnoBridge wire helpers: frame header, v2 block codecs, IMPORT path mapping.
 # Links the system zlib (raw inflate, same wire format): apt install zlib1g-dev.

@@ -73,6 +73,7 @@ static const char *TAG = "upload_ps";
 #define PS_MAX_SESSIONS_DAY 16
 #define PS_CLOCK_MIN        1735689600LL   /* 2025-01-01: TLS needs a real clock */
 #define PS_PATH_MAX         320
+#define PS_SETTINGS_DIR     UPLOAD_STATE_DIR "/ps_settings"
 
 /* ── Slot state ──────────────────────────────────────────────────────── */
 
@@ -90,6 +91,8 @@ typedef struct {
     int64_t  since;                      /* history: recordings from here   */
     uint32_t from;                       /* history: or nights >= YYYYMMDD  */
     char     exp[24];                    /* credential expiry (display)     */
+    uint8_t  hwk[PS_HW_KEY_LEN];         /* §11.7 key for coded machine IDs */
+    uint8_t  hwv;                        /* its version; 0 = none           */
 } ps_saved_t;
 
 typedef struct {
@@ -131,6 +134,18 @@ static ps_inst_t s_slots[2] = {
 };
 static portMUX_TYPE s_init_mux = portMUX_INITIALIZER_UNLOCKED;
 
+static projects_cpap_facts_fn_t  s_cpap_facts;
+static projects_ring_family_fn_t s_ring_family;
+static projects_machines_fn_t    s_machines;
+
+void projects_set_facts_fns(projects_cpap_facts_fn_t cpap, projects_ring_family_fn_t ring,
+                            projects_machines_fn_t machines)
+{
+    s_cpap_facts = cpap;
+    s_ring_family = ring;
+    s_machines = machines;
+}
+
 static int64_t now_s(void) { return (int64_t)time(NULL); }
 static bool clock_ok(void) { return now_s() >= PS_CLOCK_MIN; }
 
@@ -170,6 +185,12 @@ static esp_err_t nvs_load_job(void *arg)
     c.has_salt = nvs_get_blob(h, "salt", c.salt, &n) == ESP_OK && n == sizeof(c.salt);
     nvs_get_i64(h, "since", &c.since);
     nvs_get_u32(h, "from", &c.from);
+    n = sizeof(c.hwk);
+    if (nvs_get_blob(h, "hwk", c.hwk, &n) != ESP_OK || n != sizeof(c.hwk) ||
+        nvs_get_u8(h, "hwv", &c.hwv) != ESP_OK) {
+        memset(c.hwk, 0, sizeof(c.hwk));
+        c.hwv = 0;
+    }
     nvs_close(h);
     if (c.st > PS_ST_STOPPED) c.st = PS_ST_NONE;
     *j->cfg = c;
@@ -197,6 +218,13 @@ static esp_err_t nvs_save_job(void *arg)
         if (e == ESP_OK && c->has_salt) e = nvs_set_blob(h, "salt", c->salt, sizeof(c->salt));
         if (e == ESP_OK) e = nvs_set_i64(h, "since", c->since);
         if (e == ESP_OK) e = nvs_set_u32(h, "from", c->from);
+        if (e == ESP_OK && c->hwv) {
+            e = nvs_set_blob(h, "hwk", c->hwk, sizeof(c->hwk));
+            if (e == ESP_OK) e = nvs_set_u8(h, "hwv", c->hwv);
+        } else if (e == ESP_OK) {
+            nvs_erase_key(h, "hwk");
+            nvs_erase_key(h, "hwv");
+        }
     }
     if (e == ESP_OK) e = nvs_commit(h);
     nvs_close(h);
@@ -210,6 +238,19 @@ static esp_err_t slot_save(ps_inst_t *s)
     esp_err_t e = uploader_nvs_run(nvs_save_job, &j);
     if (e != ESP_OK) ESP_LOGE(TAG, "slot %c: saving settings failed (%d)", s->letter, e);
     return e;
+}
+
+/* Caller holds s->mu.  Keeps the machine-ID key a status or activation
+ * answer carries; a different version replaces the stored one (§11.7).
+ * True when the stored key changed. */
+static bool adopt_hw_key(ps_inst_t *s, const ps_status_t *st)
+{
+    if (st->hw_key_v < 1) return false;
+    if (s->cfg.hwv == st->hw_key_v && memcmp(s->cfg.hwk, st->hw_key, sizeof(s->cfg.hwk)) == 0)
+        return false;
+    memcpy(s->cfg.hwk, st->hw_key, sizeof(s->cfg.hwk));
+    s->cfg.hwv = (uint8_t)st->hw_key_v;
+    return true;
 }
 
 static void slot_lock(ps_inst_t *s)
@@ -483,6 +524,68 @@ static uint64_t fingerprint(const ps_unit_t *u)
         for (size_t k = 0; k < sizeof(v); k++) h = (h ^ b[k]) * 1099511628211ULL;
     }
     return h;
+}
+
+/* settings/1 for one session (§9.10), kept on the card so the ledger's
+ * change detector and the digests see it like any other slot file.  Written
+ * only when its content changes; removed when the session has none. */
+static bool settings_file(const char *day, const char *sid, const ps_settings_t *st,
+                          char *path, size_t cap)
+{
+    char json[512];
+    size_t n = st ? ps_settings_json(st, json, sizeof(json)) : 0;
+    snprintf(path, cap, "%s/%s_%s.json", PS_SETTINGS_DIR, day, sid);
+    if (n == 0) {
+        unlink(path);
+        return false;
+    }
+    char *old = read_small(path, sizeof(json));
+    bool same = old && strlen(old) == n && memcmp(old, json, n) == 0;
+    free(old);
+    if (same) return true;
+    mkdir(PS_SETTINGS_DIR, 0775);
+    char tmp[PS_PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    bool ok = f && fwrite(json, 1, n, f) == n;
+    if (f && fclose(f) != 0) ok = false;
+    if (ok) {
+        unlink(path);
+        ok = rename(tmp, path) == 0;
+    }
+    if (!ok) unlink(tmp);
+    return ok;
+}
+
+/* Drop settings files of nights that left the upload window. */
+static void prune_settings_files(uint32_t keep_from)
+{
+    DIR *d = opendir(PS_SETTINGS_DIR);
+    if (!d) return;
+    struct dirent *ent;
+    char path[PS_PATH_MAX];
+    while ((ent = readdir(d)) != NULL) {
+        char day[9];
+        if (strlen(ent->d_name) < 9 || ent->d_name[8] != '_') continue;
+        memcpy(day, ent->d_name, 8);
+        day[8] = '\0';
+        uint32_t night = ps_night_num(day);
+        if (!night || night >= keep_from) continue;
+        snprintf(path, sizeof(path), "%s/%s", PS_SETTINGS_DIR, ent->d_name);
+        unlink(path);
+    }
+    closedir(d);
+}
+
+/* Coded machine ID for this slot's account, or "" (§11.7).  The serial is
+ * never logged or sent. */
+static void unit_source(const ps_inst_t *s, ps_unit_t *u, const char *kind, const char *serial)
+{
+    u->hw[0] = '\0';
+    u->hw_v = 0;
+    if (s->run.hwv && serial && serial[0] &&
+        ps_hw_id(s->run.hwk, s->run.hwv, kind, serial, u->hw, sizeof(u->hw)))
+        u->hw_v = s->run.hwv;
 }
 
 static uint32_t utc_night_num(int64_t t)
@@ -760,9 +863,15 @@ static upload_result_t inst_session_begin(ps_inst_t *s)
         slot_lock(s);
         s->status = st;
         s->have_status = true;
-        if (s->gen == s->run_gen && strcmp(s->cfg.exp, st.expires_at) != 0) {
-            strlcpy(s->cfg.exp, st.expires_at, sizeof(s->cfg.exp));
-            slot_save(s);
+        if (s->gen == s->run_gen) {
+            bool changed = adopt_hw_key(s, &st);
+            if (strcmp(s->cfg.exp, st.expires_at) != 0) {
+                strlcpy(s->cfg.exp, st.expires_at, sizeof(s->cfg.exp));
+                changed = true;
+            }
+            if (changed) slot_save(s);
+            memcpy(s->run.hwk, s->cfg.hwk, sizeof(s->run.hwk));
+            s->run.hwv = s->cfg.hwv;
         }
         set_err(s, NULL);
         slot_unlock(s);
@@ -783,6 +892,7 @@ static upload_result_t inst_session_begin(ps_inst_t *s)
      * left sealed by earlier passes. */
     uint32_t keep_from = utc_night_num(now_s() - (int64_t)(uploader_max_days() + 14) * 86400);
     if (psl_prune(&s->ledger, keep_from) > 0) ledger_save(s);
+    prune_settings_files(keep_from);
     for (int i = 0; i < s->ledger.n && s->receipts_polled < PS_RECEIPTS_PER_PASS; i++) {
         if (s->ledger.e[i].state != PSL_SEALED || (s->ledger.e[i].flags & PSL_F_STALE)) continue;
         char uid[PS_ID_LEN + 1];
@@ -852,8 +962,10 @@ static upload_result_t inst_day_end(ps_inst_t *s, const char *day, bool any)
     int considered = 0;
     upload_result_t out = UPLOAD_OK;
     char *ov = malloc(PS_PATH_MAX), *fl = malloc(PS_PATH_MAX), *sj = malloc(PS_PATH_MAX);
-    if (!ov || !fl || !sj) {
-        free(ov); free(fl); free(sj); free(sids);
+    char *setp = malloc(PS_PATH_MAX);
+    projects_facts_t *facts = malloc(sizeof(*facts));
+    if (!ov || !fl || !sj || !setp || !facts) {
+        free(ov); free(fl); free(sj); free(setp); free(facts); free(sids);
         return UPLOAD_ERR_TRANSIENT;
     }
     for (int i = 0; i < n && out == UPLOAD_OK; i++) {
@@ -882,19 +994,30 @@ static upload_result_t inst_day_end(ps_inst_t *s, const char *day, bool any)
         if (!file_ok(ov, &st) || !file_ok(fl, &st) || !is_snt4(ov) || !is_snt4(fl)) continue;
         considered++;
 
+        memset(facts, 0, sizeof(*facts));
+        if (s_cpap_facts && !s_cpap_facts(day, sids[i], facts)) {
+            out = UPLOAD_ERR_TRANSIENT;
+            break;
+        }
         u.kind = "cpap";
         u.start_s = start;
         u.end_s = end;
         u.time_source = usable ? "ntp" : "rtc";
+        u.family = facts->family;
+        unit_source(s, &u, "cpap", facts->serial);
+        memset(facts->serial, 0, sizeof(facts->serial));
         u.n_files = 2;
         u.files[0] = (ps_file_t){ .slot = "overview", .path = ov };
         u.files[1] = (ps_file_t){ .slot = "flow", .path = fl };
+        if (settings_file(day, sids[i], facts->has_settings ? &facts->settings : NULL,
+                          setp, PS_PATH_MAX))
+            u.files[u.n_files++] = (ps_file_t){ .slot = "settings", .path = setp };
         u.hashed = false;
         char local[PS_PATH_MAX];
         snprintf(local, sizeof(local), "%s/%s", dir, sids[i]);
         out = to_result(run_unit(s, &io, &u, local, night, false));
     }
-    free(ov); free(fl); free(sj); free(sids);
+    free(ov); free(fl); free(sj); free(setp); free(facts); free(sids);
     if (out == UPLOAD_OK && considered == 0) return UPLOAD_SKIPPED;
     return out;
 }
@@ -925,6 +1048,22 @@ static upload_result_t inst_put_oximetry(ps_inst_t *s, const upload_ox_ref_t *re
     char *raw = read_small(manifest, 16384);
     cJSON *j = raw ? cJSON_Parse(raw) : NULL;
     free(raw);
+    /* The ring serial recorded with this recording, never the ring paired
+     * now; the generation manifest and the recording pointer must agree. */
+    char serial[PROJECTS_SERIAL_CAP] = "";
+    const cJSON *dev = j ? cJSON_GetObjectItem(j, "device") : NULL;
+    const cJSON *dk = dev ? cJSON_GetObjectItem(dev, "device_key") : NULL;
+    if (cJSON_IsString(dk) && strlen(dk->valuestring) < sizeof(serial)) {
+        char pointer[PS_PATH_MAX];
+        snprintf(pointer, sizeof(pointer), "%s/recording.json", ref->root_path);
+        char *praw = read_small(pointer, 8192);
+        cJSON *pj = praw ? cJSON_Parse(praw) : NULL;
+        free(praw);
+        const cJSON *pk = pj ? cJSON_GetObjectItem(pj, "device_key") : NULL;
+        if (!pk || (cJSON_IsString(pk) && strcmp(pk->valuestring, dk->valuestring) == 0))
+            strlcpy(serial, dk->valuestring, sizeof(serial));
+        cJSON_Delete(pj);
+    }
     const cJSON *t = j ? cJSON_GetObjectItem(j, "time") : NULL;
     const cJSON *js = t ? cJSON_GetObjectItem(t, "start_epoch_ms") : NULL;
     const cJSON *je = t ? cJSON_GetObjectItem(t, "end_epoch_ms") : NULL;
@@ -944,6 +1083,9 @@ static upload_result_t inst_put_oximetry(ps_inst_t *s, const upload_ox_ref_t *re
     u.start_s = start;
     u.end_s = end;
     u.time_source = from_header ? "ntp" : "rtc";
+    u.family = serial[0] && s_ring_family ? s_ring_family(serial) : NULL;
+    unit_source(s, &u, "ring", serial);
+    memset(serial, 0, sizeof(serial));
     u.n_files = 1;
     u.files[0] = (ps_file_t){ .slot = "vitals", .path = vitals };
     bool withheld = false;
@@ -1029,6 +1171,17 @@ PS_BACKEND(projects_b_backend, "projects_b", "Project S (B)", psb)
 
 /* ── Live capture ────────────────────────────────────────────────────── */
 
+void projects_settings_changed(void)
+{
+    for (int i = 0; i < 2; i++) {
+        ps_inst_t *s = &s_slots[i];
+        slot_lock(s);
+        bool on = s->cfg.st == PS_ST_ACTIVE && s->cfg.en;
+        slot_unlock(s);
+        if (on) upload_sched_request_backend_reset(s->be_id);
+    }
+}
+
 bool projects_live_capture_wanted(void)
 {
     for (int i = 0; i < 2; i++) {
@@ -1055,7 +1208,48 @@ static void add_iso(cJSON *o, const char *k, int64_t t)
     cJSON_AddStringToObject(o, k, b);
 }
 
-static cJSON *slot_json(ps_inst_t *s)
+#define PS_MACHINES_MAX 4
+
+typedef struct {
+    projects_machine_t m[PS_MACHINES_MAX];
+    int n;
+} machines_t;
+
+static void machines_load(machines_t *ms)
+{
+    memset(ms, 0, sizeof(*ms));
+    if (s_machines) ms->n = s_machines(ms->m, PS_MACHINES_MAX);
+    if (ms->n < 0 || ms->n > PS_MACHINES_MAX) ms->n = 0;
+}
+
+static void machines_clear(machines_t *ms)
+{
+    memset(ms, 0, sizeof(*ms));
+}
+
+/* §11.7 display: model, the last 4 characters of the serial (shown only by
+ * this device's own portal) and the code this slot's account will see.
+ * Caller holds s->mu. */
+static void add_machines(cJSON *o, const ps_inst_t *s, const machines_t *ms)
+{
+    cJSON *arr = cJSON_AddArrayToObject(o, "machines");
+    for (int i = 0; ms && i < ms->n; i++) {
+        const projects_machine_t *m = &ms->m[i];
+        size_t len = strlen(m->serial);
+        if (len < 4) continue;
+        cJSON *e = cJSON_CreateObject();
+        cJSON_AddStringToObject(e, "kind", m->kind);
+        cJSON_AddStringToObject(e, "model", m->model);
+        cJSON_AddStringToObject(e, "serial_end", m->serial + len - 4);
+        char hw[PS_ID_LEN + 1], code[PS_CODE_SHOW + 1] = "";
+        if (s->cfg.hwv && ps_hw_id(s->cfg.hwk, s->cfg.hwv, m->kind, m->serial, hw, sizeof(hw)))
+            ps_display_code(hw, code, sizeof(code));
+        cJSON_AddStringToObject(e, "code", code);
+        cJSON_AddItemToArray(arr, e);
+    }
+}
+
+static cJSON *slot_json(ps_inst_t *s, const machines_t *ms)
 {
     cJSON *o = cJSON_CreateObject();
     slot_lock(s);
@@ -1099,6 +1293,7 @@ static cJSON *slot_json(ps_inst_t *s)
     cJSON_AddNumberToObject(k, "conflict", s->counts.conflict);
     cJSON_AddNumberToObject(k, "invalid", s->counts.invalid);
     cJSON_AddNumberToObject(k, "ppg_not_requested", s->counts.ppg_not_requested);
+    if (c->st == PS_ST_ACTIVE) add_machines(o, s, ms);
     slot_unlock(s);
     return o;
 }
@@ -1107,7 +1302,11 @@ char *projects_status_json(void)
 {
     cJSON *root = cJSON_CreateObject();
     cJSON *arr = cJSON_AddArrayToObject(root, "slots");
-    for (int i = 0; i < 2; i++) cJSON_AddItemToArray(arr, slot_json(&s_slots[i]));
+    machines_t *ms = malloc(sizeof(*ms));
+    if (ms) machines_load(ms);
+    for (int i = 0; i < 2; i++) cJSON_AddItemToArray(arr, slot_json(&s_slots[i], ms));
+    if (ms) machines_clear(ms);
+    free(ms);
     cJSON_AddNumberToObject(root, "max_days", uploader_max_days());
     cJSON_AddBoolToObject(root, "clock_ok", clock_ok());
     char *out = cJSON_PrintUnformatted(root);
@@ -1160,6 +1359,8 @@ static bool begin_pairing(ps_inst_t *s, const char *base, act_out_t *o)
     memset(tok, 0, sizeof(tok));
     c->st = PS_ST_PENDING;
     c->en = 0;
+    memset(c->hwk, 0, sizeof(c->hwk));   /* the new pairing may be another account */
+    c->hwv = 0;
     s->gen++;
     s->hold_until = 0;
     s->have_status = false;
@@ -1232,6 +1433,7 @@ static bool act_activate(ps_inst_t *s, const char *typed, act_out_t *o)
         strlcpy(cf->inst, st.installation_id, sizeof(cf->inst));
         strlcpy(cf->dest, st.destination_id, sizeof(cf->dest));
         strlcpy(cf->exp, st.expires_at, sizeof(cf->exp));
+        adopt_hw_key(s, &st);
         cf->prev[0] = '\0';
         cf->st = PS_ST_ACTIVE;
         if (reset) {
@@ -1314,10 +1516,12 @@ static bool act_refresh(ps_inst_t *s, act_out_t *o)
         s->have_status = true;
         s->hold_until = 0;
         set_err(s, NULL);
+        bool changed = adopt_hw_key(s, &st);
         if (strcmp(s->cfg.exp, st.expires_at) != 0) {
             strlcpy(s->cfg.exp, st.expires_at, sizeof(s->cfg.exp));
-            slot_save(s);
+            changed = true;
         }
+        if (changed) slot_save(s);
         reply(o, ok = true, "Connected.");
     } else if (d == PS_D_STOP || (http >= 200 && http < 300)) {
         s->cfg.st = PS_ST_STOPPED;
@@ -1477,7 +1681,13 @@ esp_err_t projects_action(const char *json_in, char **json_out)
     cJSON *out = o.extra ? o.extra : cJSON_CreateObject();
     cJSON_AddBoolToObject(out, "ok", o.ok);
     cJSON_AddStringToObject(out, "message", o.msg);
-    if (s) cJSON_AddItemToObject(out, "slot_state", slot_json(s));
+    if (s) {
+        machines_t *ms = malloc(sizeof(*ms));
+        if (ms) machines_load(ms);
+        cJSON_AddItemToObject(out, "slot_state", slot_json(s, ms));
+        if (ms) machines_clear(ms);
+        free(ms);
+    }
     *json_out = cJSON_PrintUnformatted(out);
     cJSON_Delete(out);
     return *json_out ? ESP_OK : ESP_ERR_NO_MEM;

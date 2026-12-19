@@ -4154,6 +4154,10 @@ function psRender(s) {
       (c.rejected ? ', ' + c.rejected + ' rejected' : '') + (c.invalid ? ', ' + c.invalid + ' refused' : '') + (c.conflict ? ', ' + c.conflict + ' conflicting' : '') + '</span></div>';
     if (a) h += '<div class="info-row"><span class="info-label">Accepts</span><span class="info-value">' +
       [a.cpap ? 'CPAP' : '', a.ox ? 'oximetry' : '', a.ppg ? 'raw PPG' : ''].filter(Boolean).join(', ') + '</span></div>';
+    (s.machines || []).forEach(function(m) {
+      h += '<div class="info-row"><span class="info-label">' + (m.kind === 'ring' ? 'Ring' : 'Machine') + '</span><span class="info-value">' +
+        escHtml(m.model) + ', serial ending ' + escHtml(m.serial_end) + (m.code ? ', code ' + escHtml(m.code) : '') + '</span></div>';
+    });
     if (c.stale) h += '<div class="status-msg" style="color:var(--warning)">' + c.stale + ' upload(s) have waited over 7 days for processing.</div>';
     if (s.hold_s > 0) h += '<div class="status-msg" style="color:var(--warning)">Waiting ' + Math.ceil(s.hold_s / 60) + ' min before the next try.</div>';
     h += '<div class="toggle-row" style="margin-top:10px"><label for="ps-en-' + l + '">Upload to this destination</label>' +
