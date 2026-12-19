@@ -25,6 +25,7 @@
 #include "projects_crypto.h"
 
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -311,6 +312,161 @@ void ps_idem_key(const uint8_t salt[16], const char *unit_id, int revision,
              content[0], content[1], content[2], content[3],
              content[4], content[5], content[6], content[7]);
     hmac_id(salt, key, out, cap);
+}
+
+/* ── Machine and ring identity ────────────────────────────────────── */
+
+static int b64url_val(char c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '-') return 62;
+    if (c == '_') return 63;
+    return -1;
+}
+
+bool ps_b64url_decode(const char *in, uint8_t *out, size_t want)
+{
+    if (!in || !out) return false;
+    size_t n = strlen(in);
+    while (n > 0 && in[n - 1] == '=') n--;
+    if ((n * 6) / 8 != want || n % 4 == 1) return false;
+    uint32_t buf = 0;
+    int bits = 0;
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        int v = b64url_val(in[i]);
+        if (v < 0) return false;
+        buf = (buf << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            out[o++] = (uint8_t)(buf >> (bits - 8));
+            bits -= 8;
+        }
+    }
+    return o == want;
+}
+
+bool ps_serial_normalise(const char *in, char *out, size_t cap)
+{
+    if (!in || !out || cap == 0) return false;
+    size_t o = 0;
+    for (const char *p = in; *p; p++) {
+        char c = *p;
+        if (c == ' ' || c == '-' || c == '_' || c == '.') continue;
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) ||
+            o >= PS_SERIAL_MAX || o + 1 >= cap) {
+            out[0] = '\0';
+            return false;
+        }
+        out[o++] = c;
+    }
+    out[o] = '\0';
+    if (o < 6) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+bool ps_hw_id(const uint8_t key[PS_HW_KEY_LEN], int key_v, const char *kind,
+              const char *serial, char *out, size_t cap)
+{
+    if (cap) out[0] = '\0';
+    char norm[PS_SERIAL_MAX + 1];
+    if (!key || key_v < 1 || cap < PS_ID_LEN + 1 || !kind ||
+        (strcmp(kind, "cpap") != 0 && strcmp(kind, "ring") != 0) ||
+        !ps_serial_normalise(serial, norm, sizeof(norm)))
+        return false;
+    char msg[16 + 8 + PS_SERIAL_MAX];
+    int head = snprintf(msg, sizeof(msg), "hw-v%d", key_v);
+    size_t n = (size_t)head;
+    msg[n++] = '\0';
+    memcpy(msg + n, kind, strlen(kind));
+    n += strlen(kind);
+    msg[n++] = '\0';
+    memcpy(msg + n, norm, strlen(norm));
+    n += strlen(norm);
+    uint8_t mac[32];
+    char b32[64];
+    ps_hmac_sha256(key, PS_HW_KEY_LEN, msg, n, mac);
+    ps_b32(mac, sizeof(mac), b32, sizeof(b32));
+    memcpy(out, b32, PS_ID_LEN);
+    out[PS_ID_LEN] = '\0';
+    return true;
+}
+
+void ps_display_code(const char *hw, char *out, size_t cap)
+{
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!ps_is_id(hw) || cap < PS_CODE_SHOW + 1) return;
+    for (int i = 0; i < PS_CODE_SHOW; i++) {
+        char c = hw[i];
+        out[i] = (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
+    }
+    out[PS_CODE_SHOW] = '\0';
+}
+
+/* ── settings/1 ───────────────────────────────────────────────────── */
+
+void ps_settings_clear(ps_settings_t *s)
+{
+    s->mode = PS_MODE_UNKNOWN;
+    s->pressure_set = s->pressure_min = s->pressure_max = PS_SET_UNKNOWN;
+    s->epr = s->ramp_min = PS_SET_UNKNOWN;
+    s->mask = PS_MASK_UNKNOWN;
+}
+
+/* Appends to `out` at *o; false when it does not fit. */
+static bool put(char *out, size_t cap, size_t *o, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+static bool put(char *out, size_t cap, size_t *o, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(out + *o, cap - *o, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap - *o) return false;
+    *o += (size_t)n;
+    return true;
+}
+
+static bool put_pressure(char *out, size_t cap, size_t *o, const char *key, int v, bool allowed)
+{
+    if (!allowed || v < 0 || v > 3000) return put(out, cap, o, ",\"%s\":null", key);
+    if (v % 10 == 0) return put(out, cap, o, ",\"%s\":%d.%d", key, v / 100, (v / 10) % 10);
+    return put(out, cap, o, ",\"%s\":%d.%02d", key, v / 100, v % 100);
+}
+
+size_t ps_settings_json(const ps_settings_t *s, char *out, size_t cap)
+{
+    static const char *const modes[] = { NULL, "cpap", "apap", "bilevel", "asv" };
+    static const char *const masks[] = { NULL, "full_face", "nasal", "pillows" };
+    if (!s || !out || cap == 0 || s->mode <= PS_MODE_UNKNOWN || s->mode > PS_MODE_ASV) return 0;
+    size_t o = 0;
+    bool ok = put(out, cap, &o, "{\"schema\":\"settings/1\",\"mode\":\"%s\"", modes[s->mode]) &&
+        put_pressure(out, cap, &o, "pressure_set", s->pressure_set, s->mode == PS_MODE_CPAP) &&
+        put_pressure(out, cap, &o, "pressure_min", s->pressure_min, s->mode == PS_MODE_APAP) &&
+        put_pressure(out, cap, &o, "pressure_max", s->pressure_max, s->mode == PS_MODE_APAP);
+    if (ok) ok = (s->epr >= 0 && s->epr <= 3) ? put(out, cap, &o, ",\"epr\":%d", s->epr)
+                                              : put(out, cap, &o, ",\"epr\":null");
+    if (ok) {
+        if (s->ramp_min == PS_RAMP_AUTO) ok = put(out, cap, &o, ",\"ramp_min\":\"auto\"");
+        else if (s->ramp_min >= 0 && s->ramp_min <= 60)
+            ok = put(out, cap, &o, ",\"ramp_min\":%d", s->ramp_min);
+        else ok = put(out, cap, &o, ",\"ramp_min\":null");
+    }
+    if (ok) ok = (s->mask > PS_MASK_UNKNOWN && s->mask <= PS_MASK_PILLOWS)
+                 ? put(out, cap, &o, ",\"mask\":\"%s\"}", masks[s->mask])
+                 : put(out, cap, &o, ",\"mask\":null}");
+    if (!ok) {
+        out[0] = '\0';
+        return 0;
+    }
+    return o;
 }
 
 /* ── Time ─────────────────────────────────────────────────────────── */

@@ -96,11 +96,21 @@ bool ps_status_parse(const char *json, ps_status_t *out)
     }
     const cJSON *lim = cJSON_GetObjectItemCaseSensitive(j, "limits");
     const cJSON *mf = lim ? cJSON_GetObjectItemCaseSensitive(lim, "max_file") : NULL;
-    static const char *const slots[PS_LIM_N] = { "overview", "flow", "vitals", "raw_ppg" };
+    static const char *const slots[PS_LIM_N] = {
+        "overview", "flow", "vitals", "raw_ppg", "settings",
+    };
     for (int i = 0; i < PS_LIM_N && mf; i++) {
         const cJSON *v = cJSON_GetObjectItemCaseSensitive(mf, slots[i]);
         if (cJSON_IsNumber(v) && v->valuedouble > 0) out->max_file[i] = (int64_t)v->valuedouble;
     }
+    const cJSON *hk = cJSON_GetObjectItemCaseSensitive(j, "hw_key");
+    const cJSON *hv = cJSON_GetObjectItemCaseSensitive(j, "hw_key_v");
+    if (cJSON_IsString(hk) && cJSON_IsNumber(hv) && hv->valuedouble >= 1 &&
+        hv->valuedouble <= 255 && hv->valuedouble == (double)(int)hv->valuedouble &&
+        ps_b64url_decode(hk->valuestring, out->hw_key, sizeof(out->hw_key)))
+        out->hw_key_v = (int)hv->valuedouble;
+    else
+        memset(out->hw_key, 0, sizeof(out->hw_key));
     cJSON_Delete(j);
     return out->state[0] != '\0';
 }
@@ -151,7 +161,7 @@ int ps_activate(const ps_io_t *io, const char *code_typed, const char *replaces,
 
 static void content_digest(ps_unit_t *u)
 {
-    char buf[2 * (16 + PS_SHA_B64_LEN + 2)];
+    char buf[3 * (16 + PS_SHA_B64_LEN + 2)];
     size_t o = 0;
     for (int i = 0; i < u->n_files; i++) {
         o += (size_t)snprintf(buf + o, sizeof(buf) - o, "%s=%s\n",
@@ -189,7 +199,7 @@ void ps_unit_drop_ppg(ps_unit_t *u)
 
 static int limit_index(const char *slot)
 {
-    static const char *const s[PS_LIM_N] = { "overview", "flow", "vitals", "raw_ppg" };
+    static const char *const s[PS_LIM_N] = { "overview", "flow", "vitals", "raw_ppg", "settings" };
     for (int i = 0; i < PS_LIM_N; i++) if (strcmp(slot, s[i]) == 0) return i;
     return -1;
 }
@@ -211,6 +221,12 @@ static char *init_body(const ps_unit_t *u)
     cJSON_AddStringToObject(unit, "end", end);
     cJSON_AddStringToObject(unit, "time_source", u->time_source);
     cJSON_AddBoolToObject(unit, "time_corrected", strcmp(u->time_source, "corrected") == 0);
+    if (u->family && u->family[0]) cJSON_AddStringToObject(unit, "family", u->family);
+    if (ps_is_id(u->hw) && u->hw_v >= 1) {
+        cJSON *src = cJSON_AddObjectToObject(unit, "source");
+        cJSON_AddStringToObject(src, "hw", u->hw);
+        cJSON_AddNumberToObject(src, "v", u->hw_v);
+    }
     cJSON *files = cJSON_AddArrayToObject(b, "files");
     for (int i = 0; i < u->n_files; i++) {
         cJSON *f = cJSON_CreateObject();

@@ -140,6 +140,55 @@ void ps_unit_id(const uint8_t salt[16], const char *local_path, int64_t start_s,
 void ps_idem_key(const uint8_t salt[16], const char *unit_id, int revision,
                  const uint8_t content[8], int gen, char *out, size_t cap);
 
+/* ── Machine and ring identity (§11.7) ────────────────────────────── */
+
+#define PS_HW_KEY_LEN     32
+#define PS_SERIAL_MAX     48    /* longest serial accepted for coding        */
+#define PS_CODE_SHOW      4     /* display code: first 4 characters of hw    */
+
+/* Base64url without padding (padding tolerated) into exactly `want` bytes. */
+bool ps_b64url_decode(const char *in, uint8_t *out, size_t want);
+/* ASCII uppercase without spaces, '-', '_' and '.'; false when the result is
+ * shorter than 6, longer than PS_SERIAL_MAX or not [A-Z0-9]. */
+bool ps_serial_normalise(const char *in, char *out, size_t cap);
+/* hw = base32(HMAC-SHA256(hw_key, "hw-v<v>" 0 kind 0 serial))[:26]; kind is
+ * "cpap" or "ring".  False (no source) when the serial is unusable. */
+bool ps_hw_id(const uint8_t key[PS_HW_KEY_LEN], int key_v, const char *kind,
+              const char *serial, char *out, size_t cap);
+/* First 4 characters of hw, uppercased.  `out` holds PS_CODE_SHOW + 1. */
+void ps_display_code(const char *hw, char *out, size_t cap);
+
+/* ── settings/1 (§9.10) ───────────────────────────────────────────── */
+
+typedef enum {
+    PS_MODE_UNKNOWN = 0, PS_MODE_CPAP, PS_MODE_APAP, PS_MODE_BILEVEL, PS_MODE_ASV,
+} ps_mode_t;
+
+typedef enum {
+    PS_MASK_UNKNOWN = 0, PS_MASK_FULL_FACE, PS_MASK_NASAL, PS_MASK_PILLOWS,
+} ps_mask_t;
+
+#define PS_SET_UNKNOWN   (-1)   /* any numeric field: not known              */
+#define PS_RAMP_AUTO     (-2)   /* ramp_min: "auto"                          */
+#define PS_SETTINGS_MAX  16384  /* slot limit                                */
+
+/* One session's settings.  Pressures are cmH2O x 100. */
+typedef struct {
+    ps_mode_t mode;
+    int       pressure_set, pressure_min, pressure_max;
+    int       epr;              /* 0 = off, 1..3                             */
+    int       ramp_min;         /* 0 = off, 1..60, PS_RAMP_AUTO              */
+    ps_mask_t mask;
+} ps_settings_t;
+
+/* Every field unknown. */
+void ps_settings_clear(ps_settings_t *s);
+/* Compact JSON with the keys in spec order and null for unknown.  Pressures
+ * only where the mode has them (cpap: set; apap: min/max; bilevel and asv:
+ * none); values outside the catalog bounds become null.  Returns the length,
+ * or 0 when the mode is unknown or `out` is too small. */
+size_t ps_settings_json(const ps_settings_t *s, char *out, size_t cap);
+
 /* ── Time ─────────────────────────────────────────────────────────── */
 
 void ps_iso_utc(int64_t t, char *out, size_t cap);     /* 2026-12-18T03:08:58Z */

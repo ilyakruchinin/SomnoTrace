@@ -58,7 +58,7 @@ typedef struct {
     uint32_t (*rand32)(void *ctx);
 } ps_io_t;
 
-enum { PS_LIM_OVERVIEW = 0, PS_LIM_FLOW, PS_LIM_VITALS, PS_LIM_RAW_PPG, PS_LIM_N };
+enum { PS_LIM_OVERVIEW = 0, PS_LIM_FLOW, PS_LIM_VITALS, PS_LIM_RAW_PPG, PS_LIM_SETTINGS, PS_LIM_N };
 
 typedef struct {
     char    state[12];          /* active | pending | revoked | expired | failed */
@@ -68,6 +68,9 @@ typedef struct {
     bool    accept_cpap, accept_ox, accept_ppg;
     int64_t ppg_min_end;
     int64_t max_file[PS_LIM_N]; /* 0 = unknown                              */
+    /* §11.7: per-account key for coded machine IDs (active credential only). */
+    uint8_t hw_key[PS_HW_KEY_LEN];
+    int     hw_key_v;           /* 0 = not given                            */
 } ps_status_t;
 
 bool ps_status_parse(const char *json, ps_status_t *out);
@@ -81,7 +84,7 @@ int ps_activate(const ps_io_t *io, const char *code_typed, const char *replaces,
                 char *code, size_t code_cap);
 
 typedef struct {
-    const char *slot;           /* overview | flow | vitals | raw_ppg        */
+    const char *slot;           /* overview | flow | settings | vitals | raw_ppg */
     const char *path;
     uint64_t    size;
     char        sha_b64[PS_SHA_B64_LEN + 1];
@@ -94,9 +97,12 @@ typedef struct {
     char        night[11];      /* YYYY-MM-DD                                */
     int64_t     start_s, end_s;
     const char *time_source;    /* ntp | edf | corrected | rtc               */
+    const char *family;         /* catalog family or NULL (§9.4)             */
+    char        hw[PS_ID_LEN + 1]; /* coded machine ID or "" (§11.7)        */
+    int         hw_v;
     char        idem[PS_ID_LEN + 1];
     int         n_files;
-    ps_file_t   files[2];
+    ps_file_t   files[3];
     uint8_t     content[8];     /* filled by ps_unit_hash                    */
     bool        hashed;
 } ps_unit_t;

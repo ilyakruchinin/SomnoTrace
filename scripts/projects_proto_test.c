@@ -48,10 +48,10 @@ typedef struct {
     char id[27];
     char unit_id[27];
     int  revision;
-    char slots[2][12];
-    char sha[2][48];
-    long size[2];
-    bool staged[2];
+    char slots[3][12];
+    char sha[3][48];
+    long size[3];
+    bool staged[3];
     int  n;
     bool sealed;
     char receipt[27];
@@ -75,6 +75,7 @@ static struct {
     /* observations */
     int  api_calls, put_calls, sleeps, slept[16];
     char last_activate[256];
+    char last_init[1024];
 } S;
 
 static void srv_reset(void)
@@ -155,6 +156,7 @@ static void content_of(cJSON *files, char *out, size_t cap)
 
 static int srv_init(const char *json, char **resp)
 {
+    snprintf(S.last_init, sizeof(S.last_init), "%s", json);
     cJSON *j = cJSON_Parse(json);
     cJSON *unit = cJSON_GetObjectItem(j, "unit");
     cJSON *files = cJSON_GetObjectItem(j, "files");
@@ -261,8 +263,9 @@ static const char *STATUS_ACTIVE =
     "{\"state\":\"active\",\"installation_id\":\"iiiiiiiiiiiiiiiiiiiiiiiiii\","
     "\"destination_id\":\"dddddddddddddddddddddddddd\",\"expires_at\":\"2027-06-16T02:00:00Z\","
     "\"protocol\":2,\"accept\":{\"cpap\":true,\"ox\":true,\"ppg\":true,\"ppg_min_end\":\"2026-09-21T00:00:00Z\"},"
-    "\"limits\":{\"max_file\":{\"overview\":8388608,\"flow\":33554432,\"vitals\":8388608,\"raw_ppg\":33554432},"
-    "\"max_open_batches\":4,\"put_url_seconds\":900}}";
+    "\"hw_key\":\"cZuR8vdKvLJfE2WcCvQahehZxan4JVCs2_azjGirGiE\",\"hw_key_v\":1,"
+    "\"limits\":{\"max_file\":{\"overview\":8388608,\"flow\":33554432,\"vitals\":8388608,\"raw_ppg\":33554432,"
+    "\"settings\":16384},\"max_open_batches\":4,\"put_url_seconds\":900}}";
 
 static int fake_api(void *ctx, const char *method, const char *path, const char *json,
                     char **resp, int *retry_after)
@@ -660,12 +663,70 @@ static void test_status_activate(void)
     CHECK(ps_iso_parse("2026-09-21T00:00:00Z", &t) && st.ppg_min_end == t);
     CHECK(strcmp(st.expires_at, "2027-06-16T02:00:00Z") == 0);
 
+    /* §11.7 key: decoded from base64url; absent or malformed means none. */
+    static const uint8_t key_a[8] = { 0x71, 0x9b, 0x91, 0xf2, 0xf7, 0x4a, 0xbc, 0xb2 };
+    CHECK(st.hw_key_v == 1 && memcmp(st.hw_key, key_a, sizeof(key_a)) == 0);
+    CHECK(st.max_file[PS_LIM_SETTINGS] == 16384);
+
     ps_status_t p;
+    CHECK(ps_status_parse("{\"state\":\"active\",\"hw_key\":\"c2hvcnQ\",\"hw_key_v\":1}", &p));
+    CHECK(p.hw_key_v == 0);
+    CHECK(ps_status_parse("{\"state\":\"active\",\"hw_key\":\"cZuR8vdKvLJfE2WcCvQahehZxan4JVCs2_azjGirGiE\","
+                          "\"hw_key_v\":0}", &p));
+    CHECK(p.hw_key_v == 0);
     CHECK(ps_status_parse("{\"state\":\"pending\",\"pending_expires_at\":\"2026-12-18T10:10:00Z\"}", &p));
     CHECK(strcmp(p.state, "pending") == 0 && !p.accept_cpap && p.installation_id[0] == '\0');
     CHECK(ps_status_parse("{\"state\":\"active\",\"installation_id\":\"NOT-AN-ID\",\"accept\":{\"ppg\":true}}", &p));
     CHECK(p.installation_id[0] == '\0' && !p.accept_ppg);   /* no ppg_min_end: no raw PPG */
     CHECK(!ps_status_parse("not json", &p));
+}
+
+/* family, source and the settings slot travel in init only when known. */
+static void test_typed_fields(void)
+{
+    srv_reset();
+    write_file("ov.snt", "overview-t");
+    write_file("fl.snt", "flow-t");
+    write_file("se.json", "{\"schema\":\"settings/1\",\"mode\":\"cpap\",\"pressure_set\":9.0,"
+               "\"pressure_min\":null,\"pressure_max\":null,\"epr\":2,\"ramp_min\":0,\"mask\":null}");
+    ps_unit_t u;
+    ps_result_t r;
+    unit_cpap(&u, U1, 1, K1);
+    ps_upload(&IO, &u, NULL, &r);
+    CHECK(r.o == PSO_SEALED);
+    CHECK(strstr(S.last_init, "\"family\"") == NULL && strstr(S.last_init, "\"source\"") == NULL);
+    CHECK(strstr(S.last_init, "\"settings\"") == NULL);
+
+    char sp[320];
+    snprintf(sp, sizeof(sp), "%s/se.json", dir);
+    unit_cpap(&u, U1, 2, K2);
+    u.family = "airsense11";
+    strcpy(u.hw, "wwbuyaeqhiynqt5a7bncvu5uy6");
+    u.hw_v = 1;
+    u.files[u.n_files++] = (ps_file_t){ .slot = "settings", .path = sp };
+    ps_upload(&IO, &u, NULL, &r);
+    CHECK(r.o == PSO_SEALED && S.put_calls == 5);
+    CHECK(strstr(S.last_init, "\"family\":\"airsense11\"") != NULL);
+    CHECK(strstr(S.last_init, "\"source\":{\"hw\":\"wwbuyaeqhiynqt5a7bncvu5uy6\",\"v\":1}") != NULL);
+    CHECK(strstr(S.last_init, "{\"slot\":\"settings\"") != NULL);
+
+    /* A malformed coded ID is never sent. */
+    unit_cpap(&u, U2, 1, K3);
+    strcpy(u.hw, "NOT-A-CODE");
+    u.hw_v = 1;
+    ps_upload(&IO, &u, NULL, &r);
+    CHECK(strstr(S.last_init, "\"source\"") == NULL);
+
+    /* Over the advertised settings limit: refused before any PUT. */
+    ps_status_t lim;
+    memset(&lim, 0, sizeof(lim));
+    lim.max_file[PS_LIM_SETTINGS] = 10;
+    int puts = S.put_calls;
+    unit_cpap(&u, U2, 2, K4);
+    u.files[u.n_files++] = (ps_file_t){ .slot = "settings", .path = sp };
+    ps_upload(&IO, &u, &lim, &r);
+    CHECK(r.o == PSO_TOO_LARGE && S.put_calls == puts);
+    remove(sp);
 }
 
 int main(void)
@@ -676,6 +737,7 @@ int main(void)
     test_put_faults();
     test_api_dispositions();
     test_status_activate();
+    test_typed_fields();
     const char *names[] = { "ov.snt", "fl.snt", "vi.snt", "pp.snt" };
     for (int i = 0; i < 4; i++) {
         char p[320];
