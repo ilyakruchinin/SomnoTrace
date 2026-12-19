@@ -55,7 +55,7 @@ different `destination_id` resets only that slot's ledger and history (new recor
 
 | Unit `kind` | Files (slot → local SD path) |
 |---|---|
-| `cpap` | `overview` → `streams/<YYYYMMDD>/<session_id>_overview.snt`; `flow` → `..._flow.snt` |
+| `cpap` | `overview` → `streams/<YYYYMMDD>/<session_id>_overview.snt`; `flow` → `..._flow.snt`; optional `settings` → `upload_state/ps_settings/<YYYYMMDD>_<session_id>.json` (built by the uploader, §4.5) |
 | `ox` | `vitals` → `oximetry/recordings/<recording_id>/generations/<gen>/data/vitals.snt` |
 | `ox` with raw PPG | `vitals` as above + `raw_ppg` → `raw_ppg_<recording_id>.snt`, only when the destination's status says `accept.ppg` and the recording ended after `ppg_min_end` |
 
@@ -67,15 +67,21 @@ different `destination_id` resets only that slot's ledger and history (new recor
 - Canonical flash-vs-Live-PPG dedup: `oximetry_canonical.c` skips ring-flash conversion when `live_ppg`
   recordings cover ≥ 80% of its window (or leave < 30 s uncovered).
 
+- The per-day settings files (`<day>.settings.json`, `<day>.native.settings.json`, `*.live.settings.json`),
+  `_session.json`, `_ident.json` and `device_metadata.json` are never uploaded: some of them record the
+  machine serial (`_somnotrace_provenance`).
+
 ### 4.3 Protocol
 
 All requests go to `https://upload.<base>` with TLS certificate and hostname verification, no redirects,
 `Authorization: Bearer <bearer>`, `User-Agent: SomnoTrace/<fw>` and, once active, `X-Installation:
 <installation_id>`. No MAC-derived identifier is sent.
 
-1. `GET /v2/device/status`: state, `accept` rules, `ppg_min_end` and per-role size limits.
+1. `GET /v2/device/status`: state, `accept` rules, `ppg_min_end`, per-role size limits (`settings` ≤ 16 KiB)
+   and, for an active credential, `hw_key`/`hw_key_v` (§4.6).
 2. `POST /v2/uploads` `{idempotency_key, unit: {kind, unit_id, revision, night, start, end, time_source,
-   time_corrected}, files: [{slot, size, sha256}]}` → presigned PUTs. Each PUT sends exactly the signed headers (`Content-Type`,
+   time_corrected, family?, source?}, files: [{slot, size, sha256}]}` → presigned PUTs. `family` and
+   `source` are left out when unknown (§4.5, §4.6). Each PUT sends exactly the signed headers (`Content-Type`,
    `Content-Length`, `x-amz-checksum-sha256`, `If-None-Match`). A file whose size changed aborts the unit
    without a seal; it is re-hashed on the next pass. Expired URLs are re-minted with `POST
    /v2/uploads/{batch_id}/urls`.
@@ -94,6 +100,65 @@ Oximetry times from the ring's own header are sent as `ntp` (SomnoTrace sets the
 times recovered from file names as `rtc`. CPAP sessions are `ntp` when `_session.json` has a usable drift
 estimate, otherwise `rtc`.
 
+### 4.5 Settings (`settings/1`) and family
+
+For each CPAP session the uploader asks `upload_facts_sd.c` for the session's facts:
+
+- **Identity**: `settings_provenance_session_identity()` takes the serial and platform (AS10/AS11) from the
+  session's own records only: `<session>_ident.json` with `live_ident` provenance for a live session, or the
+  verified import manifest (`source_identity_verified`, `source_serial`, `source_device_family`) for an
+  imported one. If `_ident.json` or `<session>.live.settings.json` names another serial, the identity is
+  unknown. The machine paired now is never used.
+- **Family** (`unit.family`): `airsense11`, `airsense10` or `aircurve10`, only when the platform and the
+  identification's product name agree (`upload_facts_cpap_family()`). Never derived from the therapy mode.
+  `dreamstation` is never sent (no such source).
+- **Settings**: `edf_summary_day_settings()` runs the same scoped resolver and gates STR.edf uses for that
+  session's day (native record, imported record, verified live capture) and returns the STR settings values.
+  `upload_facts_settings_from_str()` maps them (AS10 enums 0-based, AS11 1-based) to:
+
+  ```json
+  {"schema":"settings/1","mode":"apap","pressure_set":null,"pressure_min":7.0,"pressure_max":12.0,"epr":2,"ramp_min":15,"mask":"nasal"}
+  ```
+
+  Keys in this order, compact, `null` for unknown. `mode`: `cpap` (CPAP), `apap` (AutoSet, AutoSet for
+  Her), `bilevel` (S, ST, T, VAuto, iVAPS, PAC), `asv` (ASV, ASVAuto); any other mode means no file.
+  Pressures (cmH₂O, at most two decimals, 0–30) only for the mode that has them: `cpap` → `pressure_set`;
+  `apap` → `pressure_min`/`pressure_max`; `bilevel`/`asv` → none. `epr` 0 = off, 1–3 = level, `null` when
+  EPR is on but the level is unknown or EPR is unknown. `ramp_min` 0 = off, minutes when on, `"auto"`.
+  `mask` `full_face`/`nasal`/`pillows`; pediatric and unknown masks are `null`. A value outside its bounds is
+  `null`, never clamped.
+- When the resolver has no trustworthy settings for the day, the slot is left out.
+- The file is written only when its content changes, so the ledger's change detector sees a new or changed
+  file like any other slot file: settings that appear (or change) after a session was accepted send the unit
+  again as `revision + 1` with all its slots. There is no settings-only upload. A new session re-checks its
+  whole night; an STR import that writes day settings calls `projects_settings_changed()`, which re-opens
+  every enabled slot's uploaded nights (unchanged units cost a `stat`, no request). Files of nights outside
+  the upload window are removed at the start of a pass.
+
+Oximetry units carry `family = "o2ring"` only when the recording's serial (below) is the ring this device
+paired with and that ring's advertised name is a Wellue/Viatom ring model (`O2Ring`, `S8-AW`, `SHQO2Pro`,
+`Oxyfit`, `CMRing`); otherwise no family. `ppg_ring` is not sent.
+
+### 4.6 Machine and ring identity (`source`)
+
+- **Key.** `hw_key` (32 bytes, base64url) and `hw_key_v` come from the activation response and from every
+  status response. They are stored per slot in that slot's NVS namespace (`hwk`, `hwv`). A response with a
+  different version replaces both. Starting a new pairing clears them (it may be another account);
+  **Remove** erases them with the credential.
+- **Serial.** CPAP: the session identity above. Ring: `device.device_key` in the recording's generation
+  manifest, which must equal `device_key` in its `recording.json`; the ring paired now is never used.
+- **Coded ID.** Normalise the serial (ASCII uppercase, remove space, `-`, `_`, `.`; must be 6–48 characters
+  of `A–Z0–9`, otherwise no `source`). `hw` = lowercase base32 (no padding) of HMAC-SHA256(`hw_key`,
+  `"hw-v<v>"` ‖ 0x00 ‖ kind ‖ 0x00 ‖ serial), first 26 characters; kind `cpap` or `ring`. The init request
+  carries `source: {"hw": hw, "v": hw_key_v}`; without a key or a usable serial, `source` is left out.
+- **Vectors.** `spec/test-vectors/hw-v1.json` (shared with the destination's server and CLI tests) is run by
+  `scripts/upload_facts_test.c`: normalisation, rejected serials, two accounts and re-pairing.
+- **Portal.** For an active slot the destination card lists the CPAP machine in `device_metadata.json` and
+  the paired ring: model, "serial ending NNNN" (last 4 characters) and the display code that slot's account
+  will see (first 4 characters of `hw`, uppercase). The full serial never leaves the device; it is never
+  logged or uploaded.
+- Changing `family` or `source` alone does not resend an accepted unit.
+
 ## 5. Acceptance criteria
 
 - [x] Two slots, each with its own domain, credential, installation ID, destination ID, salt, ledger,
@@ -103,6 +168,11 @@ estimate, otherwise `rtc`.
 - [x] Interruption after init, mid-PUT, after PUT before seal, after seal before the response and while a
       receipt is pending resumes without duplicates (host protocol tests).
 - [x] No service name or preset destination in tracked files or the built binary (`scripts/check_naming.sh`).
+- [x] Coded machine IDs match `spec/test-vectors/hw-v1.json`, including rejected serials, two accounts and
+      re-pairing (`scripts/upload_facts_test.c`).
+- [x] `settings/1` is byte-exact for fixed input; each mode, unknown versus off and a missing resolver result
+      are tested (`scripts/upload_facts_test.c`).
+- [x] `family`, `source` and the `settings` slot are sent only when known (`scripts/projects_proto_test.c`).
 
 ## 6. Security / privacy considerations
 
@@ -113,8 +183,13 @@ estimate, otherwise `rtc`.
   is activation with a new credential.
 - Codes, pairing requests, bearers and digests are not logged.
 - Uploads use short-lived presigned PUT URLs bound to the exact size and SHA-256 checksum.
+- Machine and ring serials stay on the device. Only the per-account coded ID is sent; `hw_key` is kept in
+  the slot's NVS namespace, never logged or shown. `settings/1` has a fixed key set, so it cannot carry a
+  serial (the destination rejects any unknown key).
 
 ## 7. Changelog
+
+- 2026-12-19: `settings/1` slot, `unit.family` and `unit.source` (coded machine IDs from a per-slot `hw_key`); the portal lists machines with serial ending and code.
 
 - 2026-12-19: Rewritten for upload v2: two slots, domain field, pairing codes, SHA-256 checksums, seal and receipts. The `ps1_` setup key and the `/api/v1/uploads` protocol are removed.
 
