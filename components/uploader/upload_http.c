@@ -373,41 +373,49 @@ int uph_request_ra(esp_tls_t *tls, const char *host, const char *method,
                    char **body_out, size_t *body_len, bool *peer_close,
                    int *retry_after)
 {
-    /* Build request line + headers */
-    char req[2048];
+    /* Build request line + headers. Heap, not stack: a 2 KB frame this size is
+     * exactly what jumps the 64-byte end-of-stack watchpoint window when a task
+     * overflows — and the callers' chains already carry mbedTLS underneath. */
+    const size_t req_cap = 2048;
+    char *req = heap_caps_malloc(req_cap, MALLOC_CAP_SPIRAM);
+    if (!req) {
+        ESP_LOGE(TAG, "failed to allocate request buffer");
+        return -1;
+    }
     int pos = 0;
 
     if (query) {
-        pos += snprintf(req + pos, sizeof(req) - pos, "%s %s?%s HTTP/1.1\r\n", method, path, query);
+        pos += snprintf(req + pos, req_cap - pos, "%s %s?%s HTTP/1.1\r\n", method, path, query);
     } else {
-        pos += snprintf(req + pos, sizeof(req) - pos, "%s %s HTTP/1.1\r\n", method, path);
+        pos += snprintf(req + pos, req_cap - pos, "%s %s HTTP/1.1\r\n", method, path);
     }
-    pos += snprintf(req + pos, sizeof(req) - pos, "Host: %s\r\n", host);
-    pos += snprintf(req + pos, sizeof(req) - pos, "Accept: %s\r\n",
+    pos += snprintf(req + pos, req_cap - pos, "Host: %s\r\n", host);
+    pos += snprintf(req + pos, req_cap - pos, "Accept: %s\r\n",
                     accept ? accept : "application/json");
-    pos += snprintf(req + pos, sizeof(req) - pos, "Connection: keep-alive\r\n");
+    pos += snprintf(req + pos, req_cap - pos, "Connection: keep-alive\r\n");
 
     if (bearer) {
-        pos += snprintf(req + pos, sizeof(req) - pos, "Authorization: Bearer %s\r\n", bearer);
+        pos += snprintf(req + pos, req_cap - pos, "Authorization: Bearer %s\r\n", bearer);
     }
 
     if (extra_headers && extra_headers[0]) {
-        pos += snprintf(req + pos, sizeof(req) - pos, "%s", extra_headers);
+        pos += snprintf(req + pos, req_cap - pos, "%s", extra_headers);
     }
 
     if (body && content_type) {
-        pos += snprintf(req + pos, sizeof(req) - pos, "Content-Type: %s\r\n", content_type);
-        pos += snprintf(req + pos, sizeof(req) - pos, "Content-Length: %d\r\n", (int)strlen(body));
+        pos += snprintf(req + pos, req_cap - pos, "Content-Type: %s\r\n", content_type);
+        pos += snprintf(req + pos, req_cap - pos, "Content-Length: %d\r\n", (int)strlen(body));
     }
 
-    pos += snprintf(req + pos, sizeof(req) - pos, "\r\n");
+    pos += snprintf(req + pos, req_cap - pos, "\r\n");
 
     if (body) {
-        pos += snprintf(req + pos, sizeof(req) - pos, "%s", body);
+        pos += snprintf(req + pos, req_cap - pos, "%s", body);
     }
 
-    if (pos >= (int)sizeof(req) - 1) {
+    if (pos >= (int)req_cap - 1) {
         ESP_LOGE(TAG, "request header too long (%d bytes)", pos);
+        free(req);
         return -1;
     }
 
@@ -416,8 +424,10 @@ int uph_request_ra(esp_tls_t *tls, const char *host, const char *method,
     if (uph_write_all(tls, req, pos) < 0) {
         ESP_LOGE(TAG, "failed to send request");
         if (peer_close) *peer_close = true;
+        free(req);
         return -1;
     }
+    free(req);
 
     int status = uph_read_response_ra(tls, buf_cap, body_cap, body_out, body_len,
                                       peer_close, retry_after);
@@ -516,9 +526,15 @@ int uph_put_file(esp_tls_t *tls, const char *host, const char *req_path,
     size_t total_body_len = part1_len + part2_len + part3_len + file_size
                            + footer_hdr_len + 32 + closing_len;
 
-    /* Build HTTP request headers */
-    char req_hdr[1024];
-    int hdr_pos = snprintf(req_hdr, sizeof(req_hdr),
+    /* Build HTTP request headers (heap — see uph_request_ra). */
+    const size_t req_hdr_cap = 1024;
+    char *req_hdr = heap_caps_malloc(req_hdr_cap, MALLOC_CAP_SPIRAM);
+    if (!req_hdr) {
+        ESP_LOGE(TAG, "  failed to allocate request header");
+        fclose(f);
+        return -1;
+    }
+    int hdr_pos = snprintf(req_hdr, req_hdr_cap,
         "POST %s HTTP/1.1\r\n"
         "Host: %s\r\n"
         "Authorization: Bearer %s\r\n"
@@ -531,14 +547,17 @@ int uph_put_file(esp_tls_t *tls, const char *host, const char *req_path,
         accept ? accept : "application/json",
         boundary, (unsigned)total_body_len);
 
-    if (hdr_pos <= 0 || hdr_pos >= (int)sizeof(req_hdr)) {
+    if (hdr_pos <= 0 || hdr_pos >= (int)req_hdr_cap) {
         ESP_LOGE(TAG, "  request header too long");
+        free(req_hdr);
         fclose(f);
         return -1;
     }
 
     /* Send HTTP headers */
-    if (uph_write_all(tls, req_hdr, hdr_pos) < 0) {
+    int hdr_write = uph_write_all(tls, req_hdr, hdr_pos);
+    free(req_hdr);
+    if (hdr_write < 0) {
         ESP_LOGE(TAG, "  failed to send HTTP headers for %s", filename);
         fclose(f);
         if (peer_close) *peer_close = true;
@@ -841,9 +860,14 @@ int uph_put_files_named(esp_tls_t *tls, const char *host, const char *req_path,
     if (closing_len <= 0 || closing_len >= (int)sizeof(closing)) return -1;
     total_body_len += (size_t)closing_len;
 
-    /* Request headers */
-    char req_hdr[1024];
-    int hdr_pos = snprintf(req_hdr, sizeof(req_hdr),
+    /* Request headers (heap — see uph_request_ra). */
+    const size_t req_hdr_cap = 1024;
+    char *req_hdr = heap_caps_malloc(req_hdr_cap, MALLOC_CAP_SPIRAM);
+    if (!req_hdr) {
+        ESP_LOGE(TAG, "  failed to allocate request header");
+        return -1;
+    }
+    int hdr_pos = snprintf(req_hdr, req_hdr_cap,
         "POST %s HTTP/1.1\r\n"
         "Host: %s\r\n"
         "Authorization: Bearer %s\r\n"
@@ -855,11 +879,14 @@ int uph_put_files_named(esp_tls_t *tls, const char *host, const char *req_path,
         req_path, host, bearer ? bearer : "",
         accept ? accept : "application/json",
         boundary, (unsigned)total_body_len);
-    if (hdr_pos <= 0 || hdr_pos >= (int)sizeof(req_hdr)) {
+    if (hdr_pos <= 0 || hdr_pos >= (int)req_hdr_cap) {
         ESP_LOGE(TAG, "  request header too long");
+        free(req_hdr);
         return -1;
     }
-    if (uph_write_all(tls, req_hdr, hdr_pos) < 0) {
+    int hdr_write = uph_write_all(tls, req_hdr, hdr_pos);
+    free(req_hdr);
+    if (hdr_write < 0) {
         if (peer_close) *peer_close = true;
         return -1;
     }

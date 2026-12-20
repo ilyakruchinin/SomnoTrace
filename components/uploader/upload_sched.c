@@ -60,10 +60,14 @@ static const char *TAG = "up_sched";
 static const int COOLDOWN_MIN[] = { 1, 5, 15, 30, 60 };
 #define N_COOLDOWN (int)(sizeof(COOLDOWN_MIN) / sizeof(COOLDOWN_MIN[0]))
 
-/* The backends run on this task: shq_http_request() alone puts a 2 KB
- * request buffer on the stack. The per-stop task this replaced used 12288, so
- * keep that proven figure rather than discovering the limit in the field. */
-#define SCHED_TASK_STACK     12288
+/* The backends run on this task. 12288 proved marginal in the field: a unit
+ * rode at 264 bytes of headroom for hours and then panicked mid-upload when a
+ * pass tipped it over — the overflow jumped the 64-byte end-of-stack watchpoint
+ * region, corrupted adjacent PSRAM heap and left the panic handler unable to
+ * even write the core dump. mbedTLS handshakes alone need several KB on top of
+ * the backends' own frames, so give the chain real margin. PSRAM is cheap;
+ * discovering the limit in the field is not. */
+#define SCHED_TASK_STACK     20480
 #define SCHED_QUEUE_LEN          8
 
 /* ── Backend runtime ──────────────────────────────────────────────── */
