@@ -159,16 +159,32 @@ int ps_activate(const ps_io_t *io, const char *code_typed, const char *replaces,
 
 /* ── Unit upload ──────────────────────────────────────────────────── */
 
+bool ps_session_set(ps_unit_t *u, const char *start, const char *stop, bool recovered)
+{
+    u->session[0] = '\0';
+    u->hashed = false;
+    if (!start || !stop || (strcmp(start, "event") && strcmp(start, "heuristic")) ||
+        (strcmp(stop, "event") && strcmp(stop, "standby") && strcmp(stop, "timeout") &&
+         strcmp(stop, "interrupted")) || (recovered && strcmp(stop, "interrupted")))
+        return false;
+    int len = snprintf(u->session, sizeof(u->session),
+                       "{\"start_reason\":\"%s\",\"stop_reason\":\"%s\",\"recovered\":%s}",
+                       start, stop, recovered ? "true" : "false");
+    return len > 0 && (size_t)len < sizeof(u->session);
+}
+
 static void content_digest(ps_unit_t *u)
 {
-    char buf[3 * (16 + PS_SHA_B64_LEN + 2)];
+    char buf[3 * (16 + PS_SHA_B64_LEN + 2) + sizeof(u->session)];
     size_t o = 0;
     for (int i = 0; i < u->n_files; i++) {
         o += (size_t)snprintf(buf + o, sizeof(buf) - o, "%s=%s\n",
                               u->files[i].slot, u->files[i].sha_b64);
     }
     uint8_t d[32];
-    ps_sha256(buf, o, d);
+    size_t n = strlen(u->session);
+    memcpy(buf + o, u->session, n);
+    ps_sha256(buf, o + n, d);
     memcpy(u->content, d, 8);
 }
 
@@ -220,6 +236,7 @@ static char *init_body(const ps_unit_t *u)
     cJSON_AddStringToObject(unit, "start", start);
     cJSON_AddStringToObject(unit, "end", end);
     cJSON_AddStringToObject(unit, "time_source", u->time_source);
+    if (u->session[0]) cJSON_AddRawToObject(unit, "session", u->session);
     cJSON_AddBoolToObject(unit, "time_corrected", strcmp(u->time_source, "corrected") == 0);
     if (u->family && u->family[0]) cJSON_AddStringToObject(unit, "family", u->family);
     if (ps_is_id(u->hw) && u->hw_v >= 1) {
@@ -486,6 +503,10 @@ static bool put_one(const ps_io_t *io, const char *batch, cJSON *put, ps_file_t 
 void ps_upload(const ps_io_t *io, ps_unit_t *u, const ps_status_t *limits, ps_result_t *r)
 {
     memset(r, 0, sizeof(*r));
+    if ((strcmp(u->kind, "cpap") == 0) != (u->session[0] != '\0')) {
+        set(r, PSO_INVALID, 0, "invalid_session");
+        return;
+    }
     if (!u->hashed && !ps_unit_hash(u)) {
         set(r, PSO_TRANSIENT, 0, "read_failed");
         return;

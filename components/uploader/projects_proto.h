@@ -97,6 +97,7 @@ typedef struct {
     char        night[11];      /* YYYY-MM-DD                                */
     int64_t     start_s, end_s;
     const char *time_source;    /* ntp | edf | corrected | rtc               */
+    char session[96];           /* canonical CPAP session provenance */
     const char *family;         /* catalog family or NULL (§9.4)             */
     char        hw[PS_ID_LEN + 1]; /* coded machine ID or "" (§11.7)        */
     int         hw_v;
@@ -106,6 +107,9 @@ typedef struct {
     uint8_t     content[8];     /* filled by ps_unit_hash                    */
     bool        hashed;
 } ps_unit_t;
+
+/* Copy only the writer's canonical observations, never arbitrary manifest JSON. */
+bool ps_session_set(ps_unit_t *u, const char *start, const char *stop, bool recovered);
 
 /* Hash every file and derive the 8-byte content digest the ledger keeps. */
 bool ps_unit_hash(ps_unit_t *u);

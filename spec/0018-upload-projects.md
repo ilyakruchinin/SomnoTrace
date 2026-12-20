@@ -62,8 +62,15 @@ different `destination_id` resets only that slot's ledger and history (new recor
 - `unit_id` = base32(HMAC-SHA256(slot `unit_salt`, `"<path>|<start>"`))[:26]: opaque, stable across retries,
   no serial or file name. `revision` increases when a unit's content changes after an accepted upload (for
   example raw PPG accepted later).
-- Only finalized CPAP sessions with a valid SNTv4 overview are sent. Non-SNTv4 recordings are recorded as
-  skipped.
+- Only finalized SNTv4 CPAP sessions with writer provenance are sent. `unit.session` is required for
+  CPAP and absent for oximetry. Example: `{"start_reason":"event","stop_reason":"standby","recovered":false}`.
+  Starts are `event` (TherapyStart) or `heuristic` (signal detection). Stops are `event` (TherapyStop),
+  `standby` (standby/cooldown), `timeout` (watchdog) or `interrupted` (split, rotation, shutdown or repair).
+  Only boot repair sets `recovered:true`; it preserves the observed start and always ends `interrupted`.
+  Neither a file repair nor a BLE gap proves continuity. This writer does not assert `resumed` or send
+  a predecessor ID. Both slots include these facts in change detection and revision identity.
+  Skip recordings lacking these observations, including old manifests and EDF-only imports. Never infer
+  a session from STR summaries. The session object contains no timestamps, identifiers or free text.
 - Canonical flash-vs-Live-PPG dedup: `oximetry_canonical.c` skips ring-flash conversion when `live_ppg`
   recordings cover ≥ 80% of its window (or leave < 30 s uncovered).
 

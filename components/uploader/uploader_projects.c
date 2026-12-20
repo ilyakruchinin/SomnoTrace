@@ -512,6 +512,7 @@ static bool file_ok(const char *path, struct stat *st)
 static uint64_t fingerprint(const ps_unit_t *u)
 {
     uint64_t h = 1469598103934665603ULL;
+    for (const char *p = u->session; *p; p++) h = (h ^ (uint8_t)*p) * 1099511628211ULL;
     for (int i = 0; i < u->n_files; i++) {
         struct stat st;
         int64_t v[2] = { -1, -1 };
@@ -982,10 +983,16 @@ static upload_result_t inst_day_end(ps_inst_t *s, const char *day, bool any)
                       cJSON_IsTrue(cJSON_GetObjectItem(j, "clock_drift_valid"));
         int64_t start = cJSON_IsNumber(js) ? (int64_t)(js->valuedouble / 1000) : 0;
         int64_t end = cJSON_IsNumber(je) ? (int64_t)(je->valuedouble / 1000) : 0;
-        cJSON_Delete(j);
-        if (strcmp(state, "active") == 0 || strcmp(state, "storage_failed") == 0 ||
-            strncmp(state, "aborted_", 8) == 0)
+        const char *sr = cJSON_GetStringValue(cJSON_GetObjectItem(j, "start_reason"));
+        const char *er = cJSON_GetStringValue(cJSON_GetObjectItem(j, "stop_reason"));
+        const cJSON *recovered = cJSON_GetObjectItem(j, "recovered");
+        if (!strcmp(state, "active") || !strcmp(state, "storage_failed") ||
+            !strncmp(state, "aborted_", 8) || !cJSON_IsBool(recovered) ||
+            !ps_session_set(&u, sr, er, cJSON_IsTrue(recovered))) {
+            cJSON_Delete(j);
             continue;
+        }
+        cJSON_Delete(j);
         if (start <= 0 || end <= start || !history_ok(s, start, night)) continue;
 
         struct stat st;

@@ -163,6 +163,15 @@ static int srv_init(const char *json, char **resp)
     const char *key = cJSON_GetObjectItem(j, "idempotency_key")->valuestring;
     const char *uid = cJSON_GetObjectItem(unit, "unit_id")->valuestring;
     int rev = cJSON_GetObjectItem(unit, "revision")->valueint;
+    cJSON *session = cJSON_GetObjectItem(unit, "session");
+    if (!strcmp(cJSON_GetObjectItem(unit, "kind")->valuestring, "cpap")) {
+        CHECK(cJSON_IsObject(session) && cJSON_GetArraySize(session) == 3);
+        CHECK(cJSON_IsString(cJSON_GetObjectItem(session, "start_reason")));
+        CHECK(cJSON_IsString(cJSON_GetObjectItem(session, "stop_reason")));
+        CHECK(cJSON_IsBool(cJSON_GetObjectItem(session, "recovered")));
+    } else {
+        CHECK(!session);
+    }
     int st = 200;
     if (!ps_is_id(key) || !ps_is_id(uid) || rev < 1 ||
         !cJSON_IsBool(cJSON_GetObjectItem(unit, "time_corrected"))) {
@@ -395,6 +404,7 @@ static void unit_cpap(ps_unit_t *u, const char *uid, int rev, const char *idem)
     snprintf(paths[0], sizeof(paths[0]), "%s/ov.snt", dir);
     snprintf(paths[1], sizeof(paths[1]), "%s/fl.snt", dir);
     u->kind = "cpap";
+    CHECK(ps_session_set(u, "event", "event", false));
     u->unit_id = uid;
     u->revision = rev;
     strcpy(u->night, "2026-12-17");
@@ -441,6 +451,16 @@ static void test_happy_and_duplicate(void)
     write_file("fl.snt", "flow-1");
     ps_unit_t u;
     ps_result_t r;
+    unit_cpap(&u, U1, 1, K1);
+    CHECK(ps_unit_hash(&u));
+    uint8_t original[sizeof(u.content)];
+    memcpy(original, u.content, sizeof(original));
+    CHECK(ps_session_set(&u, "heuristic", "interrupted", true));
+    CHECK(ps_unit_hash(&u) && memcmp(original, u.content, sizeof(original)) != 0);
+    CHECK(!ps_session_set(&u, "event", "event", true));
+    CHECK(!ps_session_set(&u, "unknown", "standby", false));
+    ps_upload(&IO, &u, NULL, &r);
+    CHECK(r.o == PSO_INVALID && S.put_calls == 0);
     unit_cpap(&u, U1, 1, K1);
     ps_upload(&IO, &u, NULL, &r);
     CHECK(r.o == PSO_SEALED && ps_is_id(r.receipt));

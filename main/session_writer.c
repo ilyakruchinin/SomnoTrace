@@ -250,6 +250,8 @@ struct session_writer {
     /* ── identity (set by producer at create, dir/id finalised by worker) */
     char     dir[MAX_SESSION_DIR_LEN];
     char     session_id[40];
+    bool     event_start;
+    const char *stop_reason;
     int64_t  start_time_us;
     int64_t  start_epoch_ms;
     int64_t  end_time_us;
@@ -782,6 +784,14 @@ static void storage_open(session_writer_t *s)
         ok = (snt4_writer_write_meta(s->w_overview, meta) == 0);
     }
 
+    /* Save start provenance before a reset can force boot-time recovery. */
+    snprintf(path, sizeof(path), "%s/%s_session.json", s->dir, s->session_id);
+    FILE *active = fopen(path, "w");
+    bool saved = active && fprintf(active, "{\"state\":\"active\",\"start_reason\":\"%s\"}",
+                                   s->event_start ? "event" : "heuristic") > 0 &&
+                 fflush(active) == 0 && fsync(fileno(active)) == 0;
+    if (active && fclose(active) != 0) saved = false;
+    if (!saved) ESP_LOGW(TAG, "cannot persist session origin for boot recovery");
     snprintf(path, sizeof(path), "%s/%s.ckpt", s->dir, s->session_id);
     s->f_ckpt = fopen(path, "wb+");
     if (!s->f_ckpt) ESP_LOGW(TAG, "failed to open checkpoint file (non-fatal)");
@@ -960,6 +970,10 @@ static void write_manifest(session_writer_t *s, const char *state)
 
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "id", s->session_id);
+    cJSON_AddStringToObject(root, "start_reason", s->event_start ? "event" : "heuristic");
+    cJSON_AddStringToObject(root, "stop_reason", s->stop_reason ? s->stop_reason :
+                            strcmp(state, "timed_out") == 0 ? "timeout" : "interrupted");
+    cJSON_AddBoolToObject(root, "recovered", false);
     cJSON_AddNumberToObject(root, "start_epoch_ms", (double)s->start_epoch_ms);
     if (s->end_epoch_ms > 0)
         cJSON_AddNumberToObject(root, "end_epoch_ms", (double)s->end_epoch_ms);
@@ -1939,7 +1953,7 @@ esp_err_t session_writer_init(void)
     return ESP_OK;
 }
 
-session_writer_t *session_writer_start(void)
+static session_writer_t *start_recording(bool event_start)
 {
     if (!s_ready) {
         ESP_LOGE(TAG, "cannot start session: writer not initialised");
@@ -1969,6 +1983,7 @@ session_writer_t *session_writer_start(void)
     if (!s) s = calloc(1, sizeof(session_writer_t));
     if (!s) return NULL;
 
+    s->event_start = event_start;
     s->fill_mutex = xSemaphoreCreateMutex();
     if (!s->fill_mutex) { free(s); return NULL; }
     if (!batch_pool_create(s)) {
@@ -2030,6 +2045,11 @@ session_writer_t *session_writer_start(void)
     }
 
     return s;
+}
+
+session_writer_t *session_writer_start(void)
+{
+    return start_recording(false);
 }
 
 /* Request finalisation.  Never performs I/O or BLE work in the caller's
@@ -2679,6 +2699,7 @@ void session_writer_on_notification(session_writer_t *s, const cJSON *msg)
             therapy_alert_on_therapy_stop();
             mqtt_manager_on_therapy_stop();
             if (s && s->active) {
+                s->stop_reason = "event";
                 write_event(s, msg);
                 sw_request_finalize(s, "completed",
                                     sw_now_epoch_ms(), true);
@@ -2723,7 +2744,7 @@ void session_writer_on_notification(session_writer_t *s, const cJSON *msg)
 
             bool opened_new = (!s || !s->active);
             if (opened_new) {
-                s = session_writer_start();
+                s = start_recording(true);
             }
             if (s) {
                 if (opened_new) {
@@ -2782,6 +2803,7 @@ void session_writer_on_notification(session_writer_t *s, const cJSON *msg)
             mqtt_manager_on_therapy_stop();
             if (s && s->active) {
                 ESP_LOGI(TAG, "finalizing therapy session on CooldownStarted");
+                s->stop_reason = "standby";
                 write_event(s, msg);
                 sw_request_finalize(s, "completed",
                                     sw_now_epoch_ms(), true);
@@ -2799,6 +2821,7 @@ void session_writer_on_notification(session_writer_t *s, const cJSON *msg)
             sw_detect_on_standby_start(&s_detect);
             if (s && s->active) {
                 ESP_LOGI(TAG, "finalizing therapy session on StandbyStarted");
+                s->stop_reason = "standby";
                 bsp_display_set_therapy_active(false);
                 therapy_alert_on_therapy_stop();
                 mqtt_manager_on_therapy_stop();
@@ -3079,7 +3102,7 @@ static bool drift_from_events(const char *events_path, int64_t *out_drift,
 /* Read an existing manifest and decide whether the session is already
  * final.  Presence alone must not suppress recovery: a crash can leave a
  * truncated or half-written file. */
-static bool manifest_is_final(const char *path)
+static bool manifest_is_final(const char *path, const char **start_reason)
 {
     FILE *f = fopen(path, "r");
     if (!f) return false;
@@ -3101,6 +3124,9 @@ static bool manifest_is_final(const char *path)
                  path);
         return false;
     }
+    const char *reason = cJSON_GetStringValue(cJSON_GetObjectItem(root, "start_reason"));
+    if (reason && !strcmp(reason, "event")) *start_reason = "event";
+    if (reason && !strcmp(reason, "heuristic")) *start_reason = "heuristic";
     cJSON *state = cJSON_GetObjectItem(root, "state");
     bool final = false;
     if (state && cJSON_IsString(state)) {
@@ -3273,7 +3299,8 @@ void session_writer_recover(void)
 
             snprintf(ctx->json_path, sizeof(ctx->json_path), "%s/%s_session.json",
                      ctx->day_path, ctx->prefix);
-            if (manifest_is_final(ctx->json_path)) continue;
+            const char *start_reason = NULL;
+            if (manifest_is_final(ctx->json_path, &start_reason)) continue;
 
             ESP_LOGW(TAG, "found interrupted session: %s/%s — recovering",
                      ent->d_name, ctx->prefix);
@@ -3462,6 +3489,9 @@ void session_writer_recover(void)
             fprintf(f, "{\"id\":\"%s\",\"state\":\"interrupted\","
                        "\"start_epoch_ms\":%lld",
                     ctx->prefix, (long long)start_epoch_ms);
+            if (start_reason)
+                fprintf(f, ",\"start_reason\":\"%s\",\"stop_reason\":\"interrupted\",\"recovered\":true",
+                        start_reason);
             if (end_epoch_ms > 0)
                 fprintf(f, ",\"end_epoch_ms\":%lld", (long long)end_epoch_ms);
             fprintf(f, ",\"end_source\":\"%s\"", end_source);
