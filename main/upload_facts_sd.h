@@ -25,5 +25,5 @@
 #pragma once
 
 /* Registers the providers the Project S uploader asks for each recording's
- * family, settings/1 and machine serial, and for the portal's machine list. */
+ * family, settings/2 and machine serial, and for the portal's machine list. */
 void upload_facts_register(void);

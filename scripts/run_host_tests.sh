@@ -196,7 +196,7 @@ if [ -n "$CJ_INC" ]; then
 else
     skip_test projects_proto_test "no cJSON"
 fi
-# Machine codes against spec/test-vectors/hw-v1.json, settings/1 and families.
+# Machine codes and settings/2 against spec/test-vectors, and families.
 if [ -n "$CJ_INC" ]; then
     run_test upload_facts_test $CJ_INC -I"$UPLOADER_DIR" -I"$MAIN_DIR" scripts/upload_facts_test.c \
         "$MAIN_DIR/upload_facts.c" "$UPLOADER_DIR/projects_core.c" \

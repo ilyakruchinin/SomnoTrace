@@ -31,18 +31,11 @@
 #define UPLOAD_FACTS_AS10 10
 #define UPLOAD_FACTS_AS11 11
 
-/* STR settings indices (edf_data_dict.h g_str_signals) used for settings/1. */
-enum {
-    UF_STR_MODE = 5, UF_STR_C_PRESS = 7, UF_STR_AS_MAX = 9, UF_STR_AS_MIN = 10,
-    UF_STR_AFH_MAX = 12, UF_STR_AFH_MIN = 13, UF_STR_RAMP_ENABLE = 60,
-    UF_STR_RAMP_TIME = 61, UF_STR_EPR_ENABLE = 63, UF_STR_EPR_LEVEL = 64,
-    UF_STR_MASK = 69, UF_STR_SETTINGS_END = 76,
-};
-
-/* settings/1 from one day's resolved STR settings values (EDF digital, -1 =
- * absent).  AS10 enums are 0-based, AS11 enums 1-based (spec 0002 §4.3.4).
- * False when the mode is absent or not one the catalog knows. */
-bool upload_facts_settings_from_str(int platform, const int16_t *v, ps_settings_t *out);
+/* settings/2 from one Series 11 session's STR settings values (EDF digital,
+ * -1 = absent, indices of edf_data_dict.h g_str_signals up to S.Temp).  False
+ * when the mode is absent or not one the catalog knows. */
+#define UPLOAD_FACTS_STR_COUNT 76
+bool upload_facts_settings_from_str(const int16_t *v, ps_settings_t *out);
 
 /* Catalog family from the machine's own identification: the platform and a
  * product name that names the model.  NULL when either is missing or they

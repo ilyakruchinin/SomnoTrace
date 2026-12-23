@@ -527,20 +527,20 @@ static uint64_t fingerprint(const ps_unit_t *u)
     return h;
 }
 
-/* settings/1 for one session (§9.10), kept on the card so the ledger's
+/* settings/2 for one session (§9.10), kept on the card so the ledger's
  * change detector and the digests see it like any other slot file.  Written
- * only when its content changes; removed when the session has none. */
+ * only when its content changes; removed when the session has none.  `json`
+ * is scratch for PS_SETTINGS_JSON_CAP bytes. */
 static bool settings_file(const char *day, const char *sid, const ps_settings_t *st,
-                          char *path, size_t cap)
+                          char *json, char *path, size_t cap)
 {
-    char json[512];
-    size_t n = st ? ps_settings_json(st, json, sizeof(json)) : 0;
+    size_t n = st ? ps_settings_json(st, json, PS_SETTINGS_JSON_CAP) : 0;
     snprintf(path, cap, "%s/%s_%s.json", PS_SETTINGS_DIR, day, sid);
     if (n == 0) {
         unlink(path);
         return false;
     }
-    char *old = read_small(path, sizeof(json));
+    char *old = read_small(path, PS_SETTINGS_JSON_CAP);
     bool same = old && strlen(old) == n && memcmp(old, json, n) == 0;
     free(old);
     if (same) return true;
@@ -963,10 +963,10 @@ static upload_result_t inst_day_end(ps_inst_t *s, const char *day, bool any)
     int considered = 0;
     upload_result_t out = UPLOAD_OK;
     char *ov = malloc(PS_PATH_MAX), *fl = malloc(PS_PATH_MAX), *sj = malloc(PS_PATH_MAX);
-    char *setp = malloc(PS_PATH_MAX);
+    char *setp = malloc(PS_PATH_MAX), *json = malloc(PS_SETTINGS_JSON_CAP);
     projects_facts_t *facts = malloc(sizeof(*facts));
-    if (!ov || !fl || !sj || !setp || !facts) {
-        free(ov); free(fl); free(sj); free(setp); free(facts); free(sids);
+    if (!ov || !fl || !sj || !setp || !json || !facts) {
+        free(ov); free(fl); free(sj); free(setp); free(json); free(facts); free(sids);
         return UPLOAD_ERR_TRANSIENT;
     }
     for (int i = 0; i < n && out == UPLOAD_OK; i++) {
@@ -1017,14 +1017,14 @@ static upload_result_t inst_day_end(ps_inst_t *s, const char *day, bool any)
         u.files[0] = (ps_file_t){ .slot = "overview", .path = ov };
         u.files[1] = (ps_file_t){ .slot = "flow", .path = fl };
         if (settings_file(day, sids[i], facts->has_settings ? &facts->settings : NULL,
-                          setp, PS_PATH_MAX))
+                          json, setp, PS_PATH_MAX))
             u.files[u.n_files++] = (ps_file_t){ .slot = "settings", .path = setp };
         u.hashed = false;
         char local[PS_PATH_MAX];
         snprintf(local, sizeof(local), "%s/%s", dir, sids[i]);
         out = to_result(run_unit(s, &io, &u, local, night, false));
     }
-    free(ov); free(fl); free(sj); free(setp); free(facts); free(sids);
+    free(ov); free(fl); free(sj); free(setp); free(json); free(facts); free(sids);
     if (out == UPLOAD_OK && considered == 0) return UPLOAD_SKIPPED;
     return out;
 }

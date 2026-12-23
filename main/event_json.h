@@ -26,7 +26,7 @@
  *
  * cJSON_AddNumberToObject stores a double and prints it with %.15g/%.17g, so
  * a 16-digit epoch-microsecond time came out as 1.796577901443e+15: a float
- * in exponent form. The SomnoClub upload validator requires integers and
+ * in exponent form. The server's upload validator requires integers and
  * rejected every CPAP unit that carried events. Writing the two fields as raw
  * decimal text keeps them exact and integral whatever their size.
  *

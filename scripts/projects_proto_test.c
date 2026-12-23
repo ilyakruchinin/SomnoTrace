@@ -707,8 +707,8 @@ static void test_typed_fields(void)
     srv_reset();
     write_file("ov.snt", "overview-t");
     write_file("fl.snt", "flow-t");
-    write_file("se.json", "{\"schema\":\"settings/1\",\"mode\":\"cpap\",\"pressure_set\":9.0,"
-               "\"pressure_min\":null,\"pressure_max\":null,\"epr\":2,\"ramp_min\":0,\"mask\":null}");
+    write_file("se.json", "{\"schema\":\"settings/2\",\"mode\":\"cpap\",\"pressure\":9.0,"
+               "\"epr\":2,\"epr_type\":\"full_time\",\"ramp_min\":0}");
     ps_unit_t u;
     ps_result_t r;
     unit_cpap(&u, U1, 1, K1);

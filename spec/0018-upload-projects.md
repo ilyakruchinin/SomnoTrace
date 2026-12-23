@@ -3,7 +3,7 @@
 - **Status:** Implemented
 - **Author(s):** Ilya Kruchinin (@ilyakruchinin)
 - **Created:** 2026-12-08
-- **Last updated:** 2026-12-19
+- **Last updated:** 2026-12-23
 - **Related specs:** `0004-upload-smb.md`, `0005-upload-sleephq.md`, `0017-live-ppg-recording-and-format.md`
 
 ## 1. Summary
@@ -107,7 +107,7 @@ Oximetry times from the ring's own header are sent as `ntp` (SomnoTrace sets the
 times recovered from file names as `rtc`. CPAP sessions are `ntp` when `_session.json` has a usable drift
 estimate, otherwise `rtc`.
 
-### 4.5 Settings (`settings/1`) and family
+### 4.5 Settings (`settings/2`) and family
 
 For each CPAP session the uploader asks `upload_facts_sd.c` for the session's facts:
 
@@ -116,25 +116,69 @@ For each CPAP session the uploader asks `upload_facts_sd.c` for the session's fa
   verified import manifest (`source_identity_verified`, `source_serial`, `source_device_family`) for an
   imported one. If `_ident.json` or `<session>.live.settings.json` names another serial, the identity is
   unknown. The machine paired now is never used.
-- **Family** (`unit.family`): `airsense11`, `airsense10` or `aircurve10`, only when the platform and the
-  identification's product name agree (`upload_facts_cpap_family()`). Never derived from the therapy mode.
-  `dreamstation` is never sent (no such source).
-- **Settings**: `edf_summary_day_settings()` runs the same scoped resolver and gates STR.edf uses for that
-  session's day (native record, imported record, verified live capture) and returns the STR settings values.
-  `upload_facts_settings_from_str()` maps them (AS10 enums 0-based, AS11 1-based) to:
+- **Family** (`unit.family`): `airsense11`, `aircurve11`, `airsense10` or `aircurve10`, only when the platform
+  and the identification's product name agree (`upload_facts_cpap_family()`). Never derived from the therapy
+  mode.
+- **Settings** (Series 11 only; imported nights, and with them every Series 10 night, are not uploaded, §4.2):
+  `edf_summary_session_settings()` returns one session's settings as STR settings values.
+  1. If any session of the day has a live capture (`<session>.live.settings.json`), each session uses only its
+     own, verified for that day, session and machine. A session without one has no settings.
+  2. Otherwise every session uses the day's verified imported or native record, through the same resolver and
+     gates as STR.edf.
+
+  The two sources are never mixed within a day, so a difference between two sessions is a real change of
+  settings. STR.edf keeps its own rule for days with a change (`docs/settings-history.md`).
+- **File**: `upload_facts_settings_from_str()` maps the values and `ps_settings_json()` writes them:
 
   ```json
-  {"schema":"settings/1","mode":"apap","pressure_set":null,"pressure_min":7.0,"pressure_max":12.0,"epr":2,"ramp_min":15,"mask":"nasal"}
+  {"schema":"settings/2","mode":"apap","pressure_min":7.0,"pressure_max":12.0,"epr":2,"epr_type":"full_time","response":"standard","ramp_min":15,"ramp_pressure":4.0,"humidity":4,"climate":"auto","tube_temp_mode":"on","tube_temp":26.7,"mask":"nasal","smart_start":"on","ab_filter":"no","patient_view":"advanced"}
   ```
 
-  Keys in this order, compact, `null` for unknown. `mode`: `cpap` (CPAP), `apap` (AutoSet, AutoSet for
-  Her), `bilevel` (S, ST, T, VAuto, iVAPS, PAC), `asv` (ASV, ASVAuto); any other mode means no file.
-  Pressures (cmH₂O, at most two decimals, 0–30) only for the mode that has them: `cpap` → `pressure_set`;
-  `apap` → `pressure_min`/`pressure_max`; `bilevel`/`asv` → none. `epr` 0 = off, 1–3 = level, `null` when
-  EPR is on but the level is unknown or EPR is unknown. `ramp_min` 0 = off, minutes when on, `"auto"`.
-  `mask` `full_face`/`nasal`/`pillows`; pediatric and unknown masks are `null`. A value outside its bounds is
-  `null`, never clamped.
-- When the resolver has no trustworthy settings for the day, the slot is left out.
+  Compact, keys in the order below, unknown keys left out. A value outside its bounds is left out, never
+  clamped. `mode`: `cpap`, `apap`, `apap_her`, `s`, `st`, `t`, `vauto`, `asv`, `asvauto`, `ivaps`, `pac`; any
+  other mode means no file.
+
+  | Key | Values | Modes |
+  |---|---|---|
+  | `pressure` | 0–30 cmH₂O | cpap |
+  | `pressure_min`, `pressure_max` | 0–30 | apap, apap_her |
+  | `ipap` | 0–30 | s, st, t |
+  | `epap` | 0–30 | s, st, t, asv |
+  | `ipap_max` | 0–30 | vauto |
+  | `epap_min` | 0–30 | vauto, asvauto |
+  | `epap_max` | 0–30 | asvauto |
+  | `ps` | 0–30 | vauto |
+  | `ps_min`, `ps_max` | 0–30 | asv, asvauto |
+  | `resp_rate` | 0–50 /min, one decimal | st, t |
+  | `ti_min`, `ti_max` | 0–4 s | s, st, vauto |
+  | `ti` | 0–4 s | t |
+  | `rise_ms` | 0–2000 ms, 0 = off or minimum | s, st, t |
+  | `trigger`, `cycle` | `very_low`, `low`, `medium`, `high`, `very_high` | s, st, vauto |
+  | `easy_breathe` | `off`, `on` | s |
+  | `epr` | 0–3, 0 = off | cpap, apap, apap_her |
+  | `epr_type` | `full_time`, `ramp_only` | cpap, apap, apap_her |
+  | `response` | `standard`, `soft` | apap |
+  | `ramp_min` | 0–60 min, 0 = off, or `"auto"` | all |
+  | `ramp_pressure` | 0–30 cmH₂O | all except ivaps, pac |
+  | `humidity` | 0–8, 0 = off | all |
+  | `climate` | `auto`, `manual` | all |
+  | `tube_temp_mode` | `off`, `on`, `auto` | all |
+  | `tube_temp` | 15.0–31.0 °C, one decimal | all |
+  | `mask` | `full_face`, `nasal`, `pillows` | all |
+  | `smart_start` | `off`, `on` | all |
+  | `ab_filter` | `no`, `yes` | all |
+  | `patient_view` | `advanced`, `simple` | all |
+
+  Pressures and times in seconds have at most two decimals and at least one.
+
+  The machine keeps old values behind a switched-off feature, so off is written as off: `humidity`, `rise_ms`,
+  `epr` and `ramp_min` become 0, `epr_type` and `ramp_pressure` are left out, and `tube_temp` is sent only when
+  `tube_temp_mode` is `on`. EPR is off when either of the machine's two EPR switches is off. A feature that is
+  on with an unusable level (rise time under 100 ms, for example) is left out, not written as off. Pediatric
+  and unknown masks are left out. iVAPS and PAC send comfort and equipment settings only.
+- **Shared examples**: `spec/test-vectors/settings-v2.json` holds one or more files per mode, byte for byte.
+  The destination's server tests accept the same files. Change both copies together.
+- When a session has no trustworthy settings, the slot is left out.
 - The file is written only when its content changes, so the ledger's change detector sees a new or changed
   file like any other slot file: settings that appear (or change) after a session was accepted send the unit
   again as `revision + 1` with all its slots. There is no settings-only upload. A new session re-checks its
@@ -177,8 +221,11 @@ paired with and that ring's advertised name is a Wellue/Viatom ring model (`O2Ri
 - [x] No service name or preset destination in tracked files or the built binary (`scripts/check_naming.sh`).
 - [x] Coded machine IDs match `spec/test-vectors/hw-v1.json`, including rejected serials, two accounts and
       re-pairing (`scripts/upload_facts_test.c`).
-- [x] `settings/1` is byte-exact for fixed input; each mode, unknown versus off and a missing resolver result
-      are tested (`scripts/upload_facts_test.c`).
+- [x] `settings/2` matches `spec/test-vectors/settings-v2.json` byte for byte; every mode, option and bound,
+      unknown versus off, old values behind a switched-off feature and the largest file of each mode are tested
+      (`scripts/upload_facts_test.c`).
+- [x] Sessions with different settings each send their own, and captures are never mixed with a daily record
+      (`scripts/edf_gen_test.c`).
 - [x] `family`, `source` and the `settings` slot are sent only when known (`scripts/projects_proto_test.c`).
 
 ## 6. Security / privacy considerations
@@ -191,10 +238,12 @@ paired with and that ring's advertised name is a Wellue/Viatom ring model (`O2Ri
 - Codes, pairing requests, bearers and digests are not logged.
 - Uploads use short-lived presigned PUT URLs bound to the exact size and SHA-256 checksum.
 - Machine and ring serials stay on the device. Only the per-account coded ID is sent; `hw_key` is kept in
-  the slot's NVS namespace, never logged or shown. `settings/1` has a fixed key set, so it cannot carry a
-  serial (the destination rejects any unknown key).
+  the slot's NVS namespace, never logged or shown. `settings/2` has a fixed key set with
+  fixed options and bounded numbers, so it cannot carry a serial.
 
 ## 7. Changelog
+
+- 2026-12-23: `settings/2` replaces `settings/1`: every therapy mode with its own settings, comfort and equipment settings, one file per session from that session's own capture, and `aircurve11`. Series 11 only.
 
 - 2026-12-19: `settings/1` slot, `unit.family` and `unit.source` (coded machine IDs from a per-slot `hw_key`); the portal lists machines with serial ending and code.
 

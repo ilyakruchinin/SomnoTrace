@@ -4195,6 +4195,87 @@ static void test_snt4_v2_differential(void)
     free(sa2_inter); free(pld_pl); free(pld_inter);
 }
 
+/* Settings for uploads: each session's own capture, or the day's imported
+ * record when no session has one.  Never both in one day. */
+static void write_session_capture(const char *day, const char *sid, const char *marked_sid,
+                                  double pressure)
+{
+    char path[600], body[300];
+    snprintf(path, sizeof(path), "%s/%s/%s.live.settings.json", SD_STREAMS_DIR, day, sid);
+    snprintf(body, sizeof(body),
+             "{\"SettingProfiles\":{\"ActiveProfiles\":{\"TherapyProfile\":\"CpapProfile\"},"
+             "\"TherapyProfiles\":{\"CpapProfile\":{\"SetPressure\":%.1f}}}}", pressure);
+    cJSON *c = cJSON_Parse(body);
+    CHECK(c && settings_provenance_set(c, SETTINGS_SOURCE_LIVE, day, marked_sid), "mark capture");
+    char *json = cJSON_PrintUnformatted(c);
+    write_text(path, json);
+    free(json);
+    cJSON_Delete(c);
+}
+
+static void expect_session_settings(const char *what, const char *day, const char *sid,
+                                    const char *serial, int pressure_x50)
+{
+    int16_t v[STR_DATA_COUNT];
+    bool have = true;
+    esp_err_t err = edf_summary_session_settings(day, sid, serial, v, &have);
+    CHECK(err == ESP_OK, "%s: error %d", what, (int)err);
+    CHECK(have == (pressure_x50 >= 0) && v[7] == pressure_x50,
+          "%s: have=%d pressure=%d want %d", what, (int)have, v[7], pressure_x50);
+}
+
+static void test_session_settings_for_upload(void)
+{
+    set_tz("UTC");
+    const char *day = "20260312", *machine = "fixture-machine";
+    const char *sids[] = { "s1", "s2", "s3" };
+    char path[600];
+    reset_day_state(day);
+    for (int i = 0; i < 3; i++) {
+        snprintf(path, sizeof(path), "%s/%s/%s_session.json", SD_STREAMS_DIR, day, sids[i]);
+        write_text(path, "{}");
+        snprintf(path, sizeof(path), "%s/%s/%s_ident.json", SD_STREAMS_DIR, day, sids[i]);
+        write_live_ident(path, day, sids[i]);
+    }
+    expect_session_settings("nothing saved", day, "s1", machine, -1);
+
+    /* An imported record that covers the whole day applies to every session. */
+    cJSON *rec = cJSON_Parse(
+        "{\"SettingProfiles\":{\"ActiveProfiles\":{\"TherapyProfile\":\"CpapProfile\"},"
+        "\"TherapyProfiles\":{\"CpapProfile\":{\"SetPressure\":12}}}}");
+    CHECK(rec && settings_provenance_set(rec, SETTINGS_SOURCE_IMPORTED_STR, day, NULL) &&
+          settings_provenance_set_serial(rec, machine) &&
+          settings_provenance_set_family(rec, SETTINGS_FAMILY_AS11) &&
+          settings_provenance_record_sessions(rec, day), "imported record");
+    char *json = cJSON_PrintUnformatted(rec);
+    snprintf(path, sizeof(path), "%s/%s.imported.settings.json", SD_SUMMARIES_DIR, day);
+    write_text(path, json);
+    free(json);
+    cJSON_Delete(rec);
+    expect_session_settings("imported, first", day, "s1", machine, 600);
+    expect_session_settings("imported, last", day, "s3", machine, 600);
+    expect_session_settings("imported, other machine", day, "s1", "different-machine", -1);
+    expect_session_settings("unknown machine", day, "s1", "", -1);
+
+    /* A change during the night: each session keeps its own value, and one
+     * without a capture has none instead of the day's record. */
+    write_session_capture(day, "s1", "s1", 8.0);
+    write_session_capture(day, "s2", "s2", 10.0);
+    expect_session_settings("own capture, first", day, "s1", machine, 400);
+    expect_session_settings("own capture, second", day, "s2", machine, 500);
+    expect_session_settings("no capture beside captures", day, "s3", machine, -1);
+    expect_session_settings("capture, other machine", day, "s1", "different-machine", -1);
+
+    write_session_capture(day, "s3", "s1", 8.0);
+    expect_session_settings("capture borrowed from another session", day, "s3", machine, -1);
+    snprintf(path, sizeof(path), "%s/%s/s3.live.settings.json", SD_STREAMS_DIR, day);
+    write_text(path, "{\"SettingProfiles\":");
+    expect_session_settings("unreadable capture", day, "s3", machine, -1);
+    expect_session_settings("its neighbour", day, "s1", machine, 400);
+    expect_session_settings("a day without a folder", "20260313", "s1", machine, -1);
+    reset_day_state(day);
+}
+
 int main(void)
 {
     snprintf(g_root, sizeof(g_root), "%s/snt_edf_test_XXXXXX",
@@ -4330,6 +4411,9 @@ int main(void)
         test_str_skips_corrupt_and_empty_spools, NULL);
     run("SNTv4 produces byte-identical BRP/SA2/PLD EDFs to SNTv2",
         test_snt4_v2_differential, NULL);
+
+    run("uploads take each session's own settings, never mixed with a daily record",
+        test_session_settings_for_upload, NULL);
 
     if (!getenv("KEEP_TEST_TREE")) rmtree(g_root);
     else printf("test tree kept at %s\n", g_root);

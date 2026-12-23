@@ -41,8 +41,8 @@ bool ox_store_load_paired(char *serial, size_t serial_sz,
                           char *driver, size_t driver_sz,
                           char *ble_name, size_t ble_name_sz);
 
-/* A CPAP session: identity from its own records, settings from the scoped
- * resolver for its day.  Nothing is guessed: unknown stays empty. */
+/* A CPAP session: identity from its own records, settings from its own capture
+ * or its day's imported record.  Nothing is guessed: unknown stays empty. */
 static bool cpap_facts(const char *day, const char *session_id, projects_facts_t *out)
 {
     char product[48];
@@ -52,15 +52,13 @@ static bool cpap_facts(const char *day, const char *session_id, projects_facts_t
     if (!out->serial[0]) return true;
     out->family = upload_facts_cpap_family(platform, product);
 
+    if (platform != SETTINGS_FAMILY_AS11) return true;
+
     int16_t *v = malloc(STR_DATA_COUNT * sizeof(int16_t));
-    if (!v) {
-        memset(out->serial, 0, sizeof(out->serial));
-        return false;
-    }
     bool have = false;
-    esp_err_t e = edf_summary_day_settings(day, session_id, out->serial, platform, v, &have);
-    out->has_settings = e == ESP_OK && have &&
-                        upload_facts_settings_from_str(platform, v, &out->settings);
+    esp_err_t e = v ? edf_summary_session_settings(day, session_id, out->serial, v, &have)
+                    : ESP_ERR_NO_MEM;
+    out->has_settings = e == ESP_OK && have && upload_facts_settings_from_str(v, &out->settings);
     free(v);
     if (e == ESP_ERR_NO_MEM) {
         memset(out->serial, 0, sizeof(out->serial));

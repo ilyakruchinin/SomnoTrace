@@ -158,35 +158,54 @@ bool ps_hw_id(const uint8_t key[PS_HW_KEY_LEN], int key_v, const char *kind,
 /* First 4 characters of hw, uppercased.  `out` holds PS_CODE_SHOW + 1. */
 void ps_display_code(const char *hw, char *out, size_t cap);
 
-/* ── settings/1 (§9.10) ───────────────────────────────────────────── */
+/* ── settings/2 (§9.10) ───────────────────────────────────────────── */
 
 typedef enum {
-    PS_MODE_UNKNOWN = 0, PS_MODE_CPAP, PS_MODE_APAP, PS_MODE_BILEVEL, PS_MODE_ASV,
+    PS_MODE_UNKNOWN = 0, PS_MODE_CPAP, PS_MODE_APAP, PS_MODE_APAP_HER, PS_MODE_S,
+    PS_MODE_ST, PS_MODE_T, PS_MODE_VAUTO, PS_MODE_ASV, PS_MODE_ASVAUTO,
+    PS_MODE_IVAPS, PS_MODE_PAC,
+    PS_MODE_COUNT
 } ps_mode_t;
 
+/* Every setting, in the order the file lists them. */
 typedef enum {
-    PS_MASK_UNKNOWN = 0, PS_MASK_FULL_FACE, PS_MASK_NASAL, PS_MASK_PILLOWS,
-} ps_mask_t;
+    PS_SET_PRESSURE = 0, PS_SET_PRESSURE_MIN, PS_SET_PRESSURE_MAX, PS_SET_IPAP,
+    PS_SET_EPAP, PS_SET_IPAP_MAX, PS_SET_EPAP_MIN, PS_SET_EPAP_MAX, PS_SET_PS,
+    PS_SET_PS_MIN, PS_SET_PS_MAX, PS_SET_RESP_RATE, PS_SET_TI_MIN, PS_SET_TI_MAX,
+    PS_SET_TI, PS_SET_RISE_MS, PS_SET_TRIGGER, PS_SET_CYCLE, PS_SET_EASY_BREATHE,
+    PS_SET_EPR, PS_SET_EPR_TYPE, PS_SET_RESPONSE, PS_SET_RAMP_MIN,
+    PS_SET_RAMP_PRESSURE, PS_SET_HUMIDITY, PS_SET_CLIMATE, PS_SET_TUBE_TEMP_MODE,
+    PS_SET_TUBE_TEMP, PS_SET_MASK, PS_SET_SMART_START, PS_SET_AB_FILTER,
+    PS_SET_PATIENT_VIEW,
+    PS_SET_COUNT
+} ps_setting_t;
 
-#define PS_SET_UNKNOWN   (-1)   /* any numeric field: not known              */
+/* Option values. */
+enum { PS_OFF = 0, PS_ON, PS_AUTO };              /* easy_breathe, smart_start, tube_temp_mode */
+enum { PS_VERY_LOW = 0, PS_LOW, PS_MEDIUM, PS_HIGH, PS_VERY_HIGH };          /* trigger, cycle */
+enum { PS_EPR_FULL_TIME = 0, PS_EPR_RAMP_ONLY };
+enum { PS_RESPONSE_STANDARD = 0, PS_RESPONSE_SOFT };
+enum { PS_CLIMATE_AUTO = 0, PS_CLIMATE_MANUAL };
+enum { PS_MASK_FULL_FACE = 0, PS_MASK_NASAL, PS_MASK_PILLOWS };
+enum { PS_FILTER_NO = 0, PS_FILTER_YES };
+enum { PS_VIEW_ADVANCED = 0, PS_VIEW_SIMPLE };
+
+#define PS_SET_UNKNOWN   (-1)   /* any setting: not known, left out          */
 #define PS_RAMP_AUTO     (-2)   /* ramp_min: "auto"                          */
-#define PS_SETTINGS_MAX  16384  /* slot limit                                */
+#define PS_SETTINGS_JSON_CAP 1024  /* the largest file is under 512 bytes    */
 
-/* One session's settings.  Pressures are cmH2O x 100. */
+/* One session's settings.  Pressures and times in seconds are x 100, breath
+ * rate and tube temperature x 10, options one of the values above. */
 typedef struct {
     ps_mode_t mode;
-    int       pressure_set, pressure_min, pressure_max;
-    int       epr;              /* 0 = off, 1..3                             */
-    int       ramp_min;         /* 0 = off, 1..60, PS_RAMP_AUTO              */
-    ps_mask_t mask;
+    int       v[PS_SET_COUNT];
 } ps_settings_t;
 
-/* Every field unknown. */
+/* Every setting unknown. */
 void ps_settings_clear(ps_settings_t *s);
-/* Compact JSON with the keys in spec order and null for unknown.  Pressures
- * only where the mode has them (cpap: set; apap: min/max; bilevel and asv:
- * none); values outside the catalog bounds become null.  Returns the length,
- * or 0 when the mode is unknown or `out` is too small. */
+/* Compact JSON: schema, mode, then the known settings that belong to the
+ * mode.  Unknown and out-of-bounds values are left out, never clamped.
+ * Returns the length, or 0 when the mode is unknown or `out` is too small. */
 size_t ps_settings_json(const ps_settings_t *s, char *out, size_t cap);
 
 /* ── Time ─────────────────────────────────────────────────────────── */

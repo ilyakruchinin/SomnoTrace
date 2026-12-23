@@ -21,7 +21,7 @@
  */
 
 /*
- * The other side is the SomnoClub validator: t_us and dur_us must parse as
+ * The other side is the server's validator: t_us and dur_us must parse as
  * JSON integers (no '.', no exponent) equal to the values the firmware had.
  * Inputs are 16-digit epoch microseconds with non-zero low digits, where a
  * double print loses or reformats them.

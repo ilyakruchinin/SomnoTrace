@@ -410,14 +410,12 @@ void ps_display_code(const char *hw, char *out, size_t cap)
     out[PS_CODE_SHOW] = '\0';
 }
 
-/* ── settings/1 ───────────────────────────────────────────────────── */
+/* ── settings/2 ───────────────────────────────────────────────────── */
 
 void ps_settings_clear(ps_settings_t *s)
 {
     s->mode = PS_MODE_UNKNOWN;
-    s->pressure_set = s->pressure_min = s->pressure_max = PS_SET_UNKNOWN;
-    s->epr = s->ramp_min = PS_SET_UNKNOWN;
-    s->mask = PS_MASK_UNKNOWN;
+    for (int i = 0; i < PS_SET_COUNT; i++) s->v[i] = PS_SET_UNKNOWN;
 }
 
 /* Appends to `out` at *o; false when it does not fit. */
@@ -434,35 +432,87 @@ static bool put(char *out, size_t cap, size_t *o, const char *fmt, ...)
     return true;
 }
 
-static bool put_pressure(char *out, size_t cap, size_t *o, const char *key, int v, bool allowed)
+#define M(mode)   (1u << PS_MODE_##mode)
+#define M_ALL     (~0u)
+#define M_FIXED   (M(CPAP) | M(APAP) | M(APAP_HER))
+#define M_BILEVEL (M(S) | M(ST) | M(T))
+#define M_TI      (M(S) | M(ST) | M(VAUTO))
+
+/* One setting: the modes it belongs to, then its options, or its bounds in
+ * units of 1/scale. */
+typedef struct {
+    const char *key;
+    uint32_t    modes;
+    const char *options[5];
+    int         min, max, scale;
+} setting_def_t;
+
+#define PRESSURE(k, m) { .key = k, .modes = m, .max = 3000, .scale = 100 }
+#define SECONDS(k, m)  { .key = k, .modes = m, .max = 400, .scale = 100 }
+#define LEVELS         { "very_low", "low", "medium", "high", "very_high" }
+
+static const setting_def_t SETTINGS[PS_SET_COUNT] = {
+    [PS_SET_PRESSURE]       = PRESSURE("pressure", M(CPAP)),
+    [PS_SET_PRESSURE_MIN]   = PRESSURE("pressure_min", M(APAP) | M(APAP_HER)),
+    [PS_SET_PRESSURE_MAX]   = PRESSURE("pressure_max", M(APAP) | M(APAP_HER)),
+    [PS_SET_IPAP]           = PRESSURE("ipap", M_BILEVEL),
+    [PS_SET_EPAP]           = PRESSURE("epap", M_BILEVEL | M(ASV)),
+    [PS_SET_IPAP_MAX]       = PRESSURE("ipap_max", M(VAUTO)),
+    [PS_SET_EPAP_MIN]       = PRESSURE("epap_min", M(VAUTO) | M(ASVAUTO)),
+    [PS_SET_EPAP_MAX]       = PRESSURE("epap_max", M(ASVAUTO)),
+    [PS_SET_PS]             = PRESSURE("ps", M(VAUTO)),
+    [PS_SET_PS_MIN]         = PRESSURE("ps_min", M(ASV) | M(ASVAUTO)),
+    [PS_SET_PS_MAX]         = PRESSURE("ps_max", M(ASV) | M(ASVAUTO)),
+    [PS_SET_RESP_RATE]      = { "resp_rate", M(ST) | M(T), .max = 500, .scale = 10 },
+    [PS_SET_TI_MIN]         = SECONDS("ti_min", M_TI),
+    [PS_SET_TI_MAX]         = SECONDS("ti_max", M_TI),
+    [PS_SET_TI]             = SECONDS("ti", M(T)),
+    [PS_SET_RISE_MS]        = { "rise_ms", M_BILEVEL, .max = 2000, .scale = 1 },
+    [PS_SET_TRIGGER]        = { "trigger", M_TI, LEVELS },
+    [PS_SET_CYCLE]          = { "cycle", M_TI, LEVELS },
+    [PS_SET_EASY_BREATHE]   = { "easy_breathe", M(S), { "off", "on" } },
+    [PS_SET_EPR]            = { "epr", M_FIXED, .max = 3, .scale = 1 },
+    [PS_SET_EPR_TYPE]       = { "epr_type", M_FIXED, { "full_time", "ramp_only" } },
+    [PS_SET_RESPONSE]       = { "response", M(APAP), { "standard", "soft" } },
+    [PS_SET_RAMP_MIN]       = { "ramp_min", M_ALL, .max = 60, .scale = 1 },
+    [PS_SET_RAMP_PRESSURE]  = PRESSURE("ramp_pressure", M_ALL & ~(M(IVAPS) | M(PAC))),
+    [PS_SET_HUMIDITY]       = { "humidity", M_ALL, .max = 8, .scale = 1 },
+    [PS_SET_CLIMATE]        = { "climate", M_ALL, { "auto", "manual" } },
+    [PS_SET_TUBE_TEMP_MODE] = { "tube_temp_mode", M_ALL, { "off", "on", "auto" } },
+    [PS_SET_TUBE_TEMP]      = { "tube_temp", M_ALL, .min = 150, .max = 310, .scale = 10 },
+    [PS_SET_MASK]           = { "mask", M_ALL, { "full_face", "nasal", "pillows" } },
+    [PS_SET_SMART_START]    = { "smart_start", M_ALL, { "off", "on" } },
+    [PS_SET_AB_FILTER]      = { "ab_filter", M_ALL, { "no", "yes" } },
+    [PS_SET_PATIENT_VIEW]   = { "patient_view", M_ALL, { "advanced", "simple" } },
+};
+
+static bool put_setting(char *out, size_t cap, size_t *o, const setting_def_t *d, int v)
 {
-    if (!allowed || v < 0 || v > 3000) return put(out, cap, o, ",\"%s\":null", key);
-    if (v % 10 == 0) return put(out, cap, o, ",\"%s\":%d.%d", key, v / 100, (v / 10) % 10);
-    return put(out, cap, o, ",\"%s\":%d.%02d", key, v / 100, v % 100);
+    if (d->options[0]) {
+        if (v < 0 || v >= (int)(sizeof(d->options) / sizeof(d->options[0])) || !d->options[v])
+            return true;
+        return put(out, cap, o, ",\"%s\":\"%s\"", d->key, d->options[v]);
+    }
+    if (d == &SETTINGS[PS_SET_RAMP_MIN] && v == PS_RAMP_AUTO)
+        return put(out, cap, o, ",\"%s\":\"auto\"", d->key);
+    if (v < d->min || v > d->max) return true;
+    if (d->scale == 1) return put(out, cap, o, ",\"%s\":%d", d->key, v);
+    if (d->scale == 100 && v % 10)
+        return put(out, cap, o, ",\"%s\":%d.%02d", d->key, v / 100, v % 100);
+    return put(out, cap, o, ",\"%s\":%d.%d", d->key, v / d->scale, v % d->scale * 10 / d->scale);
 }
 
 size_t ps_settings_json(const ps_settings_t *s, char *out, size_t cap)
 {
-    static const char *const modes[] = { NULL, "cpap", "apap", "bilevel", "asv" };
-    static const char *const masks[] = { NULL, "full_face", "nasal", "pillows" };
-    if (!s || !out || cap == 0 || s->mode <= PS_MODE_UNKNOWN || s->mode > PS_MODE_ASV) return 0;
+    static const char *const modes[PS_MODE_COUNT] = {
+        NULL, "cpap", "apap", "apap_her", "s", "st", "t", "vauto", "asv", "asvauto", "ivaps", "pac",
+    };
+    if (!s || !out || cap == 0 || s->mode <= PS_MODE_UNKNOWN || s->mode >= PS_MODE_COUNT) return 0;
     size_t o = 0;
-    bool ok = put(out, cap, &o, "{\"schema\":\"settings/1\",\"mode\":\"%s\"", modes[s->mode]) &&
-        put_pressure(out, cap, &o, "pressure_set", s->pressure_set, s->mode == PS_MODE_CPAP) &&
-        put_pressure(out, cap, &o, "pressure_min", s->pressure_min, s->mode == PS_MODE_APAP) &&
-        put_pressure(out, cap, &o, "pressure_max", s->pressure_max, s->mode == PS_MODE_APAP);
-    if (ok) ok = (s->epr >= 0 && s->epr <= 3) ? put(out, cap, &o, ",\"epr\":%d", s->epr)
-                                              : put(out, cap, &o, ",\"epr\":null");
-    if (ok) {
-        if (s->ramp_min == PS_RAMP_AUTO) ok = put(out, cap, &o, ",\"ramp_min\":\"auto\"");
-        else if (s->ramp_min >= 0 && s->ramp_min <= 60)
-            ok = put(out, cap, &o, ",\"ramp_min\":%d", s->ramp_min);
-        else ok = put(out, cap, &o, ",\"ramp_min\":null");
-    }
-    if (ok) ok = (s->mask > PS_MASK_UNKNOWN && s->mask <= PS_MASK_PILLOWS)
-                 ? put(out, cap, &o, ",\"mask\":\"%s\"}", masks[s->mask])
-                 : put(out, cap, &o, ",\"mask\":null}");
-    if (!ok) {
+    bool ok = put(out, cap, &o, "{\"schema\":\"settings/2\",\"mode\":\"%s\"", modes[s->mode]);
+    for (int i = 0; ok && i < PS_SET_COUNT; i++)
+        if (SETTINGS[i].modes & (1u << s->mode)) ok = put_setting(out, cap, &o, &SETTINGS[i], s->v[i]);
+    if (!ok || !put(out, cap, &o, "}")) {
         out[0] = '\0';
         return 0;
     }

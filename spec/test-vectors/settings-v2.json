@@ -1,0 +1,31 @@
+{
+ "about": "Example settings/2 files, byte for byte as the firmware must write them. Identical copies live in the firmware and server repositories; change both together.",
+ "examples": [
+  {"name": "cpap",
+   "file": "{\"schema\":\"settings/2\",\"mode\":\"cpap\",\"pressure\":9.25,\"epr\":2,\"epr_type\":\"full_time\",\"ramp_min\":\"auto\",\"ramp_pressure\":4.0,\"humidity\":4,\"climate\":\"manual\",\"tube_temp_mode\":\"on\",\"tube_temp\":27.0,\"mask\":\"nasal\",\"smart_start\":\"on\",\"ab_filter\":\"no\",\"patient_view\":\"advanced\"}"},
+  {"name": "cpap_everything_off",
+   "file": "{\"schema\":\"settings/2\",\"mode\":\"cpap\",\"pressure\":10.0,\"epr\":0,\"ramp_min\":0,\"humidity\":0,\"climate\":\"auto\",\"tube_temp_mode\":\"off\",\"mask\":\"nasal\",\"smart_start\":\"off\",\"ab_filter\":\"no\",\"patient_view\":\"advanced\"}"},
+  {"name": "apap",
+   "file": "{\"schema\":\"settings/2\",\"mode\":\"apap\",\"pressure_min\":7.0,\"pressure_max\":12.0,\"epr\":3,\"epr_type\":\"ramp_only\",\"response\":\"soft\",\"ramp_min\":20,\"ramp_pressure\":4.0,\"humidity\":4,\"climate\":\"auto\",\"tube_temp_mode\":\"auto\",\"mask\":\"pillows\",\"smart_start\":\"on\",\"ab_filter\":\"no\",\"patient_view\":\"advanced\"}"},
+  {"name": "apap_her",
+   "file": "{\"schema\":\"settings/2\",\"mode\":\"apap_her\",\"pressure_min\":5.0,\"pressure_max\":20.0,\"epr\":1,\"epr_type\":\"full_time\",\"ramp_min\":20,\"ramp_pressure\":4.0,\"humidity\":4,\"climate\":\"auto\",\"tube_temp_mode\":\"on\",\"tube_temp\":15.6,\"mask\":\"full_face\",\"smart_start\":\"on\",\"ab_filter\":\"no\",\"patient_view\":\"advanced\"}"},
+  {"name": "s_largest",
+   "file": "{\"schema\":\"settings/2\",\"mode\":\"s\",\"ipap\":13.25,\"epap\":10.25,\"ti_min\":0.25,\"ti_max\":2.05,\"rise_ms\":300,\"trigger\":\"very_high\",\"cycle\":\"very_high\",\"easy_breathe\":\"off\",\"ramp_min\":45,\"ramp_pressure\":10.25,\"humidity\":4,\"climate\":\"manual\",\"tube_temp_mode\":\"on\",\"tube_temp\":26.7,\"mask\":\"full_face\",\"smart_start\":\"off\",\"ab_filter\":\"yes\",\"patient_view\":\"advanced\"}"},
+  {"name": "st",
+   "file": "{\"schema\":\"settings/2\",\"mode\":\"st\",\"ipap\":15.0,\"epap\":8.0,\"resp_rate\":50.0,\"ti_min\":0.3,\"ti_max\":2.0,\"rise_ms\":150,\"trigger\":\"medium\",\"cycle\":\"low\",\"ramp_min\":20,\"ramp_pressure\":4.0,\"humidity\":4,\"climate\":\"manual\",\"tube_temp_mode\":\"on\",\"tube_temp\":27.0,\"mask\":\"nasal\",\"smart_start\":\"on\",\"ab_filter\":\"no\",\"patient_view\":\"advanced\"}"},
+  {"name": "t",
+   "file": "{\"schema\":\"settings/2\",\"mode\":\"t\",\"ipap\":16.0,\"epap\":6.0,\"resp_rate\":15.0,\"ti\":1.2,\"rise_ms\":0,\"ramp_min\":20,\"ramp_pressure\":4.0,\"humidity\":4,\"climate\":\"manual\",\"tube_temp_mode\":\"on\",\"tube_temp\":27.0,\"mask\":\"nasal\",\"smart_start\":\"on\",\"ab_filter\":\"no\",\"patient_view\":\"advanced\"}"},
+  {"name": "vauto",
+   "file": "{\"schema\":\"settings/2\",\"mode\":\"vauto\",\"ipap_max\":16.0,\"epap_min\":6.0,\"ps\":4.0,\"ti_min\":0.3,\"ti_max\":2.0,\"trigger\":\"high\",\"cycle\":\"very_low\",\"ramp_min\":20,\"ramp_pressure\":4.0,\"humidity\":4,\"climate\":\"manual\",\"tube_temp_mode\":\"on\",\"tube_temp\":27.0,\"mask\":\"nasal\",\"smart_start\":\"on\",\"ab_filter\":\"no\",\"patient_view\":\"advanced\"}"},
+  {"name": "asv",
+   "file": "{\"schema\":\"settings/2\",\"mode\":\"asv\",\"epap\":5.0,\"ps_min\":3.0,\"ps_max\":15.0,\"ramp_min\":20,\"ramp_pressure\":4.0,\"humidity\":4,\"climate\":\"manual\",\"tube_temp_mode\":\"on\",\"tube_temp\":27.0,\"mask\":\"nasal\",\"smart_start\":\"on\",\"ab_filter\":\"no\",\"patient_view\":\"advanced\"}"},
+  {"name": "asvauto",
+   "file": "{\"schema\":\"settings/2\",\"mode\":\"asvauto\",\"epap_min\":4.0,\"epap_max\":15.0,\"ps_min\":3.0,\"ps_max\":15.0,\"ramp_min\":20,\"ramp_pressure\":4.0,\"humidity\":4,\"climate\":\"manual\",\"tube_temp_mode\":\"on\",\"tube_temp\":27.0,\"mask\":\"nasal\",\"smart_start\":\"on\",\"ab_filter\":\"no\",\"patient_view\":\"simple\"}"},
+  {"name": "ivaps_comfort_and_equipment_only",
+   "file": "{\"schema\":\"settings/2\",\"mode\":\"ivaps\",\"ramp_min\":20,\"humidity\":4,\"climate\":\"manual\",\"tube_temp_mode\":\"on\",\"tube_temp\":27.0,\"mask\":\"nasal\",\"smart_start\":\"on\",\"ab_filter\":\"no\",\"patient_view\":\"advanced\"}"},
+  {"name": "pac_comfort_and_equipment_only",
+   "file": "{\"schema\":\"settings/2\",\"mode\":\"pac\",\"ramp_min\":20,\"humidity\":4,\"climate\":\"manual\",\"tube_temp_mode\":\"on\",\"tube_temp\":27.0,\"mask\":\"nasal\",\"smart_start\":\"on\",\"ab_filter\":\"no\",\"patient_view\":\"advanced\"}"},
+  {"name": "only_the_mode_is_known",
+   "file": "{\"schema\":\"settings/2\",\"mode\":\"apap\"}"}
+ ]
+}
