@@ -92,7 +92,7 @@ typedef struct {
 
 typedef struct {
     const char *kind;           /* cpap | ox                                 */
-    const char *unit_id;
+    char        unit_id[PS_ID_LEN + 1];
     int         revision;
     char        night[11];      /* YYYY-MM-DD                                */
     int64_t     start_s, end_s;

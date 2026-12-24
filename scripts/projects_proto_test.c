@@ -405,7 +405,7 @@ static void unit_cpap(ps_unit_t *u, const char *uid, int rev, const char *idem)
     snprintf(paths[1], sizeof(paths[1]), "%s/fl.snt", dir);
     u->kind = "cpap";
     CHECK(ps_session_set(u, "event", "event", false));
-    u->unit_id = uid;
+    strcpy(u->unit_id, uid);
     u->revision = rev;
     strcpy(u->night, "2026-12-17");
     u->start_s = 1766011260;
@@ -423,7 +423,7 @@ static void unit_ox(ps_unit_t *u, const char *uid, const char *idem, bool ppg)
     snprintf(paths[2], sizeof(paths[2]), "%s/vi.snt", dir);
     snprintf(paths[3], sizeof(paths[3]), "%s/pp.snt", dir);
     u->kind = "ox";
-    u->unit_id = uid;
+    strcpy(u->unit_id, uid);
     u->revision = 1;
     strcpy(u->night, "2026-12-17");
     u->start_s = 1766011260;

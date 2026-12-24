@@ -39,9 +39,13 @@
 
 static const char *TAG = "somno_ml";
 
-/* embedded by idf_component_register(EMBED_FILES "model.enc") */
-extern const uint8_t model_enc_start[] asm("_binary_model_enc_start");
-extern const uint8_t model_enc_end[]   asm("_binary_model_enc_end");
+/* embedded by idf_component_register(EMBED_FILES "model.enc"); the linker's own
+ * names are used directly because cppcheck cannot parse an asm() label and then
+ * skips the whole file */
+extern const uint8_t _binary_model_enc_start[];
+extern const uint8_t _binary_model_enc_end[];
+#define model_enc_start _binary_model_enc_start
+#define model_enc_end   _binary_model_enc_end
 
 /* SSTG envelope header layout (196 bytes, little-endian) */
 #define SSTG_HEADER_SIZE 196

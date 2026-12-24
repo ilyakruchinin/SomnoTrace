@@ -663,9 +663,8 @@ static void poll_receipt(ps_inst_t *s, const ps_io_t *io, const char *unit_id)
 static unit_res_t run_unit(ps_inst_t *s, const ps_io_t *io, ps_unit_t *u,
                            const char *local, uint32_t night, bool ppg_withheld)
 {
-    char uid[PS_ID_LEN + 1];
-    ps_unit_id(s->run.salt, local, u->start_s, uid, sizeof(uid));
-    u->unit_id = uid;
+    ps_unit_id(s->run.salt, local, u->start_s, u->unit_id, sizeof(u->unit_id));
+    const char *uid = u->unit_id;
     uint64_t fp = fingerprint(u);
 
     psl_entry_t *e = psl_find(&s->ledger, uid);

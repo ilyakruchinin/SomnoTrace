@@ -63,9 +63,12 @@ typedef struct {
     float    th;
 } sst_node_t;   /* 8 bytes, identical to wire layout */
 
+/* Trees point straight into the payload.  Each one starts with a 2-byte count,
+ * so its nodes and leaves are usually NOT 4-byte aligned: keep them as bytes
+ * and copy each entry out with memcpy instead of dereferencing a cast. */
 typedef struct {
-    const sst_node_t *nodes;   /* num_leaves-1 entries */
-    const float      *leaves;  /* num_leaves entries */
+    const uint8_t *nodes;   /* num_leaves-1 sst_node_t entries */
+    const uint8_t *leaves;  /* num_leaves float entries */
 } sst_tree_t;
 
 typedef struct {
@@ -156,9 +159,9 @@ somno_model_t *somno_ml_model_load(const void *blob, size_t len)
             uint16_t nl = rd_u16(&p);
             if (nl < 1 || nl > 127 || p + (size_t)(nl - 1) * sizeof(sst_node_t) + (size_t)nl * 4 > end)
                 goto fail;
-            bo->trees[t].nodes = (const sst_node_t *)p;
+            bo->trees[t].nodes = p;
             p += (size_t)(nl - 1) * sizeof(sst_node_t);
-            bo->trees[t].leaves = (const float *)p;
+            bo->trees[t].leaves = p;
             p += (size_t)nl * 4;
         }
         if (bo->ntpi != bo->num_class && !(bo->num_class == 1 && bo->ntpi == 1))
@@ -210,22 +213,26 @@ static inline double tree_eval(const sst_tree_t *t, const float *f)
 {
     int i = 0;
     for (;;) {
-        const sst_node_t *n = &t->nodes[i];
-        double fv = f[n->feat];
+        sst_node_t n;
+        memcpy(&n, t->nodes + (size_t)i * sizeof(n), sizeof(n));
+        double fv = f[n.feat];
         int go_left;
         if (isnan(fv)) {
-            int missing_type = (n->dtype >> 2) & 3;
+            int missing_type = (n.dtype >> 2) & 3;
             if (missing_type == 2) {          /* NaN: route via default_left */
-                go_left = (n->dtype & 0x02) != 0;
+                go_left = (n.dtype & 0x02) != 0;
             } else {                          /* none/zero: NaN acts as 0.0 */
-                go_left = (0.0 <= (double)n->th);
+                go_left = (0.0 <= (double)n.th);
             }
         } else {
-            go_left = (fv <= (double)n->th);
+            go_left = (fv <= (double)n.th);
         }
-        int c = go_left ? n->left : n->right;
-        if (c < 0)
-            return (double)t->leaves[-c - 1];
+        int c = go_left ? n.left : n.right;
+        if (c < 0) {
+            float leaf;
+            memcpy(&leaf, t->leaves + (size_t)(-c - 1) * sizeof(leaf), sizeof(leaf));
+            return (double)leaf;
+        }
         i = c;
     }
 }
@@ -254,6 +261,9 @@ static void apply_temp(double *p, int n, double temp)
         double c = p[i] < 1e-12 ? 1e-12 : (p[i] > 1.0 ? 1.0 : p[i]);
         z[i] = log(c) / temp;
     }
+    /* False positive: every caller passes a constant n of 2, 3 or 4, so the loop
+     * above always fills z[0..n-1]; cppcheck assumes it may run zero times. */
+    /* cppcheck-suppress uninitvar */
     softmax4(z, p, n);
 }
 
