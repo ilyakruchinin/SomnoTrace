@@ -169,6 +169,8 @@ run_test sdcard_api_test    -I"$MAIN_DIR" -Werror=frame-larger-than=3072 scripts
 run_test as11_reconnect_test -I"$SHIM" -I"$MAIN_DIR" scripts/as11_reconnect_test.c "$MAIN_DIR/as11_reconnect.c"
 run_test leak_roll_test     -I"$SHIM" -I"$MAIN_DIR" scripts/leak_roll_test.c "$MAIN_DIR/leak_roll.c"
 run_test bridge_indicator_test -I"$MAIN_DIR" scripts/bridge_indicator_test.c "$MAIN_DIR/bridge_indicator.c"
+run_test tz_db_test         -I"$MAIN_DIR" scripts/tz_db_test.c "$MAIN_DIR/tz_db.c"
+run_check gen_tz_db_test    python3 scripts/gen_tz_db_test.py
 # Discover real cJSON once so both SNTv4 and JSON-heavy tests can use it.
 if [ -n "${CJSON_DIR:-}" ]; then
     CJ_INC="-I$CJSON_DIR"; CJ_SRC="$CJSON_DIR/cJSON.c"; CJ_LIB=""

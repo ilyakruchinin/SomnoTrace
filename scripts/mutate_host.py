@@ -127,6 +127,7 @@ TESTS = {
     "settings_resolver_test": ["main/settings_resolver.c"],
     "source_store_test":    ["main/source_store.c", "main/sb_root_ledger.c", "@cjson"],
     "bridge_indicator_test": ["main/bridge_indicator.c"],
+    "tz_db_test":           ["main/tz_db.c"],
     "sdcard_api_test":      ["main/sdcard_api_core.c"],
     "ws_clients_test":      ["main/ws_clients.c"],
     # v4.1: the SNTv4 container itself, the PPG writer that records through it, and the

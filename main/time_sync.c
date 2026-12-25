@@ -23,6 +23,7 @@
  */
 
 #include "time_sync.h"
+#include "tz_db.h"
 
 #include <string.h>
 #include <time.h>
@@ -634,6 +635,25 @@ void time_sync_apply_saved_timezone(void)
 {
     char tz_str[TZ_STR_MAX];
     time_sync_get_timezone(tz_str, sizeof(tz_str));
+
+    /* Save stores the rule, so a firmware with a newer table kept applying the
+     * rule of the old one (issue #384).  When the table holds a different rule
+     * for the stored zone name, save and apply the table's rule.  A setting
+     * with no name, or a name the table lacks, keeps its stored rule. */
+    char tz_name[TZ_NAME_MAX];
+    char fresh[TZ_STR_MAX];
+    read_nvs_string(NVS_KEY_TZ_NAME, tz_name, sizeof(tz_name));
+    size_t json_len = (size_t)(_binary_zones_json_end - _binary_zones_json_start);
+    if (tz_db_saved_rule_is_stale(_binary_zones_json_start, json_len, tz_name,
+                                  tz_str, fresh, sizeof(fresh))) {
+        ESP_LOGW(TAG, "stored rule for %s is %s; the table now has %s", tz_name,
+                 tz_str, fresh);
+        if (time_sync_set_timezone(fresh, tz_name) != ESP_OK) {
+            /* Not saved: apply it for this boot anyway, and retry next boot. */
+            apply_timezone(fresh);
+        }
+        return;
+    }
     apply_timezone(tz_str);
 }
 
