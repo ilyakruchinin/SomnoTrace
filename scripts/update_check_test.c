@@ -57,6 +57,8 @@ int main(void)
     ok("space rejected", !upd_slug_is_repo("owner /repo"));
     ok("url rejected", !upd_slug_is_repo("https://github.com/o/r"));
 
+    ok("letters and digits at the range ends", upd_slug_is_repo("azAZ09/azAZ09"));
+
     /* ---- Location → tag extraction --------------------------------------- */
     eq("full URL", upd_extract_tag(
         "https://github.com/ilyakruchinin/SomnoTrace/releases/tag/v3.2.1",
@@ -80,6 +82,14 @@ int main(void)
         "https://github.com/o/r/releases/tag/", tag, sizeof(tag)), -1);
     eq("tiny buffer", upd_extract_tag(
         "https://github.com/o/r/releases/tag/v3.2.1", tag, 4), -1);
+    eq("tag as long as the buffer", upd_extract_tag(
+        "https://github.com/o/r/releases/tag/v3.2.1", tag, 6), -1);
+    eq("tag that fills the buffer", upd_extract_tag(
+        "https://github.com/o/r/releases/tag/v3.2.1", tag, 7), 0);
+    ok("filled buffer value", strcmp(tag, "v3.2.1") == 0);
+    eq("smallest buffer", upd_extract_tag(
+        "https://github.com/o/r/releases/tag/7", tag, 2), 0);
+    ok("smallest buffer value", strcmp(tag, "7") == 0);
 
     /* ---- version compare -------------------------------------------------- */
     ok("same tag: no update", !upd_is_update("v3.2.1", "v3.2.1"));
@@ -115,6 +125,9 @@ int main(void)
        !upd_is_update("v3.2.1.0", "v3.2.1"));
     ok("invalid local never updates",
        !upd_is_update("v3.2.2", "v3.2.1-"));
+    ok("digit 9 is part of a number", upd_is_update("v3.19.0", "v3.9.9"));
+    ok("largest component is accepted", upd_is_update("v1000000.0.0", "v3.2.1"));
+    ok("a larger component is refused", !upd_is_update("v1000001.0.0", "v3.2.1"));
     ok("empty tag never updates", !upd_is_update("", "v3.2.0"));
     ok("NULL tag never updates", !upd_is_update(NULL, "v3.2.0"));
 

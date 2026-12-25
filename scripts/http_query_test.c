@@ -57,6 +57,9 @@ int main(void)
     check(http_query_read_encoded(&req, "type", out, sizeof(out)), "later key found");
     check(strcmp(out, "events") == 0, "value of later key");
     check(!http_query_read_encoded(&req, "type", out, 4), "short buffer rejected");
+    check(!http_query_read_encoded(&req, "type", out, 6), "no room for the NUL");
+    check(http_query_read_encoded(&req, "type", out, 7) && strcmp(out, "events") == 0,
+          "exact buffer accepted");
     check(!http_query_read_encoded(&req, "missing", out, sizeof(out)), "absent key rejected");
 
     req = request("path=", ESP_OK);
@@ -77,6 +80,19 @@ int main(void)
     check(http_query_decode(out, "%00", sizeof(out)) == -1, "NUL rejected");
     check(http_query_decode(out, "abc", 3) == -1, "overflow rejected");
     check(http_query_decode(out, "", sizeof(out)) == 0, "empty decodes");
+    check(http_query_decode(out, "abc", 4) == 3 && strcmp(out, "abc") == 0,
+          "exact decode buffer accepted");
+    check(http_query_decode(out, "", 1) == 0, "one byte holds an empty string");
+    check(http_query_decode(out, "", 0) == -1, "zero capacity rejected");
+    check(http_query_decode(out, "%30%39%4a%4A%6f%6F", sizeof(out)) == 6 &&
+          strcmp(out, "09JJoo") == 0, "hex digits at the range ends");
+    check(http_query_decode(out, "%4g", sizeof(out)) == -1 &&
+          http_query_decode(out, "%4G", sizeof(out)) == -1, "g is not a hex digit");
+    check(http_query_decode(out, "%09", sizeof(out)) == 1 && out[0] == '\t',
+          "a zero high digit is valid");
+    /* A read past the NUL of this array is an AddressSanitizer error. */
+    const char lone[] = "%";
+    check(http_query_decode(out, lone, sizeof(out)) == -1, "a lone percent sign rejected");
 
     printf("http_query_test: %d passed, %d failed\n", n_pass, n_fail);
     return n_fail ? 1 : 0;
