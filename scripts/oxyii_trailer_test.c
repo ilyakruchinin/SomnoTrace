@@ -341,6 +341,78 @@ static void test_stats_clean_night_and_all_invalid(void)
           "all-invalid checksum includes hdr10 and all body bytes");
 }
 
+/* Range edges of oxyii_stats_feed()/finish(). Each case pins one boundary that the
+ * nights above never reach. The accumulator fields are public, so the cases read them. */
+static void test_stats_range_edges(void)
+{
+    oxyii_stats_acc_t acc;
+    oxyii_trailer_stats_t stats;
+
+    /* HR 220 is the top valid value; 221 is not. */
+    oxyii_stats_init(&acc, NULL, 0u);
+    oxyii_stats_feed(&acc, 97u, 220u, 0u);
+    oxyii_stats_feed(&acc, 97u, 221u, 0u);
+    CHECK(acc.n_hr == 1u && acc.sum_hr == 220u, "HR 220 counts, HR 221 does not");
+
+    /* SpO2 100 is valid; 101 is not. */
+    oxyii_stats_init(&acc, NULL, 0u);
+    oxyii_stats_feed(&acc, 100u, 60u, 0u);
+    oxyii_stats_feed(&acc, 101u, 60u, 0u);
+    CHECK(acc.n_spo2 == 1u && acc.hist[100u - OXYII_STATS_SPO2_MIN] == 1u,
+          "SpO2 100 counts, SpO2 101 does not");
+
+    /* 52 is the lowest value that recovers the lowest threshold (T = 50, recover at T + 2). */
+    oxyii_stats_init(&acc, NULL, 0u);
+    oxyii_stats_feed(&acc, 50u, 60u, 0u);
+    oxyii_stats_feed(&acc, 52u, 60u, 0u);
+    CHECK(acc.ev_count[0] == 1u, "a dip to 50 recovers at 52");
+
+    /* 96 is the highest value that enters an event (T = 96, recover at 98). */
+    oxyii_stats_init(&acc, NULL, 0u);
+    oxyii_stats_feed(&acc, 96u, 60u, 0u);
+    oxyii_stats_feed(&acc, 98u, 60u, 0u);
+    CHECK(acc.ev_count[OXYII_STATS_THRESH_CNT - 1u] == 1u, "a dip to 96 enters and recovers at 98");
+
+    /* 99 and 100 clamp the recovery index and recover every open threshold. */
+    oxyii_stats_init(&acc, NULL, 0u);
+    oxyii_stats_feed(&acc, 50u, 60u, 0u);
+    oxyii_stats_feed(&acc, 99u, 60u, 0u);
+    oxyii_stats_feed(&acc, 50u, 60u, 0u);
+    oxyii_stats_feed(&acc, 100u, 60u, 0u);
+    CHECK(acc.ev_active == 0ULL, "99 and 100 close every open event");
+    CHECK(acc.ev_count[0] == 2u && acc.ev_count[OXYII_STATS_THRESH_CNT - 1u] == 2u,
+          "99 and 100 count once per threshold");
+
+    /* A per-threshold count saturates at 0xffff and does not wrap. */
+    oxyii_stats_init(&acc, NULL, 0u);
+    for (uint32_t i = 0; i < 0x10001u; i++) {
+        oxyii_stats_feed(&acc, 50u, 60u, 0u);
+        oxyii_stats_feed(&acc, 52u, 60u, 0u);
+    }
+    CHECK(acc.ev_count[0] == 0xffffu, "event count saturates at 0xffff");
+
+    /* Baseline at the top bin: 60 s at 100 and 40 dips to 96 give a mean of 98.
+     * The mode at or above the mean is 100, so the >3% threshold is 96 and each dip counts. */
+    oxyii_stats_init(&acc, NULL, 0u);
+    for (uint32_t i = 0; i < 40u; i++) {
+        oxyii_stats_feed(&acc, 96u, 60u, 0u);
+        oxyii_stats_feed(&acc, 100u, 60u, 0u);
+    }
+    for (uint32_t i = 0; i < 20u; i++) oxyii_stats_feed(&acc, 100u, 60u, 0u);
+    oxyii_stats_finish(&acc, &stats);
+    CHECK(stats.avg_spo2 == 98u, "mean of 40x96 and 60x100 rounds to 98");
+    CHECK(stats.drops_3 == 40u, "baseline 100 counts each dip to 96 as a >3% drop");
+    CHECK(stats.drops_4 == 0u, "a dip to 96 is not a >4% drop from 100");
+
+    /* finish() with a NULL argument writes nothing. */
+    memset(&stats, 0xa5, sizeof(stats));
+    oxyii_stats_finish(NULL, &stats);
+    CHECK(stats.avg_spo2 == 0xa5u && stats.checksum == 0xa5a5a5a5u,
+          "finish(NULL, out) leaves out untouched");
+    oxyii_stats_finish(&acc, NULL);
+    CHECK(acc.n_spo2 == 100u, "finish(acc, NULL) returns without a write");
+}
+
 static void test_spo2_warmup_window_filter(void)
 {
     uint8_t buf[105];
@@ -400,6 +472,7 @@ int main(void)
     test_stats_hysteresis_and_abort();
     test_stats_baseline_mode_above_avg();
     test_stats_short_recording_o2_score_na_and_pct90();
+    test_stats_range_edges();
     test_spo2_warmup_window_filter();
 
     if (g_failures) {

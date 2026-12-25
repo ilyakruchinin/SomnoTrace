@@ -103,3 +103,9 @@ components/snt4/snt4_reader.c:272:relational:<→<=    # differs only when a dou
 components/snt4/snt4_reader.c:282:relational:>→>=    # payload_len == 0: gz_read_exact_stream(.., 0, ..) runs no loop and returns true
 components/snt4/snt4_reader.c:379:relational:<=→<    # n_channels == 0 reaches snt4_decode_block_payload(), which returns -1
 components/snt4/snt4_reader.c:396:relational:<=→<    #   for n_channels <= 0 itself (pinned in snt4_test.c): the same -1 either way.
+# oxyii_stats_feed(): when spo2 == min_spo2, `<=` stores the same value again.
+main/oxyii_trailer.c:80:relational:<→<=
+# oxyii_stats_feed(): spo2 is at most 100, so hi is at most 48. Without the clamp, or with hi set
+# to 48, rec_mask still covers bits 0..46, and ev_active never holds a bit above 46.
+main/oxyii_trailer.c:94:relational:>=→>
+main/oxyii_trailer.c:95:arithmetic:-→+
