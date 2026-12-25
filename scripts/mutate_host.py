@@ -134,6 +134,13 @@ TESTS = {
     "snt4_test":            [*SNT4, "@cjson", "@zlib"],
     "ppg_writer_test":      ["main/ppg_writer.c", "@cjson", *SNT4_LINKED],
     "projects_key_test":    ["components/uploader/projects_key.c"],
+    # Six small cores that run_host_tests.sh has built and run, but that this map did not list.
+    "oxyii_codec_test":     ["main/oxyii_codec.c"],
+    "oximetry_time_test":   ["main/oximetry_time.c"],
+    "legacy_file_list_test": ["main/legacy_file_list.c"],
+    "leak_roll_test":       ["main/leak_roll.c"],
+    "update_check_test":    ["main/update_check_core.c"],
+    "http_query_test":      ["main/http_query.c", "~scripts/test_include/httpd_query_shim.c"],
 }
 
 # Per-test compiler and linker flags, exactly as scripts/run_host_tests.sh passes them. They live

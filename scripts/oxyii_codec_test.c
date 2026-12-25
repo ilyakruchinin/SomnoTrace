@@ -145,6 +145,10 @@ static void test_serial_selection(void)
     CHECK(memcmp(k, "0000", 4) == 0, "an empty serial -> 0000");
     serial_bytes(NULL, k);
     CHECK(memcmp(k, "0000", 4) == 0, "an unknown (NULL) serial -> 0000");
+    serial_bytes("0123456789", k);
+    CHECK(memcmp(k, "0123", 4) == 0, "0 is the lowest first digit that counts");
+    serial_bytes("9876543210", k);
+    CHECK(memcmp(k, "9876", 4) == 0, "9 is the highest first digit that counts");
 }
 
 static void test_encode_decode_round_trip(void)
@@ -220,6 +224,35 @@ static void test_encode_refuses_a_buffer_too_small(void)
     uint8_t payload[16] = { 0 }, frame[23];
     CHECK(oxyii_encode(frame, (int)sizeof(frame), OP_AUTH, 0, 0, payload, 16) == -1,
           "a 24-byte frame does not fit in 23");
+    uint8_t exact[24];
+    CHECK(oxyii_encode(exact, (int)sizeof(exact), OP_AUTH, 0, 0, payload, 16) == 24,
+          "a 24-byte frame fits in exactly 24");
+}
+
+/* OXYII_MAX_FRAME_LEN itself is a legal frame length; one byte more is not. */
+static void test_largest_frame(void)
+{
+    static uint8_t payload[OXYII_MAX_FRAME_LEN], frame[OXYII_MAX_FRAME_LEN + 1];
+    const int max_payload = OXYII_MAX_FRAME_LEN - OXYII_HEADER_LEN - 1;
+    int plen = -1;
+
+    int n = oxyii_encode(frame, (int)sizeof(frame), 0xF3, 0, 0, payload, max_payload);
+    CHECK(n == OXYII_MAX_FRAME_LEN, "the largest frame encodes");
+    CHECK(oxyii_try_decode(frame, n, NULL, NULL, NULL, NULL, &plen, 0) == n &&
+          plen == max_payload, "the largest frame decodes");
+
+    n = oxyii_encode(frame, (int)sizeof(frame), 0xF3, 0, 0, payload, max_payload + 1);
+    CHECK(n == OXYII_MAX_FRAME_LEN + 1, "the encoder has no such limit of its own");
+    CHECK(oxyii_try_decode(frame, n, NULL, NULL, NULL, NULL, NULL, 0) == -2,
+          "one byte over the limit is invalid");
+}
+
+/* The address match ignores case over the whole alphabet, A and Z included. */
+static void test_scan_match_ignores_case_at_the_alphabet_ends(void)
+{
+    const ox_scan_cand_t cand[] = { { .addr = NULL, .name = "RING AZ 7" } };
+    CHECK(ox_find_paired_scan_idx(cand, 1, NULL, "ring az 7", NULL) == 0,
+          "A and Z fold to a and z");
 }
 
 /* Regression coverage for #302: background scan selection must never fall
@@ -324,6 +357,8 @@ int main(void)
     test_decode_rejects_bad_frames();
     test_decode_reports_true_length_when_capped();
     test_encode_refuses_a_buffer_too_small();
+    test_largest_frame();
+    test_scan_match_ignores_case_at_the_alphabet_ends();
     test_paired_scan_selection_issue_302();
 
     if (g_failures) {

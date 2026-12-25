@@ -103,3 +103,14 @@ components/snt4/snt4_reader.c:272:relational:<→<=    # differs only when a dou
 components/snt4/snt4_reader.c:282:relational:>→>=    # payload_len == 0: gz_read_exact_stream(.., 0, ..) runs no loop and returns true
 components/snt4/snt4_reader.c:379:relational:<=→<    # n_channels == 0 reaches snt4_decode_block_payload(), which returns -1
 components/snt4/snt4_reader.c:396:relational:<=→<    #   for n_channels <= 0 itself (pinned in snt4_test.c): the same -1 either way.
+# oxyii_encode() / oxyii_try_decode(): the mutant only adds a memcpy() of 0 bytes, from or to a
+# pointer the same condition has checked; at :88 both arms of the ternary are equal.
+main/oxyii_codec.c:63:relational:>→>=
+main/oxyii_codec.c:87:relational:>→>=
+main/oxyii_codec.c:88:relational:<→<=
+# http_query_read_encoded(): at len == klen the segment ends at p[klen], so that byte is '&' or NUL
+# and the '=' test on the same line is false.
+main/http_query.c:36:relational:>→>=
+# upd_parse_ver(): part[] starts as { 0, 0, 0 }, so a component that was not parsed reads 0 anyway.
+main/update_check_core.c:103:relational:>→>=
+main/update_check_core.c:104:relational:>→>=
