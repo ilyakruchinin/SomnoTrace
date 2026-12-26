@@ -29,8 +29,8 @@
 #   OUT        build dir (default: build/host_tests)
 #
 # No ESP-IDF needed.  Exit status is non-zero if any test binary fails, if a
-# scripts/*_test.c exists that this script does not know about, or (with
-# --only) if the requested test was skipped.
+# scripts/*_test.c, *_test.py or *_test.js exists that this script does not
+# know about, or (with --only) if the requested test was skipped.
 #
 # The last line is always "host tests: N run, M failed, K skipped".  A caller
 # that does not see that line must treat the run as not having happened.
@@ -232,8 +232,13 @@ if [ -z "$CJ_INC" ]; then
     skip_test br_backend_test "no cJSON"
     skip_test snt4_test "no cJSON"
     skip_test mqtt_live_contract_test "no cJSON"
+    skip_test mqtt_lifecycle_contract_test "no cJSON"
     skip_test edf_import_test "no cJSON"
     skip_test edf_roundtrip_test "no cJSON"
+    # Named here too, or the roster check below calls them NOT WIRED.
+    skip_test tx_log_test "no cJSON"
+    skip_test settings_resolver_test "no cJSON"
+    skip_test somno_worker_test "no cJSON"
 fi
 if [ -n "$CJ_INC" ]; then
     run_test edf_gen_test $CJ_INC -I"$SHIM" -I"$MAIN_DIR" -Icomponents/snt4/include -DSNT4_HOST \
@@ -287,6 +292,8 @@ if [ -n "$CJ_INC" ]; then
         components/snt4/snt4_writer.c components/snt4/snt4_reader.c \
         $CJ_SRC $CJ_LIB -lz
     run_check mqtt_live_contract_test python3 scripts/mqtt_live_contract_test.py
+    # MQTT lifecycle and lock ordering: the Wi-Fi event path must take no lock (#362).
+    run_check mqtt_lifecycle_contract_test python3 scripts/mqtt_lifecycle_contract_test.py
     run_test somno_worker_test $CJ_INC -I"$SHIM" -I"$MAIN_DIR" -I"$SOMNO_DIR" \
         -I"$SOMNO_DIR/include" -Icomponents/snt4/include -DSNT4_HOST -ffunction-sections -fdata-sections \
         scripts/somno_worker_test.c "$SOMNO_DIR/somno_ml_features.c" \
@@ -328,6 +335,8 @@ if command -v python3 >/dev/null 2>&1; then
     run_check upload_http_contract_test env SNT_TEST_SANITIZE="$SANITIZE" \
         python3 scripts/upload_http_contract_test.py
     run_check mutate_host_self_test python3 scripts/mutate_host.py --self-test
+    # A Python model of the SNT and EDF layouts.  It compiles no firmware source.
+    run_check roundtrip_contract_test python3 scripts/roundtrip_contract_test.py
     # In-process SleepHQ contract check (no network): the capture-hold gate
     # must keep a split night's fragments together in one incremental import
     # under either server-side reconcile semantics, and the parked-group
@@ -342,6 +351,7 @@ if command -v python3 >/dev/null 2>&1; then
     fi
 else
     skip_test mutate_host_self_test "no python3"
+    skip_test roundtrip_contract_test "no python3"
     skip_test sleephq_split_upload_contract_test "no python3"
     skip_test ppg_contract_test "no python3"
 fi
@@ -365,11 +375,18 @@ fi
 
 # Roster check: a test file that exists but is not wired in here would never
 # run and nobody would notice.  Discovered from the tree, not from a list.
-for src in scripts/*_test.c; do
-    name=$(basename "$src" .c)
+# Python and JavaScript tests count too: mqtt_lifecycle_contract_test.py sat here
+# without a caller because only *_test.c was looked at.
+#
+# Not run on purpose: oximetry_contract_test.py talks to the live SleepHQ service
+# and needs an account, so it is a tool to run by hand.
+known="$known oximetry_contract_test"
+for src in scripts/*_test.c scripts/*_test.py scripts/*_test.js; do
+    [ -e "$src" ] || continue
+    name=$(basename "$src"); name=${name%.*}
     case " $known " in
         *" $name "*) ;;
-        *) echo "### $name: NOT WIRED into $0 — add a run_test line"; failed=$((failed + 1)) ;;
+        *) echo "### $name: NOT WIRED into $0 — add a run_test or run_check line for $src"; failed=$((failed + 1)) ;;
     esac
 done
 

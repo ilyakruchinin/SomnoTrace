@@ -1,8 +1,10 @@
 name: "Host tests"
 
 # Builds and runs the gcc host test suites via scripts/run_host_tests.sh.
-# No ESP-IDF: the suites compile main/*.c against the shims in
-# scripts/test_include and the system libcjson, and finish in seconds.
+# No ESP-IDF: the suites compile main/*.c and components/*/*.c against the shims
+# in scripts/test_include and the system libcjson, and finish in about a minute.
+# components/** is in the path filters for that reason: the uploader, the SNTv4
+# codec, the alert credentials and the stage CSV live there.
 #
 # The script prints "host tests: N run, M failed, K skipped" as its last line
 # and exits non-zero on a failure; a skipped suite does not fail it (a laptop
@@ -12,11 +14,13 @@ on:
   push:
     paths:
       - "main/**"
+      - "components/**"
       - "scripts/**"
       - ".github/workflows/host-tests.yml"
   pull_request:
     paths:
       - "main/**"
+      - "components/**"
       - "scripts/**"
       - ".github/workflows/host-tests.yml"
   workflow_dispatch:
