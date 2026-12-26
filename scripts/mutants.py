@@ -47,7 +47,9 @@ finish).  Each mutant is an exact-string replacement that must match exactly
 once, so a refactor that moves the code fails loudly here instead of silently
 testing nothing.  Expected-failure (XFAIL) tests cannot kill anything.
 
-Usage: scripts/mutants.py [--only <id>] [--keep]
+Usage: scripts/mutants.py [--only <id> | --shard <i>/<n>] [--keep]
+--shard 2/3 runs every 3rd mutant, starting at the 2nd; shards 1/3, 2/3 and 3/3
+cover the list once between them.  Each shard runs both controls itself.
 Exit status: non-zero if the run is VOID or any mutant survived / did not apply.
 """
 
@@ -293,11 +295,31 @@ def run_suite(main_dir, out_dir):
     return "PASS", f"{ran} run, all passed", out
 
 
+def parse_shard(text):
+    """Turn "2/3" into (2, 3).  Refuses a shard that would run no mutant."""
+    m = re.fullmatch(r"(\d+)/(\d+)", text)
+    i, n = (int(x) for x in m.groups()) if m else (0, 0)
+    if not 1 <= i <= n <= len(MUTANTS):
+        raise argparse.ArgumentTypeError(
+            f"{text!r}: want i/n with 1 <= i <= n <= {len(MUTANTS)}")
+    return i, n
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--only")
+    pick = ap.add_mutually_exclusive_group()
+    pick.add_argument("--only")
+    pick.add_argument("--shard", type=parse_shard, metavar="i/n")
     ap.add_argument("--keep", action="store_true", help="keep the mutated trees")
     args = ap.parse_args()
+    # One slice over both lists, so the shards differ by at most one suite run.
+    i, n = args.shard or (1, 1)
+    chosen = (MUTANTS + EQUIVALENT)[i - 1::n]
+    mutants = [m for m in chosen if m in MUTANTS]
+    equivalent = [m for m in chosen if m in EQUIVALENT]
+    if args.shard:
+        print(f"SHARD {i}/{n}: {len(mutants)} of {len(MUTANTS)} mutants, "
+              f"{len(equivalent)} of {len(EQUIVALENT)} classified equivalent")
 
     work = tempfile.mkdtemp(prefix="snt_mutants_")
     src_main = os.path.join(ROOT, "main")
@@ -342,7 +364,7 @@ def main():
 
     # -- mutants -----------------------------------------------------------
     results = []
-    for m in MUTANTS:
+    for m in mutants:
         mid = m[0]
         if args.only and args.only != mid:
             continue
@@ -363,7 +385,7 @@ def main():
     # -- classified-equivalent survivors ----------------------------------
     refuted = 0
     if not args.only:
-        for m in EQUIVALENT:
+        for m in equivalent:
             main_dir, out_dir = tree(m[0])
             err = apply(m, main_dir)
             if err:
@@ -385,7 +407,7 @@ def main():
         if status != "killed":
             bad += 1
     print(f"\n{len(results) - bad}/{len(results)} mutants killed (canary passed, baseline green)"
-          + (f"; {len(EQUIVALENT)} classified equivalent" if not args.only else ""))
+          + (f"; {len(equivalent)} classified equivalent" if not args.only else ""))
     if args.keep:
         print(f"mutated trees kept in {work}")
     else:
