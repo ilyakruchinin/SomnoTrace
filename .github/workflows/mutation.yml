@@ -12,9 +12,9 @@ name: "Mutation check"
 # That is why this job can be blocking: its failure modes are loud by construction.
 on:
   push:
-    paths: ["main/**", "scripts/**", ".github/workflows/mutation.yml"]
+    paths: ["main/**", "components/**", "scripts/**", ".github/workflows/mutation.yml"]
   pull_request:
-    paths: ["main/**", "scripts/**", ".github/workflows/mutation.yml"]
+    paths: ["main/**", "components/**", "scripts/**", ".github/workflows/mutation.yml"]
   workflow_dispatch:
 
 permissions:
