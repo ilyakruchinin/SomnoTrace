@@ -33,6 +33,16 @@ extern "C" {
  *   edf_generate_str_edf(...)
  */
 
+/* The settings of one Series 11 session as EDF digital values (`values` holds
+ * STR_DATA_COUNT; -1 where absent): its own verified live capture, or, on a day
+ * without any live capture, the day's verified imported record.  The two are
+ * never mixed within a day, so a difference between sessions is a real change.
+ * `serial` is the session's own verified machine.  *have is false when no
+ * trustworthy settings exist; an error is returned only for I/O or memory
+ * faults.  Used for uploads only, never for STR.edf. */
+esp_err_t edf_summary_session_settings(const char *day, const char *session_id,
+                                       const char *serial, int16_t *values, bool *have);
+
 #ifdef __cplusplus
 }
 #endif

@@ -2122,6 +2122,72 @@ static int apply_as11_native_settings(int16_t *values, const cJSON *settings)
     return omitted;
 }
 
+/* Whether any session of the day has a live settings capture on the card. */
+static esp_err_t day_has_live_capture(const char *day, bool *found)
+{
+    *found = false;
+    char dir_path[300];
+    snprintf(dir_path, sizeof(dir_path), "%s/%s", SD_STREAMS_DIR, day);
+    DIR *dir = opendir(dir_path);
+    if (!dir) return errno == ENOENT ? ESP_OK : ESP_FAIL;
+    const char suffix[] = ".live.settings.json";
+    struct dirent *ent;
+    errno = 0;
+    while (!*found && (ent = readdir(dir)) != NULL) {
+        size_t len = strlen(ent->d_name), tail = sizeof(suffix) - 1;
+        *found = len > tail && strcmp(ent->d_name + len - tail, suffix) == 0;
+        errno = 0;
+    }
+    bool failed = !*found && errno != 0;
+    closedir(dir);
+    return failed ? ESP_FAIL : ESP_OK;
+}
+
+esp_err_t edf_summary_session_settings(const char *day, const char *session_id,
+                                       const char *serial, int16_t *values, bool *have)
+{
+    if (!day || strlen(day) != 8 || !session_id || !values || !have)
+        return ESP_ERR_INVALID_ARG;
+    *have = false;
+    memset(values, 0xFF, STR_DATA_COUNT * sizeof(int16_t));
+    if (!serial || !serial[0]) return ESP_OK;
+
+    bool captured = false;
+    esp_err_t err = day_has_live_capture(day, &captured);
+    if (err != ESP_OK) return err;
+    cJSON *use = NULL;
+    if (captured) {
+        char path[420];
+        snprintf(path, sizeof(path), "%s/%s/%s.live.settings.json", SD_STREAMS_DIR, day,
+                 session_id);
+        err = edf_read_json_file_checked(path, &use);
+        if (err == ESP_ERR_NOT_FOUND || err == ESP_FAIL) err = ESP_OK;  /* absent or unreadable */
+        bool matches = false, bridge = false;
+        if (err == ESP_OK && settings_provenance_is(use, SETTINGS_SOURCE_LIVE, day, session_id))
+            err = settings_provenance_session_checked(day, session_id, serial,
+                                                      SETTINGS_FAMILY_AS11, &matches, &bridge);
+        if (!matches) {
+            cJSON_Delete(use);
+            use = NULL;
+        }
+    } else {
+        resolver_session_t *sessions = calloc(RESOLVER_MAX_SESSIONS, sizeof(*sessions));
+        if (!sessions) return ESP_ERR_NO_MEM;
+        use = read_daily_settings_checked(day, SETTINGS_FAMILY_AS11, serial, &err);
+        if (err == ESP_OK)
+            err = resolver_gate_daily_checked(day, SETTINGS_FAMILY_AS11, serial, &use, sessions);
+        free(sessions);
+    }
+    if (err == ESP_OK && use) {
+        build_str_settings_values(values, use);
+        if (settings_provenance_is(use, SETTINGS_SOURCE_NATIVE_DAY, day, NULL))
+            apply_as11_native_settings(values, use);
+        *have = values[5] >= 0;
+    }
+    cJSON_Delete(use);
+    return err;
+}
+
 /* Variant-specific STR mode-setting blocks: prune blocks unpopulated across
  * all records, and mirror ASV/ASVAuto EPAP into S.VA.MinEPAP when VAuto
  * columns remain in multi-mode or Airbreak-unlocked histories (issue #365). */
