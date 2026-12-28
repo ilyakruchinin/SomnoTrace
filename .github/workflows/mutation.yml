@@ -17,20 +17,39 @@ on:
     paths: ["main/**", "components/**", "scripts/**", ".github/workflows/mutation.yml"]
   workflow_dispatch:
 
+# A new push to a pull request cancels the run it replaces. A push to a branch keeps its
+# own group (the run id), so every commit on main still gets a complete result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
-  mutation:
+  mutants:
+    # SPLIT INTO SHARDS. The check runs the whole host suite once per mutant, one after the
+    # other. Each shard takes every 3rd mutant of the list, so the three cover it once between
+    # them, and each runs the baseline and the canary for itself.
+    name: mutants (shard ${{ matrix.shard }} of ${{ strategy.job-total }})
+    strategy:
+      # One shard's survivor must not hide the others' results.
+      fail-fast: false
+      matrix:
+        # To change the number of shards, change this list only: the total comes from its length.
+        shard: [1, 2, 3]
     runs-on: ubuntu-latest
-    # 30, not 20: on as10-somnobridge the check now takes 18-20 min on a hosted runner, so the
+    # The history of this limit, from when one job ran every mutant. 30, not 20: on as10-somnobridge the check now takes 18-20 min on a hosted runner, so the
     # old limit cancelled it by runner speed alone. Measured: 18m03s and 18m44s (success),
     # 19m47s (success), then 20m10s, 20m16s and 20m56s (cancelled by the limit, no failing mutant).
     #
     # 45, not 30: with the SNTv4 suites the check now takes 26-29 min, so the same thing
     # happened again. Measured on main on 2026-12-03/04: 27, 28 and 28 min (success), and
     # four runs cancelled at 30 min with no failing mutant.
-    timeout-minutes: 45
+    #
+    # 25 now: a shard runs the suite at most 13 times, not 34. The slowest run in one job took
+    # 38 min, which is about 15 min for a shard.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -64,7 +83,7 @@ jobs:
       - name: Run the mutation check
         run: |
           set -o pipefail
-          python3 scripts/mutants.py 2>&1 | tee mutants.log
+          python3 scripts/mutants.py --shard ${{ matrix.shard }}/${{ strategy.job-total }} 2>&1 | tee mutants.log
           tail -1 mutants.log | grep -qE '^[0-9]+/[0-9]+ mutants killed' \
             || { echo "::error::no kill-count line — the run did not complete"; exit 1; }
 
@@ -72,6 +91,21 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mutation-log
+          name: mutation-log-${{ matrix.shard }}
           path: mutants.log
           retention-days: 7
+
+  mutation:
+    # One result for all shards, under the name this check has always had, so a branch rule
+    # that names "mutation" keeps working. always() matters: without it a failed shard would
+    # SKIP this job, and GitHub counts a skipped required check as passed.
+    needs: mutants
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every shard must have succeeded
+        run: |
+          echo "shards: ${{ needs.mutants.result }}"
+          [ "${{ needs.mutants.result }}" = success ] \
+            || { echo "::error::the mutation shards ended as '${{ needs.mutants.result }}' - see the shard jobs"; exit 1; }
