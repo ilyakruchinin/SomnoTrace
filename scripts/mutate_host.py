@@ -105,6 +105,7 @@ TESTS = {
                              "#main/edf_annotations.c", "#main/edf_summary.c",
                              "#main/edf_gen.c", *SNT4_LINKED],
     "vld3_decoder_test":    ["main/oximetry_vld3.c"],
+    "oxyii_trailer_test":   ["main/oxyii_trailer.c"],
     "as11_reconnect_test":  ["main/as11_reconnect.c"],
     "as11_adv_test":        ["main/as11_adv.c"],
     # The SomnoStage export path: the Zeo-compatible CSV writer, the worker that derives each
