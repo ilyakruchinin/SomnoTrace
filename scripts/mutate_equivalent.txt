@@ -81,6 +81,18 @@ main/as11_events.c:38:relational:<→<=      # cJSON_GetArrayItem(events, n) ret
 #   iteration does nothing observable before the loop ends. The two forms return the same value for
 #   every input.
 
+# oxyii_encode() / oxyii_try_decode(): the mutant only adds a memcpy() of 0 bytes, from or to a
+# pointer the same condition has checked; at :88 both arms of the ternary are equal.
+main/oxyii_codec.c:63:relational:>→>=
+main/oxyii_codec.c:87:relational:>→>=
+main/oxyii_codec.c:88:relational:<→<=
+# http_query_read_encoded(): at len == klen the segment ends at p[klen], so that byte is '&' or NUL
+# and the '=' test on the same line is false.
+main/http_query.c:36:relational:>→>=
+# upd_parse_ver(): part[] starts as { 0, 0, 0 }, so a component that was not parsed reads 0 anyway.
+main/update_check_core.c:103:relational:>→>=
+main/update_check_core.c:104:relational:>→>=
+
 # somno_stage_csv.c — the Zeo CSV writer. Each mutant differs only at a value where both versions agree.
 components/somno_ml/somno_stage_csv.c:59:relational:<→<=     # idx never reaches n_epochs: k <= n_zeo-1 with n_zeo = n*e/30 gives k*30+15 <= n*e-15, so idx = (k*30+15)/e < n
 components/somno_ml/somno_stage_csv.c:111:relational:>=→>    # first_sleep == 0: (0+1)/2 == 0, the same as the else branch

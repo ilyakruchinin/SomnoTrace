@@ -70,6 +70,7 @@ static void test_empty_and_null(void)
           "no output array yields nothing");
     CHECK(legacy_parse_file_list("a,b", false, g_names, 0, &st) == 0,
           "zero capacity yields nothing");
+    CHECK(!st.overflow && st.skipped == 0, "zero capacity is a refused call, not an overflow");
     CHECK(legacy_parse_file_list("a,b", false, g_names, CAP, NULL) == 2,
           "stats are optional");
 }
@@ -170,6 +171,24 @@ static void test_the_fragment_rule_keys_on_the_flag_only(void)
 }
 
 /* Names are NUL-terminated inside their slot and never run into the next one. */
+static void test_name_length_limit(void)
+{
+    char list[LEGACY_FILE_NAME_MAX + 8];
+    legacy_file_list_stats_t st;
+
+    /* The row holds LEGACY_FILE_NAME_MAX bytes, so the longest name is one byte shorter. */
+    memset(list, '7', sizeof(list));
+    list[LEGACY_FILE_NAME_MAX - 1] = '\0';
+    CHECK(legacy_parse_file_list(list, false, g_names, CAP, &st) == 1 && st.skipped == 0,
+          "the longest name that fits is kept");
+    CHECK(strcmp(g_names[0], list) == 0, "and is kept whole");
+
+    memset(list, '7', sizeof(list));
+    list[LEGACY_FILE_NAME_MAX] = '\0';
+    CHECK(legacy_parse_file_list(list, false, g_names, CAP, &st) == 0 && st.skipped == 1,
+          "one byte more leaves no room for the NUL and is counted as skipped");
+}
+
 static void test_names_are_bounded(void)
 {
     legacy_file_list_stats_t st;
@@ -190,6 +209,7 @@ int main(void)
     test_more_names_than_capacity_reports_overflow();
     test_truncated_response_drops_the_fragment();
     test_the_fragment_rule_keys_on_the_flag_only();
+    test_name_length_limit();
     test_names_are_bounded();
 
     if (g_failures) {

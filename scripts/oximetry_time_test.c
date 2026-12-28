@@ -132,6 +132,10 @@ static void test_wall_epoch_s(void)
           "invalid 30 Feb rejected");
     CHECK(oximetry_filename_wall_epoch_s("20141231235959") == 0u,
           "pre-2015 rejected");
+    CHECK(oximetry_filename_wall_epoch_s("20150101000000") == 1420070400u,
+          "the first accepted instant");
+    CHECK(oximetry_filename_wall_epoch_s("20991231235959") == 4102444799u,
+          "the last accepted instant");
     CHECK(oximetry_filename_wall_epoch_s("bad") == 0u,
           "short string rejected");
 }
