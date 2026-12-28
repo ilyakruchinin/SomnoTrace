@@ -157,7 +157,9 @@ copyrightable material is ever determined to have been incorporated.
   (e.g. in SoftAP setup mode).
 - **License:** MIT
 - **Notes:** `zones.json` is fetched by `scripts/gen_tz_db.py` at build time
-  and is git-ignored (generated artifact). The data is not modified.
+  and is git-ignored (generated artifact). The zone names are kept; a rule
+  that differs from the current IANA tzdata (public domain, taken from the
+  `tzdata` package on PyPI) is replaced by the tzdata rule.
 
 ## uPlot
 
