@@ -22,6 +22,7 @@
  */
 
 #include "edf_summary.h"
+#include "edf_waveform.h"
 #include "settings_provenance.h"
 #include "settings_resolver.h"
 #include "edf_as10_settings.h"
@@ -268,6 +269,7 @@ typedef struct {
     struct {
         int64_t ts;            /* sub-field 1: MaskOn timestamp (epoch ms) */
         int64_t duration_min;  /* sub-field 2: per-session duration (minutes) */
+        bool in_previous_day;  /* already part of a file exported on the day before */
     } session_entries[20];
     int n_session_entries;
     bool malformed;
@@ -1005,8 +1007,12 @@ static int build_str_mask_events(summary_ctx_t *ctx, int16_t *str_values,
      * The AS11 writes MaskOff = MaskOn (not -1) for 0-duration sessions. */
     int mask_on_count = 0;
     int mask_off_count = 0;
+    int dated_entries = 0;
 
     for (int i = 0; i < ctx->n_session_entries && mask_on_count < 20; i++) {
+        if (ctx->session_entries[i].ts <= 0) continue;   /* no time: as good as missing */
+        dated_entries++;
+        if (ctx->session_entries[i].in_previous_day) continue;
         int64_t event_ntp_ms = ctx->session_entries[i].ts + clock_drift_ms;
         int min_from_noon = (int)((event_ntp_ms - noon_epoch_ms) / 60000);
 
@@ -1067,8 +1073,13 @@ static int build_str_mask_events(summary_ctx_t *ctx, int16_t *str_values,
      * Duration=0; discussion #266).  Only fall back when the AS11's own
      * counters say therapy happened, so a day with real usage but missing
      * field-6 entries still produces a mask pair and stays valid in
-     * consumers that skip days with no mask events (OSCAR validday). */
-    if (mask_on_count == 0 && mask_off_count == 0 &&
+     * consumers that skip days with no mask events (OSCAR validday).
+     *
+     * Entries that exist but were all skipped above are not missing: their
+     * therapy belongs to another local day.  That happens when the AS11 clock
+     * is set to another timezone and a session runs past the machine's noon.
+     * Falling back then gives the day a phantom session (issue #359). */
+    if (dated_entries == 0 &&
         ctx->has_scalar[SUM_F_PERIOD_START] && ctx->has_scalar[SUM_F_PERIOD_END] &&
         (get_scalar(ctx, SUM_F_DURATION_MIN, 0) > 0 ||
          get_scalar(ctx, SUM_F_SESSION_COUNT, 0) > 0)) {
@@ -1462,6 +1473,7 @@ static esp_err_t build_current_day_record(str_day_record_t *rec,
  * NTP-corrected even after the AS11 clock changes later. */
 typedef struct {
     int64_t start_as11_ms;
+    int64_t end_as11_ms;        /* 0 when unknown */
     int64_t drift_ms;
     char as11_day[16];
 } session_drift_entry_t;
@@ -1509,6 +1521,7 @@ static esp_err_t build_session_drift_index(session_drift_entry_t **out, int *out
             if (!session) continue;
 
             cJSON *start_j = cJSON_GetObjectItem(session, "start_epoch_ms");
+            cJSON *end_j = cJSON_GetObjectItem(session, "end_epoch_ms");
             cJSON *drift_j = cJSON_GetObjectItem(session, "clock_drift_ms");
             if (cJSON_IsNumber(start_j) && cJSON_IsNumber(drift_j)) {
                 if (n >= cap) {
@@ -1527,6 +1540,8 @@ static esp_err_t build_session_drift_index(session_drift_entry_t **out, int *out
                 int64_t start_ntp_ms = (int64_t)start_j->valuedouble;
                 int64_t drift_ms = (int64_t)drift_j->valuedouble;
                 entries[n].start_as11_ms = start_ntp_ms - drift_ms;
+                entries[n].end_as11_ms = cJSON_IsNumber(end_j)
+                    ? (int64_t)end_j->valuedouble - drift_ms : 0;
                 entries[n].drift_ms = drift_ms;
                 /* Same AS11 noon boundary the spool records are keyed on, so
                  * a day's drift lookup cannot miss by one day. */
@@ -1569,6 +1584,87 @@ static int64_t lookup_drift(const session_drift_entry_t *entries, int n_entries,
         }
     }
     return resolved_drift_ms;
+}
+
+/* Does one waveform file exported on the previous AS11 day run from before this
+ * day's noon to the end of the given entry?  Entry times are on the AS11 clock.
+ * The export cuts a file at every mask-off except the noon restart, so a file
+ * that runs past noon holds the rest of the session.
+ *
+ * File names are in corrected time, so the drift must be that of the session the
+ * file came from.  A file that fits no session, or several, proves nothing. */
+static __attribute__((noinline)) bool
+previous_day_file_covers(const char *sdcard_dir, const session_drift_entry_t *sessions,
+                         int n_sessions, int64_t period_start_ms,
+                         int64_t on_ms, int64_t off_ms)
+{
+    char day[16], path[400];
+    as11_time_noon_day_for_period_start(period_start_ms - 86400000LL, day, sizeof(day));
+    int len = snprintf(path, sizeof(path), "%s/DATALOG/%s", sdcard_dir, day);
+    if (len < 0 || len >= (int)sizeof(path) - 32) return false;
+    DIR *d = opendir(path);
+    if (!d) return false;
+
+    bool covers = false;
+    struct dirent *ent;
+    while (!covers && (ent = readdir(d)) != NULL) {
+        struct tm tm = { .tm_isdst = -1 };
+        if (strlen(ent->d_name) != 23 || strcmp(ent->d_name + 15, "_BRP.edf") != 0 ||
+            sscanf(ent->d_name, "%4d%2d%2d_%2d%2d%2d", &tm.tm_year, &tm.tm_mon,
+                   &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6)
+            continue;
+        tm.tm_year -= 1900;
+        tm.tm_mon -= 1;
+        int64_t start_ntp = (int64_t)mktime(&tm) * 1000;
+
+        char records[9] = "";
+        snprintf(path + len, sizeof(path) - (size_t)len, "/%.23s", ent->d_name);
+        FILE *f = fopen(path, "rb");
+        if (!f) continue;
+        /* EDF header: number of data records at byte 236, 60 s each here. */
+        bool ok = fseek(f, 236, SEEK_SET) == 0 && fread(records, 1, 8, f) == 8;
+        fclose(f);
+        if (!ok) continue;
+        int64_t end_ntp = start_ntp + strtoll(records, NULL, 10) * 60000;
+
+        const session_drift_entry_t *src = NULL;
+        int n_src = 0;
+        for (int k = 0; k < n_sessions; k++) {
+            /* Inside the session, to the second: names have no milliseconds. */
+            if (start_ntp - sessions[k].drift_ms >= sessions[k].start_as11_ms - 1000 &&
+                end_ntp - sessions[k].drift_ms <= sessions[k].end_as11_ms + 1000) {
+                src = &sessions[k];
+                n_src++;
+            }
+        }
+        if (n_src != 1) continue;
+
+        /* Tolerances: entry times are whole minutes, and the file drops its last
+         * incomplete minute. */
+        int64_t end_ms = end_ntp - src->drift_ms;
+        covers = start_ntp - src->drift_ms < period_start_ms && end_ms > on_ms &&
+                 off_ms < src->end_as11_ms + 60000 && off_ms <= end_ms + 90000;
+    }
+    closedir(d);
+    return covers;
+}
+
+/* The AS11 cuts a session at its noon and lists the rest as the first entry of
+ * the next day.  Mark that entry when the whole session was exported as one
+ * file on the day it started, or the same therapy would count twice. */
+static void mark_exported_noon_rest(summary_ctx_t *ctx, const char *sdcard_dir,
+                                    const session_drift_entry_t *sessions,
+                                    int n_sessions, int64_t period_start_ms)
+{
+    for (int i = 0; i < ctx->n_session_entries; i++) {
+        int64_t on_ms = ctx->session_entries[i].ts;
+        if (on_ms < period_start_ms || on_ms > period_start_ms +
+                EDF_NOON_OFF_WITHIN_MS + EDF_NOON_RESTART_MAX_MS)
+            continue;
+        ctx->session_entries[i].in_previous_day = previous_day_file_covers(
+            sdcard_dir, sessions, n_sessions, period_start_ms, on_ms,
+            on_ms + ctx->session_entries[i].duration_min * 60000);
+    }
 }
 
 /* Build a JSON summary for one noon-day from its Summary spool, for the
@@ -2516,6 +2612,7 @@ esp_err_t edf_generate_str_edf(const char *sdcard_dir,
                                                 as11_day_label,
                                                 period_start,
                                                 clock_drift_ms);
+        mark_exported_noon_rest(ctx, sdcard_dir, drift_index, n_drift_entries, period_start);
         build_str_mask_events(ctx, rec->values, rec->mask_on_extra,
                               rec->mask_off_extra, period_start, record_drift_ms);
 

@@ -166,10 +166,12 @@ if command -v node >/dev/null 2>&1; then
     run_check dashboard_panel_test node scripts/dashboard_panel_test.js
     run_check connect_bridge_test node scripts/connect_bridge_test.js
     run_check bridge_status_test node scripts/bridge_status_test.js
+    run_check session_gate_test node scripts/session_gate_test.js
 else
     skip_test dashboard_panel_test "no node"
     skip_test connect_bridge_test "no node"
     skip_test bridge_status_test "no node"
+    skip_test session_gate_test "no node"
 fi
 run_test sdcard_api_test    -I"$MAIN_DIR" -Werror=frame-larger-than=3072 scripts/sdcard_api_test.c "$MAIN_DIR/sdcard_api_core.c"
 run_test as11_reconnect_test -I"$SHIM" -I"$MAIN_DIR" scripts/as11_reconnect_test.c "$MAIN_DIR/as11_reconnect.c"

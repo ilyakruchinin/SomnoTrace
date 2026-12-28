@@ -6186,6 +6186,28 @@ var DASH_SIGNALS = [
     minKey:null, maxKey:null,            color:'#2dd4bf',           y:{range:function(u,dMin,dMax){if(dMax==null||!isFinite(dMax))return[0,10];return[0,Math.min(26,Math.max(4,Math.ceil(dMax*1.15)))];}}, height:200, decimals:1 }
 ];
 
+/* Join windows that only the AS11's own noon restart separates: mask off at
+ * 12:00:00 on its clock, on again within 30 s, therapy still running.
+ * Mirrors edf_join_noon_restarts() in main/edf_waveform.c. */
+function joinNoonRestarts(wins, driftMs, tzOffsetS) {
+  if (typeof tzOffsetS !== 'number') return wins;
+  var out = [];
+  wins.forEach(function(w) {
+    var prev = out[out.length - 1];
+    if (prev && prev.end != null) {
+      var sinceNoon = (prev.end - driftMs + tzOffsetS * 1000 + 43200000) % 86400000;
+      var gap = w.start - prev.end;
+      if (sinceNoon < 2000 && gap > 0 && gap <= 30000) {
+        prev.end = w.end;
+        prev.lastOn = w.lastOn;
+        return;
+      }
+    }
+    out.push(w);
+  });
+  return out;
+}
+
 /* ── AS11 data-gating window ────────────────────────────────────────────
  * The AS11's own BRP/PLD/SA2 files span its internal data-gating window, not
  * the whole therapy session: they start at the _ZLE (Zero Leak Estimate)
@@ -6205,7 +6227,7 @@ var DASH_SIGNALS = [
  * End   = last _ZLE falling edge (value=0), falling back to the last MaskOff.
  * Timestamps use the ms-precision reportTime plus the session's NTP drift
  * (the injected ntpTimeMs is only second-granular). */
-function parseSessionGate(textOrMsgs, driftMs) {
+function parseSessionGate(textOrMsgs, driftMs, tzOffsetS) {
   var g = { start: null, end: null, gated: false, windows: [] };
   if (!textOrMsgs) return g;
   var d = driftMs || 0;
@@ -6223,7 +6245,7 @@ function parseSessionGate(textOrMsgs, driftMs) {
     }
     if (dataId === '_ZLE' && typeof ev.value === 'number') {
       if (ev.value === 1) {
-        if (!cur) cur = { start: t, end: null };
+        if (!cur) cur = { start: t, end: null, lastOn: t };
       } else if (ev.value === 0) {
         if (cur && t > cur.start) {
           cur.end = t;
@@ -6253,9 +6275,11 @@ function parseSessionGate(textOrMsgs, driftMs) {
       }
     }
   }
+  if (cur) wins.push(cur);
+  wins = joinNoonRestarts(wins, d, tzOffsetS);
   if (cur) {
-    if (maskOff !== null && maskOff > cur.start) cur.end = maskOff;
-    wins.push(cur);
+    var open = wins[wins.length - 1];
+    if (maskOff !== null && maskOff > open.lastOn) open.end = maskOff;
   }
   if (wins.length > 1) {
     var kept = wins.filter(function(w) { return w.end === null || (w.end - w.start) >= 60000; });
@@ -7652,7 +7676,7 @@ function loadEvents(noonDay, loadId) {
       var drift = s.clock_drift_ms || 0;
       var evSrc = res && res.v4 ? res.v4.events : (res ? res.txt : null);
       parseSessionEvents(evSrc, drift, dashEvents);
-      var gate = parseSessionGate(evSrc, drift);
+      var gate = parseSessionGate(evSrc, drift, s.device_tz_offset_s);
       if (dashSessionData && dashSessionData[idx]) {
         if (res && res.v4) dashSessionData[idx].v4 = res.v4;
         dashSessionData[idx].gate = gate;

@@ -253,6 +253,20 @@ domains:
    - In the event that a therapy day has missing field-6 entries, the fallback
      window evaluates `PeriodStart` and `PeriodEnd` directly against local noon
      without adding `clock_drift_ms`, cleanly emitting `[0, 1440]`.
+   - The fallback is only for missing entries; an entry without a timestamp
+     counts as missing. When field-6 entries exist but none belongs to the
+     local day, the record gets no mask events.
+
+4. **The AS11's noon restart:**
+   - At its own noon the AS11 reports `_ZLE` 1→0→1 (and MaskOff/MaskOn) with a
+     gap of 5-9 s while therapy continues. A falling edge within 2 s after 12:00:00
+     by the session's own `device_tz_offset_s`, and a gap of at most 30 s, is
+     that restart: the windows are joined and one BRP/PLD/SA2 set is written.
+     Any other gap, or a session without that offset, still starts a new set.
+     The dashboard applies the same rule.
+   - The part after noon is the first field-6 entry of the next day. It is left
+     out of that day's mask events when a BRP file exported for the day before
+     covers it. Uncertain cases keep the entry.
 
 ## 5. Acceptance criteria
 

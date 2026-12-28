@@ -650,6 +650,8 @@ typedef struct {
     bool    pre_gated;
     int64_t wav_off;                    /* waveform_offset_ms, validated */
     bool    emit_brp, emit_sa2, emit_pld;
+    bool    has_tz;                     /* AS11 UTC offset saved with the session */
+    int32_t tz_offset_s;
 } pre_gate_info_t;
 
 static __attribute__((noinline)) void
@@ -659,11 +661,18 @@ read_pre_gate_info(const char *session_dir, const char *session_id,
     out->pre_gated = false;
     out->wav_off = 0;
     out->emit_brp = out->emit_sa2 = out->emit_pld = true;
+    out->has_tz = false;
+    out->tz_offset_s = 0;
 
     char manifest_path[656];
     snprintf(manifest_path, sizeof(manifest_path), "%s/%s_session.json",
              session_dir, session_id);
     cJSON *mani = edf_read_json_file(manifest_path);
+    cJSON *jtz = mani ? cJSON_GetObjectItem(mani, "device_tz_offset_s") : NULL;
+    if (jtz && cJSON_IsNumber(jtz)) {
+        out->has_tz = true;
+        out->tz_offset_s = (int32_t)jtz->valuedouble;
+    }
     cJSON *jpg = mani ? cJSON_GetObjectItem(mani, "pre_gated") : NULL;
     out->pre_gated = jpg && cJSON_IsTrue(jpg);
     if (out->pre_gated) {
@@ -1102,20 +1111,30 @@ esp_err_t edf_gen_generate_ex(const char *out_root,
             edf_zle_window_t zle_wins[EDF_MAX_ZLE_WINDOWS];
             int nz = edf_find_zle_windows(events_snt_path, clock_drift_ms,
                                           zle_wins, EDF_MAX_ZLE_WINDOWS);
+            /* Drop edges outside the recording first: joined to a good window,
+             * they would take it with them. */
+            int n_found = nz;
+            nz = 0;
+            for (int i = 0; i < n_found; i++) {
+                int64_t ws = zle_wins[i].start_ms;
+                if (ws >= start_epoch_ms && ws < end_epoch_ms) {
+                    zle_wins[nz++] = zle_wins[i];
+                } else {
+                    ESP_LOGW(TAG, "_ZLE[%d] NTP time %lld out of session range "
+                                 "[%lld, %lld), skipping",
+                             i, (long long)ws,
+                             (long long)start_epoch_ms,
+                             (long long)end_epoch_ms);
+                }
+            }
+            if (pg.has_tz)
+                nz = edf_join_noon_restarts(zle_wins, nz, clock_drift_ms, pg.tz_offset_s);
             int64_t win_durs[EDF_MAX_ZLE_WINDOWS];
             int64_t maskoff_ntp_cached = -1;
             bool maskoff_checked = false;
 
             for (int i = 0; i < nz; i++) {
                 int64_t ws = zle_wins[i].start_ms;
-                if (!(ws > start_epoch_ms && ws < end_epoch_ms)) {
-                    ESP_LOGW(TAG, "_ZLE[%d] NTP time %lld out of session range "
-                                 "[%lld, %lld], skipping",
-                             i, (long long)ws,
-                             (long long)start_epoch_ms,
-                             (long long)end_epoch_ms);
-                    continue;
-                }
                 int64_t we = zle_wins[i].end_ms;
                 const char *end_src = "_ZLE-falling";
                 if (we == 0) {
@@ -1125,7 +1144,8 @@ esp_err_t edf_gen_generate_ex(const char *out_root,
                             maskoff_ntp_cached = moff_as11 + clock_drift_ms;
                         maskoff_checked = true;
                     }
-                    if (maskoff_ntp_cached > ws && maskoff_ntp_cached <= end_epoch_ms) {
+                    if (maskoff_ntp_cached > zle_wins[i].last_on_ms &&
+                        maskoff_ntp_cached <= end_epoch_ms) {
                         we = maskoff_ntp_cached;
                         end_src = "MaskOff";
                     }
@@ -1186,7 +1206,7 @@ esp_err_t edf_gen_generate_ex(const char *out_root,
                         n_wave_wins = 1;
                 }
             } else {
-                if (nz == 0)
+                if (n_found == 0)
                     ESP_LOGI(TAG, "_ZLE not found in events.snt, using MaskOn");
                 /* Fall back to MaskOn / MaskOff */
                 edf_wave_win_t w;

@@ -211,6 +211,7 @@ static void wav_zle_ev(const cJSON *ev, wav_zle_ctx_t *zc)
         if (!zc->open && zc->count < zc->max_windows) {
             zc->out[zc->count].start_ms = cand;
             zc->out[zc->count].end_ms = 0;
+            zc->out[zc->count].last_on_ms = cand;
             zc->open = true;
         }
     } else if (zc->open && cand > zc->out[zc->count].start_ms) {
@@ -257,6 +258,33 @@ int edf_find_zle_windows(const char *events_snt_path, int64_t clock_drift_ms,
         zc.count++;
     }
     return zc.count;
+}
+
+static bool is_noon_restart(int64_t off_ntp_ms, int64_t on_ntp_ms,
+                            int64_t clock_drift_ms, int32_t tz_offset_s)
+{
+    const int64_t day_ms = 86400000;
+    int64_t local_ms = off_ntp_ms - clock_drift_ms + (int64_t)tz_offset_s * 1000;
+    int64_t since_noon_ms = (local_ms + day_ms / 2) % day_ms;
+    int64_t gap_ms = on_ntp_ms - off_ntp_ms;
+    return since_noon_ms < EDF_NOON_OFF_WITHIN_MS &&
+           gap_ms > 0 && gap_ms <= EDF_NOON_RESTART_MAX_MS;
+}
+
+int edf_join_noon_restarts(edf_zle_window_t *w, int n, int64_t clock_drift_ms,
+                           int32_t tz_offset_s)
+{
+    int kept = 0;
+    for (int i = 0; i < n; i++) {
+        if (kept > 0 && is_noon_restart(w[kept - 1].end_ms, w[i].start_ms,
+                                        clock_drift_ms, tz_offset_s)) {
+            w[kept - 1].end_ms = w[i].end_ms;
+            w[kept - 1].last_on_ms = w[i].last_on_ms;
+        } else {
+            w[kept++] = w[i];
+        }
+    }
+    return kept;
 }
 
 /* ════════════════════════════════════════════════════════════════════

@@ -519,6 +519,45 @@ static void test_prop_17_str_mask_window_clamping(void)
     TEST_ASSERT(vals[1] == 1080, "PROP_17: Fallback overflow MaskOn is 1080");
     TEST_ASSERT(vals[2] == 1440, "PROP_17: Fallback overflow MaskOff clamped to 1440");
 
+    /* 10a. Entries present but all outside the local day (issue #359): the AS11
+     * clock is six hours ahead of local time, so its noon is 06:00 local and the
+     * rest of a session that ran past it is stored under the next day.  The
+     * whole reporting period must not stand in for it: that was a phantom
+     * 18-hour session (0..1080). */
+    memset(&ctx, 0, sizeof(ctx));
+    memset(vals, 0xFF, sizeof(vals));
+    ctx.has_scalar[SUM_F_PERIOD_START] = true;
+    ctx.scalars[SUM_F_PERIOD_START] = noon_ms - 360LL * 60000LL;
+    ctx.has_scalar[SUM_F_PERIOD_END] = true;
+    ctx.scalars[SUM_F_PERIOD_END] = noon_ms + 1080LL * 60000LL;
+    ctx.has_scalar[SUM_F_DURATION_MIN] = true;
+    ctx.scalars[SUM_F_DURATION_MIN] = 90;
+    ctx.n_session_entries = 1;
+    ctx.session_entries[0].ts = noon_ms - 360LL * 60000LL;
+    ctx.session_entries[0].duration_min = 90;
+    int ev10a = build_str_mask_events(&ctx, vals, on_extra, off_extra, noon_ms, 0);
+    TEST_ASSERT(ev10a == 0, "PROP_17: Entries outside the day do not trigger the fallback");
+    TEST_ASSERT(vals[1] == -1 && vals[2] == -1, "PROP_17: Entries outside the day leave MaskOn/MaskOff unset");
+
+    /* An entry without a time says nothing about the day: the whole period
+     * stands in for it, as if there were no entry. */
+    memset(vals, 0xFF, sizeof(vals));
+    ctx.session_entries[0].ts = 0;
+    TEST_ASSERT(build_str_mask_events(&ctx, vals, on_extra, off_extra, noon_ms, 0) == 2 && vals[2] == 1080,
+                "PROP_17: An entry without a time counts as missing");
+    /* Partly inside the day, and a normal night after a skipped rest. */
+    memset(vals, 0xFF, sizeof(vals));
+    ctx.session_entries[0].ts = noon_ms - 10 * 60000LL;
+    TEST_ASSERT(build_str_mask_events(&ctx, vals, on_extra, off_extra, noon_ms, 0) == 2 &&
+                vals[1] == 0 && vals[2] == 80, "PROP_17: An entry partly inside the day is clamped");
+    memset(vals, 0xFF, sizeof(vals));
+    ctx.session_entries[0].ts = noon_ms - 360LL * 60000LL;
+    ctx.n_session_entries = 2;
+    ctx.session_entries[1].ts = noon_ms + 600LL * 60000LL;
+    ctx.session_entries[1].duration_min = 400;
+    TEST_ASSERT(build_str_mask_events(&ctx, vals, on_extra, off_extra, noon_ms, 0) == 2 &&
+                vals[1] == 600 && vals[2] == 1000, "PROP_17: Only the night inside the day is kept");
+
     /* 10b. Idle-day regression (discussion #266): a summary with only the
      * noon-to-noon reporting period and DurationMin = 0 must NOT emit a
      * mask pair — that fallback manufactured phantom ~24h sessions
@@ -593,6 +632,91 @@ static void test_prop_17_str_mask_window_clamping(void)
     TEST_ASSERT(pair.off_min == 1440, "PROP_17: Live path MaskOff clamped to 1440");
 }
 
+/* A waveform file of the day before, as far as the STR code reads it. */
+static void put_brp(const char *dir, int64_t start_ms, int minutes)
+{
+    char path[512], name[32];
+    as11_time_format_session_prefix(start_ms, name, sizeof(name));
+    snprintf(path, sizeof(path), "%s/%s_BRP.edf", dir, name);
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    fprintf(f, "%236s%-8d", "", minutes);
+    fclose(f);
+}
+
+/* The rest of a session that ran past the machine's noon is listed again as the
+ * first entry of the next day.  It counts there unless a file of the day before
+ * already holds it.  Times are in ms from noon on the machine's clock. */
+static void test_prop_18_noon_rest_counted_once(void)
+{
+    enum { MIN = 60000 };
+    const int64_t noon = as11_time_local_noon_epoch("20260902") * 1000;
+    const int64_t drift = 742000, HR = 60 * MIN;
+    /* Another session on the same day, with another drift, must not matter. */
+    const session_drift_entry_t other = { .start_as11_ms = noon - 600 * MIN,
+        .end_as11_ms = noon - 300 * MIN, .drift_ms = 712000 };
+    const struct { int64_t s0, s1; int64_t start; int len; int64_t name_shift; int64_t on; int dur;
+                   bool left_out; const char *what; bool twice; } t[] = {
+        { -41 * MIN, 91 * MIN, -40 * MIN, 130, 0, 5046, 90, true,  "PROP_18: rest of an exported session is left out" },
+        { -41 * MIN, 91 * MIN, -40 * MIN, 129, 0, 5046, 90, true,  "PROP_18: the dropped last minute is allowed for" },
+        { -41 * MIN, 91 * MIN, 0,         0,   0, 5046, 90, false, "PROP_18: kept without an export" },
+        { -41 * MIN, 91 * MIN, -40 * MIN, 0,   0, 5046, 90, false, "PROP_18: kept when the file is empty" },
+        { -1 * MIN,  0,        -1 * MIN,  1,   0, 7004, 1,  false, "PROP_18: kept when the file ends at noon" },
+        { -1 * MIN,  0,        -1 * MIN,  1,   30000, 7004, 1, false, "PROP_18: kept when only another drift moves it past noon" },
+        { -1 * MIN,  0,        -1 * MIN,  1,  -30000, 7004, 1, false, "PROP_18: the same in the other direction" },
+        { -41 * MIN, 91 * MIN, -40 * MIN, 40,  0, 7004, 90, false, "PROP_18: kept when the export was split at noon" },
+        { -41 * MIN, 8 * MIN + 30000, -40 * MIN, 48, 0, 8000, 10, false, "PROP_18: kept when the recording stopped early" },
+        { 30000,     131 * MIN, MIN,      130, 0, 5046, 90, false, "PROP_18: kept when the file starts after noon" },
+        { -121 * MIN, 91 * MIN, -120 * MIN, 120, HR, 5046, 90, false, "PROP_18: kept when the local zone changed since" },
+        { -41 * MIN, 91 * MIN, -40 * MIN, 130, HR, 5046, 90, false, "PROP_18: a renamed zone proves nothing" },
+        { -41 * MIN, 91 * MIN, -40 * MIN, 130, 0, 31999, 89, true, "PROP_18: same time limit as the export" },
+        { -41 * MIN, 91 * MIN, -40 * MIN, 130, 0, 10 * MIN, 80, false, "PROP_18: a new session after noon is kept" },
+        { -41 * MIN, -noon,    -40 * MIN, 130, 0, 5046, 90, false, "PROP_18: kept when the session's end is unknown" },
+        { -136000, 44000, -136000, 3, 0, 7004, 2, false, "PROP_18: kept when the entry runs on past the recording" },
+        { -41 * MIN, 90 * MIN + 5046 - 59999, -40 * MIN, 129, 0, 5046, 90, true, "PROP_18: less than a minute past the recording is rounding" },
+        { -41 * MIN, 90 * MIN + 5046 - 60000, -40 * MIN, 129, 0, 5046, 90, false, "PROP_18: a minute past the recording is not" },
+        { -1 * MIN,  0,        -1 * MIN,  1,   0, 7004, 1,  false, "PROP_18: kept when two recorded sessions fit the file", true },
+        { -41 * MIN, 91 * MIN, -40 * MIN, 130, 0, 5046, 90, false, "PROP_18: kept when it is unclear which session the file is from", true },
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        char root[] = "/tmp/noon_rest_XXXXXX", dir[300], cmd[400];
+        assert(mkdtemp(root));
+        snprintf(dir, sizeof(dir), "%s/DATALOG", root);
+        mkdir(dir, 0775);
+        snprintf(dir, sizeof(dir), "%s/DATALOG/20260901", root);
+        mkdir(dir, 0775);
+        if (t[i].start) put_brp(dir, noon + t[i].start + drift + t[i].name_shift, t[i].len);
+        const session_drift_entry_t s[] = { other,
+            { .start_as11_ms = noon + t[i].s0, .end_as11_ms = noon + t[i].s1, .drift_ms = drift },
+            /* The same recording once more, with a drift 30 s off. */
+            t[i].twice ? (session_drift_entry_t){ .start_as11_ms = noon + t[i].s0 + 30000,
+                .end_as11_ms = noon + t[i].s1 + 30000, .drift_ms = drift - 30000 } : other };
+
+        summary_ctx_t ctx = { 0 };
+        int16_t vals[STR_DATA_COUNT], on_extra[20], off_extra[20];
+        memset(vals, 0xFF, sizeof(vals));
+        ctx.has_scalar[SUM_F_PERIOD_START] = ctx.has_scalar[SUM_F_PERIOD_END] = true;
+        ctx.scalars[SUM_F_PERIOD_START] = noon;
+        ctx.scalars[SUM_F_PERIOD_END] = noon + 1440 * MIN;
+        ctx.has_scalar[SUM_F_DURATION_MIN] = true;
+        ctx.scalars[SUM_F_DURATION_MIN] = t[i].dur;
+        ctx.n_session_entries = 1;
+        ctx.session_entries[0].ts = noon + t[i].on;
+        ctx.session_entries[0].duration_min = t[i].dur;
+        mark_exported_noon_rest(&ctx, root, s, 3, noon);
+        /* Alone on its day: left out means no pair, and no fallback either. */
+        TEST_ASSERT(build_str_mask_events(&ctx, vals, on_extra, off_extra, noon, drift) ==
+                    (t[i].left_out ? 0 : 2), t[i].what);
+        ctx.n_session_entries = 2;
+        ctx.session_entries[1].ts = noon + 600 * MIN;
+        ctx.session_entries[1].duration_min = 400;
+        TEST_ASSERT(build_str_mask_events(&ctx, vals, on_extra, off_extra, noon, drift) ==
+                    (t[i].left_out ? 2 : 4), "PROP_18: the next night is always kept");
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);
+        assert(system(cmd) == 0);
+    }
+}
+
 int main(void)
 {
     /* PIN THE HOST ZONE. Two properties assert a recording_id, and
@@ -611,7 +735,7 @@ int main(void)
     setenv("TZ", "UTC", 1);
     tzset();
 
-    printf("=== Running Automated Host Property Test Suite (17/17 Properties) ===\n");
+    printf("=== Running Automated Host Property Test Suite (18/18 Properties) ===\n");
 
     test_prop_01_noon_day_boundaries();
     test_prop_02_timezone_offset_persistence();
@@ -630,6 +754,7 @@ int main(void)
     test_prop_15_safe_denominator_guard();
     test_prop_16_recording_id_format();
     test_prop_17_str_mask_window_clamping();
+    test_prop_18_noon_rest_counted_once();
 
     printf("\n=== Property Test Results: %d Passed, %d Failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

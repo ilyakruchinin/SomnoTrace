@@ -34,12 +34,25 @@ extern "C" {
 typedef struct {
     int64_t start_ms; /* NTP epoch ms of _ZLE rising edge (1) */
     int64_t end_ms;   /* NTP epoch ms of _ZLE falling edge (0), or 0 if still open at EOF */
+    int64_t last_on_ms; /* start_ms, or the last noon restart joined into this window */
 } edf_zle_window_t;
+
+/* The AS11 restarts its own recording at noon: it reports mask off at 12:00:00
+ * on its own clock and mask on again 5-9 s later, with therapy still running.
+ * SomnoTrace keeps such a session in one piece (docs/cross-noon.md). */
+#define EDF_NOON_OFF_WITHIN_MS   2000
+#define EDF_NOON_RESTART_MAX_MS  30000
 
 int64_t edf_find_mask_on_time(const char *events_snt_path);
 int64_t edf_find_mask_off_time(const char *events_snt_path);
 int edf_find_zle_windows(const char *events_snt_path, int64_t clock_drift_ms,
                          edf_zle_window_t *out, int max_windows);
+
+/* Join windows that only the machine's noon restart separates, in place, and
+ * return the new count.  tz_offset_s is the AS11's UTC offset saved with the
+ * session.  Mirrored by joinNoonRestarts() in portal.html. */
+int edf_join_noon_restarts(edf_zle_window_t *w, int n, int64_t clock_drift_ms,
+                           int32_t tz_offset_s);
 
 static inline uint32_t edf_ms_to_samples_25hz(int64_t ms)
 {

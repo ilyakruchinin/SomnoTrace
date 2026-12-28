@@ -3112,6 +3112,173 @@ static void test_zle_multi_window_splits_waveforms(void)
     free(b0);
 }
 
+/* Write _ZLE events at offsets (ms) from the machine's noon and read them back
+ * the way the export does. */
+static int noon_windows(const int64_t *offs, const int *vals, int n, int64_t drift,
+                        int32_t tz_s, edf_zle_window_t *w)
+{
+    char p[400];
+    wf_path(p, sizeof(p), "wf_noon.jsonl");
+    FILE *f = fopen(p, "w");
+    assert(f);
+    for (int i = 0; i < n; i++) {
+        char iso[80];
+        int64_t ms = START_MS + offs[i];
+        time_t t = (time_t)(ms / 1000);
+        struct tm g;
+        gmtime_r(&t, &g);
+        strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%S", &g);
+        fprintf(f, "{\"params\":{\"dataId\":\"_ZLE\",\"events\":[{\"value\":%d,"
+                   "\"reportTime\":\"%s.%03dZ\"}]}}\n", vals[i], iso, (int)(ms % 1000));
+    }
+    fclose(f);
+    return edf_join_noon_restarts(w, edf_find_zle_windows(p, drift, w, 8), drift, tz_s);
+}
+
+static void test_wf_noon_restart_joins_windows(void)
+{
+    const int H = 3600000, D = 24 * H, TZ = 14 * 3600;   /* 22:00Z is noon in UTC+14 */
+    static const int v[] = { 1, 0, 1, 0, 1, 0, 1, 0 };
+    edf_zle_window_t w[8];
+
+    /* 9.2 s restart at noon, machine clock 12 min slow, then fast: one window. */
+    const int64_t a[] = { -H, 3, 9214, H };
+    for (int64_t drift = -742000; drift <= 742000; drift += 1484000) {
+        CHECK(noon_windows(a, v, 4, drift, TZ, w) == 1, "noon restart must not split");
+        CHECK(w[0].start_ms == START_MS - H + drift && w[0].end_ms == START_MS + H + drift &&
+              w[0].last_on_ms == START_MS + 9214 + drift,
+              "joined window keeps the outer edges and the restart");
+    }
+    CHECK(noon_windows(a, v, 3, 0, TZ, w) == 1 && w[0].end_ms == 0,
+          "a session left open after noon stays open");
+    /* UTC-10 has the same noon.  In any other zone 22:00Z is not noon. */
+    CHECK(noon_windows(a, v, 4, 0, -10 * 3600, w) == 1, "negative offset");
+    CHECK(noon_windows(a, v, 4, 0, TZ - 900, w) == 2, "a quarter hour that is not noon splits");
+    const int64_t b[] = { -H, 437003, 446214, H };
+    CHECK(noon_windows(b, v, 4, 0, TZ, w) == 2, "a break away from noon splits");
+    const int64_t c[] = { -H, 3, 30004, H }, c2[] = { -H, 3, 30003, H }, c3[] = { -H, 2000, 7000, H };
+    CHECK(noon_windows(c, v, 4, 0, TZ, w) == 2, "a long break at noon splits");
+    CHECK(noon_windows(c2, v, 4, 0, TZ, w) == 1, "30 s is the limit");
+    CHECK(noon_windows(c3, v, 4, 0, TZ, w) == 2, "2 s after noon is not noon");
+    const int64_t r[] = { -H, 1500, -1500, H };
+    CHECK(noon_windows(r, v, 4, 0, TZ, w) == 2, "edges out of order are not joined");
+    /* Two noons, and a real break between them. */
+    const int64_t d[] = { -H, 3, 6000, 5 * H + 400000, 6 * H, D + 5, D + 7000, D + H };
+    CHECK(noon_windows(d, v, 8, 0, TZ, w) == 2 && w[1].start_ms == START_MS + 6 * H &&
+          w[1].end_ms == START_MS + D + H, "two noons and one break: two windows");
+}
+
+static void test_noon_restart_exports_one_file(void)
+{
+    set_tz("UTC");
+    char root[300], sd[400], out[400], p[600];
+    snprintf(root, sizeof(root), "%s/noon_one", g_root);
+    build_session(root, 2, SA2_N, sd, sizeof(sd));
+    /* The machine clock is 825 s ahead, so 22:15Z on it is 75 s into the
+     * session.  That is noon at UTC+13:45.  No closing event is recorded. */
+    const int64_t drift = -825000;
+    static const struct { int tz_s; bool mask_on_again; int files; const char *what; } t[] = {
+        { 49500, true,  1, "noon restart" },
+        { 49500, false, 1, "noon restart without its MaskOn" },
+        { 50400, true,  2, "the same gap at another time of day" },
+        { 0,     true,  2, "session without a saved offset" },
+    };
+    for (size_t c = 0; c < sizeof(t) / sizeof(t[0]); c++) {
+        static const int64_t at[] = { 835000, 900003, 905046 };
+        static const char *mask[] = { "MaskOn", "MaskOff", "MaskOn" };
+        static const int zle[] = { 1, 0, 1 };
+        char all[2048] = "";
+        for (int i = 0; i < 3; i++) {
+            char rt[512], line[700];
+            event_line(rt, sizeof(rt), mask[i], at[i]);
+            snprintf(line, sizeof(line),
+                     "{\"params\":{\"dataId\":\"_ZLE\",\"events\":[{\"value\":%d,%s",
+                     zle[i], strstr(rt, "\"reportTime\":"));
+            strncat(all, line, sizeof(all) - strlen(all) - 1);
+            if (i < 2 || t[c].mask_on_again)
+                strncat(all, rt, sizeof(all) - strlen(all) - 1);
+        }
+        snprintf(p, sizeof(p), "%s/%s_events.snt", sd, SID);
+        write_text(p, all);
+        snprintf(p, sizeof(p), "%s/%s_session.json", sd, SID);
+        snprintf(all, sizeof(all), t[c].tz_s ? "{\"device_tz_offset_s\":%d}" : "{}", t[c].tz_s);
+        write_text(p, all);
+        CHECK(generate_drift(root, sd, out, sizeof(out), drift) == ESP_OK, "generate failed");
+        static const char *kind[] = { "BRP", "SA2", "PLD" };
+        for (int k = 0; k < 3; k++) {
+            edf_t e = { 0 };
+            size_t n = 0;
+            snprintf(p, sizeof(p), "%s/DATALOG/20260301/20260301_220010_%s.edf", out, kind[k]);
+            uint8_t *b = read_file(p, &n);
+            if (t[c].files == 1)
+                CHECK(b && edf_parse(b, n, &e) && e.ndr == 2,
+                      "%s, %s: one file with both 60 s records, got %d", t[c].what, kind[k], e.ndr);
+            free(b);
+            unlink(p);
+            snprintf(p, sizeof(p), "%s/DATALOG/20260301/20260301_220120_%s.edf", out, kind[k]);
+            CHECK((access(p, F_OK) == 0) == (t[c].files == 2), "%s, %s: second file", t[c].what, kind[k]);
+            unlink(p);
+        }
+    }
+}
+
+/* Edges close to the limits of the recording, noon 90 s into it.  Joining must
+ * not turn a usable window into an unusable one. */
+static void test_noon_restart_at_recording_limits(void)
+{
+    set_tz("UTC");
+    char root[300], sd[400], out[400], p[600];
+    snprintf(root, sizeof(root), "%s/noon_lim", g_root);
+    build_session(root, 2, SA2_N, sd, sizeof(sd));
+    static const struct { int64_t on, resume; bool tz; const char *name; int ndr; const char *what; } t[] = {
+        {  0, 97004,  true,  "220000", 3, "first edge at the start" },
+        {  1, 97004,  true,  "220000", 3, "first edge 1 ms after the start" },
+        { -1, 97004,  true,  "220137", 1, "first edge before the start: second window survives" },
+        {  0, 97004,  false, "220000", 1, "no saved offset: part before noon" },
+        {  0, 97004,  false, "220137", 1, "no saved offset: part after noon" },
+        {  0, 0,      true,  "220000", 1, "first edge at the start, no restart" },
+        {  1, 180000, true,  "220000", 1, "resume at the end keeps the noon end" },
+        {  1, 180500, true,  "220000", 1, "resume after the end keeps the noon end" },
+    };
+    for (size_t c = 0; c < sizeof(t) / sizeof(t[0]); c++) {
+        /* A 30 s restart limit and noon 90 s in: for the late resumes noon is
+         * moved to 175 s. */
+        const bool late = t[c].resume >= 180000;
+        const int64_t off = late ? 175004 : 90004;
+        char all[2048] = "";
+        const int64_t at[] = { t[c].on, off, t[c].resume };
+        for (int i = 0; i < (t[c].resume ? 3 : 2); i++) {
+            char rt[512], line[700];
+            event_line(rt, sizeof(rt), i == 1 ? "MaskOff" : "MaskOn", at[i]);
+            snprintf(line, sizeof(line),
+                     "{\"params\":{\"dataId\":\"_ZLE\",\"events\":[{\"value\":%d,%s",
+                     i != 1, strstr(rt, "\"reportTime\":"));
+            strncat(all, line, sizeof(all) - strlen(all) - 1);
+            strncat(all, rt, sizeof(all) - strlen(all) - 1);
+        }
+        snprintf(p, sizeof(p), "%s/%s_events.snt", sd, SID);
+        write_text(p, all);
+        snprintf(p, sizeof(p), "%s/%s_session.json", sd, SID);
+        snprintf(all, sizeof(all), t[c].tz ? "{\"device_tz_offset_s\":%d}" : "{}",
+                 14 * 3600 - (late ? 175 : 90));
+        write_text(p, all);
+        CHECK(generate(root, sd, out, sizeof(out)) == ESP_OK, "generate failed");
+        const int want = late ? 2 : t[c].ndr;
+        static const char *kind[] = { "BRP", "SA2", "PLD" };
+        for (int k = 0; k < 3; k++) {
+            edf_t e = { 0 };
+            size_t n = 0;
+            snprintf(p, sizeof(p), "%s/DATALOG/20260301/20260301_%s_%s.edf", out, t[c].name, kind[k]);
+            uint8_t *b = read_file(p, &n);
+            CHECK(b && edf_parse(b, n, &e) && e.ndr == want, "%s, %s: want %d records, got %d",
+                  t[c].what, kind[k], want, b ? e.ndr : -1);
+            free(b);
+        }
+        snprintf(p, sizeof(p), "rm -rf '%s/DATALOG'", out);
+        assert(system(p) == 0);
+    }
+}
+
 static void test_zle_open_final_window_not_truncated(void)
 {
     set_tz("UTC");
@@ -4397,6 +4564,12 @@ int main(void)
         test_wf_zle_windows_state_machine, NULL);
     run("_ZLE multi-window splits BRP/PLD/SA2 on toilet breaks",
         test_zle_multi_window_splits_waveforms, NULL);
+    run("the machine's noon restart does not split a window",
+        test_wf_noon_restart_joins_windows, NULL);
+    run("a session across the machine's noon is exported as one file",
+        test_noon_restart_exports_one_file, NULL);
+    run("noon restart next to the limits of the recording",
+        test_noon_restart_at_recording_limits, NULL);
     run("_ZLE open final window is not truncated to prior falling edge",
         test_zle_open_final_window_not_truncated, NULL);
     run("ungated flat standby sessions are suppressed (exact pressure boundaries)",
