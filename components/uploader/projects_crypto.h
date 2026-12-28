@@ -1,5 +1,5 @@
 /*
- * SomnoTrace - Project S setup-key decoder (host + bearer token)
+ * SomnoTrace - Project S hashing interface (mbedTLS on device, reference on host)
  * Copyright (C) 2026 Ilya Kruchinin <https://github.com/ilyakruchinin>
  *
  * This file is part of SomnoTrace.
@@ -25,18 +25,17 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Decode a `ps1_<base64url(host + "|" + sc_tok_...)>` setup key into
- * `host_out` and `tok_out`. Pure C11 with no ESP-IDF dependencies so host unit
- * tests can exercise it directly. Returns true only when both host and token
- * pass syntax validation and fit in their output buffers. */
-bool projects_parse_key(const char *key,
-                      char *host_out, size_t host_cap,
-                      char *tok_out, size_t tok_cap);
+void ps_sha256(const void *data, size_t len, uint8_t out[32]);
+void ps_hmac_sha256(const uint8_t *key, size_t key_len,
+                    const void *msg, size_t len, uint8_t out[32]);
+/* Stream a file; *size receives its length.  False on any I/O error. */
+bool ps_sha256_file(const char *path, uint8_t out[32], uint64_t *size);
 
 #ifdef __cplusplus
 }

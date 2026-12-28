@@ -60,10 +60,14 @@ static const char *TAG = "up_sched";
 static const int COOLDOWN_MIN[] = { 1, 5, 15, 30, 60 };
 #define N_COOLDOWN (int)(sizeof(COOLDOWN_MIN) / sizeof(COOLDOWN_MIN[0]))
 
-/* The backends run on this task: shq_http_request() alone puts a 2 KB
- * request buffer on the stack. The per-stop task this replaced used 12288, so
- * keep that proven figure rather than discovering the limit in the field. */
-#define SCHED_TASK_STACK     12288
+/* The backends run on this task. 12288 proved marginal in the field: a unit
+ * rode at 264 bytes of headroom for hours and then panicked mid-upload when a
+ * pass tipped it over — the overflow jumped the 64-byte end-of-stack watchpoint
+ * region, corrupted adjacent PSRAM heap and left the panic handler unable to
+ * even write the core dump. mbedTLS handshakes alone need several KB on top of
+ * the backends' own frames, so give the chain real margin. PSRAM is cheap;
+ * discovering the limit in the field is not. */
+#define SCHED_TASK_STACK     20480
 #define SCHED_QUEUE_LEN          8
 
 /* ── Backend runtime ──────────────────────────────────────────────── */
@@ -96,7 +100,8 @@ static int s_n_rt = 0;
 
 /* ── Module state ─────────────────────────────────────────────────── */
 
-typedef enum { EV_EXPORT = 0, EV_INVALIDATE, EV_SCAN, EV_RESET, EV_PASS } ev_type_t;
+typedef enum { EV_EXPORT = 0, EV_INVALIDATE, EV_SCAN, EV_RESET, EV_PASS,
+               EV_RESET_BACKEND } ev_type_t;
 
 typedef struct {
     uint8_t  type;
@@ -1016,6 +1021,20 @@ static void sched_task(void *arg)
                 run_pass();
                 break;
 
+            case EV_RESET_BACKEND:
+                /* One destination starts over (new pairing, changed history
+                 * choice): only its statuses go back to pending. */
+                upload_index_reset_backend((int)ev.day);
+                upload_ox_reset_backend((int)ev.day);
+                for (int i = 0; i < s_n_rt; i++) {
+                    if (s_rt[i].slot != (int)ev.day) continue;
+                    cooldown_reset(&s_rt[i]);
+                    set_be_state(&s_rt[i], SB_IDLE);
+                    s_rt[i].last_ok_s = 0;
+                }
+                run_pass();
+                break;
+
             case EV_PASS:
                 run_pass();
                 break;
@@ -1088,6 +1107,14 @@ void upload_sched_notify_export(uint32_t day)     { post(EV_EXPORT, day); }
 void upload_sched_notify_invalidate(uint32_t day) { post(EV_INVALIDATE, day); }
 void upload_sched_request_scan(void)              { post(EV_SCAN, 0); }
 void upload_sched_request_reset(void)             { post(EV_RESET, 0); }
+
+void upload_sched_request_backend_reset(const char *backend_id)
+{
+    int slot = upload_index_backend_slot(backend_id);
+    if (slot >= 0) post(EV_RESET_BACKEND, (uint32_t)slot);
+}
+
+void upload_sched_request_pass(void)              { post(EV_PASS, 0); }
 
 void upload_sched_set_busy_fn(upload_sched_busy_fn_t fn) { s_busy_fn = fn; }
 void upload_sched_set_therapy_fn(upload_sched_busy_fn_t fn) { s_therapy_fn = fn; }

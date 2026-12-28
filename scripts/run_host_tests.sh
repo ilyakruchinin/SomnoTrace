@@ -151,13 +151,17 @@ run_test as11_events_test  -I"$SHIM" -I"$MAIN_DIR" scripts/as11_events_test.c "$
 run_test vld3_decoder_test -I"$SHIM" -I"$MAIN_DIR" scripts/vld3_decoder_test.c "$MAIN_DIR/oximetry_vld3.c"
 run_test oxyii_trailer_test -I"$SHIM" -I"$MAIN_DIR" scripts/oxyii_trailer_test.c "$MAIN_DIR/oxyii_trailer.c"
 run_test oxyii_codec_test -I"$SHIM" -I"$MAIN_DIR" scripts/oxyii_codec_test.c "$MAIN_DIR/oxyii_codec.c"
+run_test oximetry_live_guard_test -I"$SHIM" -I"$MAIN_DIR" scripts/oximetry_live_guard_test.c "$MAIN_DIR/oximetry_live_guard.c"
 run_test oximetry_time_test -I"$SHIM" -I"$MAIN_DIR" scripts/oximetry_time_test.c "$MAIN_DIR/oximetry_time.c"
 run_test session_gap_test -I"$SHIM" -I"$MAIN_DIR" scripts/session_gap_test.c
 run_test session_detect_test -I"$SHIM" -I"$MAIN_DIR" scripts/session_detect_test.c
 run_test session_stream_guard_test -I"$SHIM" -I"$MAIN_DIR" scripts/session_stream_guard_test.c
 run_test legacy_file_list_test -I"$SHIM" -I"$MAIN_DIR" scripts/legacy_file_list_test.c "$MAIN_DIR/legacy_file_list.c"
 run_test upload_park_test -I"$UPLOADER_DIR" scripts/upload_park_test.c
-run_test projects_key_test -I"$UPLOADER_DIR" scripts/projects_key_test.c "$UPLOADER_DIR/projects_key.c"
+# Upload v2 core (domain, pairing, unit ids, dispositions, ledger) with a
+# host SHA-256 standing in for mbedTLS.
+run_test projects_core_test -I"$UPLOADER_DIR" scripts/projects_core_test.c \
+    "$UPLOADER_DIR/projects_core.c" scripts/test_include/ps_crypto_host.c
 if command -v node >/dev/null 2>&1; then
     run_check dashboard_panel_test node scripts/dashboard_panel_test.js
     run_check connect_bridge_test node scripts/connect_bridge_test.js
@@ -178,6 +182,30 @@ elif [ -f /usr/include/cjson/cJSON.h ]; then
     CJ_INC="-I/usr/include/cjson"; CJ_SRC=""; CJ_LIB="-lcjson"
 else
     CJ_INC=""; CJ_SRC=""; CJ_LIB=""
+fi
+
+# cpap.events JSONL lines: integer t_us/dur_us whatever their size.
+if [ -n "$CJ_INC" ]; then
+    run_test event_json_test $CJ_INC -I"$MAIN_DIR" scripts/event_json_test.c "$MAIN_DIR/event_json.c" $CJ_SRC $CJ_LIB
+else
+    skip_test event_json_test "no cJSON"
+fi
+
+# Upload v2 protocol driver against an in-memory fake server and S3 emulator.
+if [ -n "$CJ_INC" ]; then
+    run_test projects_proto_test $CJ_INC -I"$UPLOADER_DIR" scripts/projects_proto_test.c \
+        "$UPLOADER_DIR/projects_proto.c" "$UPLOADER_DIR/projects_core.c" \
+        scripts/test_include/ps_crypto_host.c $CJ_SRC $CJ_LIB
+else
+    skip_test projects_proto_test "no cJSON"
+fi
+# Machine codes and settings/2 against spec/test-vectors, and families.
+if [ -n "$CJ_INC" ]; then
+    run_test upload_facts_test $CJ_INC -I"$UPLOADER_DIR" -I"$MAIN_DIR" scripts/upload_facts_test.c \
+        "$MAIN_DIR/upload_facts.c" "$UPLOADER_DIR/projects_core.c" \
+        scripts/test_include/ps_crypto_host.c $CJ_SRC $CJ_LIB
+else
+    skip_test upload_facts_test "no cJSON"
 fi
 
 # SomnoBridge wire helpers: frame header, v2 block codecs, IMPORT path mapping.
@@ -229,6 +257,7 @@ if [ -z "$CJ_INC" ]; then
     skip_test edf_properties_test "no cJSON"
     skip_test source_store_test "no cJSON"
     skip_test upload_ox_test "no cJSON"
+    skip_test oximetry_canonical_test "no cJSON"
     skip_test upload_stage_test "no cJSON"
     skip_test br_parse_test "no cJSON"
     skip_test br_backend_test "no cJSON"
@@ -270,6 +299,15 @@ if [ -n "$CJ_INC" ]; then
         '-DSD_MOUNT_POINT="/tmp/somnotrace_oxt/sd"' \
         '-DUPLOAD_STATE_DIR="/tmp/somnotrace_oxt/ustate"' \
         scripts/upload_ox_test.c "$UPLOADER_DIR/upload_ox.c" $CJ_SRC $CJ_LIB
+    run_test oximetry_canonical_test $CJ_INC -I"$SHIM" -I"$MAIN_DIR" \
+        -Icomponents/snt4/include -I"$SOMNO_DIR/include" -DSNT4_HOST \
+        '-DSD_MOUNT_POINT="/tmp/somnotrace_oxcanon/sd"' \
+        scripts/oximetry_canonical_test.c "$MAIN_DIR/oximetry_canonical.c" \
+        "$MAIN_DIR/oxyii_trailer.c" "$MAIN_DIR/oximetry_vld3.c" \
+        "$MAIN_DIR/oximetry_time.c" \
+        components/snt4/snt4_codec.c components/snt4/snt4_gzip.c \
+        components/snt4/snt4_writer.c components/snt4/snt4_reader.c \
+        $CJ_SRC $CJ_LIB -lz
     # Stage CSV upload-state store: scan/reconcile/fingerprint-reset/clear —
     # the #317 reset path plus the max_days window gating of pending counts.
     run_test upload_stage_test $CJ_INC -I"$SHIM" -I"$UPLOADER_DIR" \

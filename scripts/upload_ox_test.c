@@ -489,8 +489,21 @@ static int phase_e(void)
      * retry path — the same rule EDF groups already had. */
     char id1[16], day1[12];
     rec_id(1, id1, day1);
+    /* Cross-noon raw_ppg resolution (#385): id1 is 20260801010000 (01:00 AM ->
+     * pre-noon PPG folder 20260731 across a month boundary), while the
+     * canonical recording lives under 20260801. */
+    {
+        char ppg_dir[768], ppg_file[896];
+        snprintf(ppg_dir, sizeof(ppg_dir), "%s/PPG/20260731", SD_MOUNT_POINT);
+        mkdirs(ppg_dir);
+        snprintf(ppg_file, sizeof(ppg_file), "%s/raw_ppg_%s.snt", ppg_dir, id1);
+        write_text(ppg_file, "SNT4");
+        kept = upload_ox_reconcile(refs, UPLOAD_OX_MAX_UNITS, WINDOW);
+    }
     const upload_ox_ref_t *r1 = find_ref(refs, kept, id1);
     CHECK(r1 != NULL, "test unit missing");
+    CHECK(r1 && r1->has_ppg && strstr(r1->ppg_path, "/PPG/20260731/raw_ppg_20260801010000.snt") != NULL,
+          "cross-noon raw_ppg file in pre-noon PPG folder was not matched");
     if (r1) {
         for (int i = 0; i < UPLOAD_MAX_GROUP_ATTEMPTS - 1; i++)
             upload_ox_mark(r1, SLOT_SHQ, UG_FAILED, NULL);
