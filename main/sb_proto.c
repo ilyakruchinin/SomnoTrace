@@ -325,6 +325,68 @@ unsigned sb_get_drift_retry_ms(const char *code, int attempt)
     return 0;
 }
 
+bool sb_next_day(const char *day, char out[9])
+{
+    if (!day || strlen(day) != 8) return false;
+    int v[8];
+    for (int i = 0; i < 8; i++) {
+        if (day[i] < '0' || day[i] > '9') return false;
+        v[i] = day[i] - '0';
+    }
+    int y = v[0] * 1000 + v[1] * 100 + v[2] * 10 + v[3];
+    int m = v[4] * 10 + v[5];
+    int d = v[6] * 10 + v[7];
+    static const uint8_t k_len[12] = {31, 28, 31, 30, 31, 30,
+                                      31, 31, 30, 31, 30, 31};
+    if (m < 1 || m > 12) return false;
+    bool leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    int len = k_len[m - 1] + (m == 2 && leap ? 1 : 0);
+    if (d < 1 || d > len) return false;
+    if (++d > len) {
+        d = 1;
+        if (++m > 12) { m = 1; y++; }
+    }
+    if (y > 9999) return false;
+    const int digits[8] = {y / 1000, y / 100 % 10, y / 10 % 10, y % 10,
+                           m / 10, m % 10, d / 10, d % 10};
+    for (int i = 0; i < 8; i++) out[i] = (char)('0' + digits[i]);
+    out[8] = '\0';
+    return true;
+}
+
+static cJSON *drift_get_retry(const char *day, sb_drift_get_fn get,
+                              sb_drift_wait_fn wait, void *ctx,
+                              char *code, size_t code_cap)
+{
+    for (int attempt = 0; ; attempt++) {
+        code[0] = '\0';
+        cJSON *rec = get(ctx, day, code, code_cap);
+        if (rec) return rec;
+        unsigned ms = sb_get_drift_retry_ms(code, attempt);
+        if (!ms || attempt + 1 >= 3 || !wait(ctx, ms)) return NULL;
+    }
+}
+
+cJSON *sb_drift_fetch(const char *day, sb_drift_get_fn get,
+                      sb_drift_wait_fn wait, void *ctx,
+                      char *code, size_t code_cap)
+{
+    cJSON *rec = drift_get_retry(day, get, wait, ctx, code, code_cap);
+    char next[9];
+    if (rec || strcmp(code, "METADATA_UNAVAILABLE") != 0 ||
+        !sb_next_day(day, next)) return rec;
+
+    char next_code[32];
+    rec = drift_get_retry(next, get, wait, ctx, next_code, sizeof(next_code));
+    if (rec) {
+        cJSON_AddStringToObject(rec, "requested_day", day);
+        cJSON_AddStringToObject(rec, "answered_day", next);
+    } else if (!next_code[0]) {
+        code[0] = '\0';           /* unknown, not refused: stay pending */
+    }
+    return rec;
+}
+
 sb_seq_kind_t sb_seq_class(uint16_t seq, uint16_t expected)
 {
     /* back = how far seq sits BEHIND expected (mod 65536).  A frame

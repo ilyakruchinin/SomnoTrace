@@ -113,6 +113,32 @@ unsigned sb_stream_retry_ms(const char *code);
  * `attempt` is the 0-based attempt index so waits can lengthen mildly. */
 unsigned sb_get_drift_retry_ms(const char *code, int attempt);
 
+/* The calendar day after `day` ("YYYYMMDD").  False for a malformed day. */
+bool sb_next_day(const char *day, char out[9]);
+
+/* One GET_DRIFT exchange.  Returns the record (caller frees), or NULL with
+ * the bridge's error code in `code` — empty for a transport failure. */
+typedef struct cJSON *(*sb_drift_get_fn)(void *ctx, const char *day,
+                                         char *code, size_t code_cap);
+/* Back off between attempts.  False when the link is gone: stop trying. */
+typedef bool (*sb_drift_wait_fn)(void *ctx, unsigned ms);
+
+/* Fetch the drift record that applies to `day`, with the retry policy above.
+ *
+ * The bridge keeps drift for its latest session only, and answers
+ * METADATA_UNAVAILABLE for every other day.  A DATALOG day ends at noon, so
+ * a mask-on just after noon makes the day that ended moments ago "another
+ * day" before its files were ever synced (#392).  The machine's clock is the
+ * same one, so in that case the record of the following day is used; it is
+ * marked with "requested_day" and "answered_day".  Older days stay
+ * unavailable, as the bridge intends.
+ *
+ * NULL when there is no record: `code` holds the final refusal for `day`, or
+ * is empty when a transport failure leaves the question open. */
+struct cJSON *sb_drift_fetch(const char *day, sb_drift_get_fn get,
+                             sb_drift_wait_fn wait, void *ctx,
+                             char *code, size_t code_cap);
+
 /* Compact-frame sequence check, modulo 65536.  Frames behind the expected
  * counter by >= 0x8000 (a backward distance) are duplicates of already
  * received frames — the sender never reuses seq — and must be dropped.
