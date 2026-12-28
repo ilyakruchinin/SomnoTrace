@@ -77,4 +77,10 @@ int upload_ox_backend_skipped(int backend_slot, int max_days);
  * re-offers every recording inside the window.  upload_index_clear()
  * alone cannot reach this subdirectory. */
 esp_err_t upload_ox_clear(void);
+
+/* Every recording back to pending for one backend. */
+void upload_ox_reset_backend(int backend_slot);
+
+/* Recordings in the window whose night is >= YYYYMMDD `night`. */
+int upload_ox_count_from(uint32_t night);
 char *upload_ox_status_json(void);

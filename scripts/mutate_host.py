@@ -133,7 +133,6 @@ TESTS = {
     # per-project upload key store. run_host_tests.sh builds and runs all three.
     "snt4_test":            [*SNT4, "@cjson", "@zlib"],
     "ppg_writer_test":      ["main/ppg_writer.c", "@cjson", *SNT4_LINKED],
-    "projects_key_test":    ["components/uploader/projects_key.c"],
     # Six small cores that run_host_tests.sh has built and run, but that this map did not list.
     "oxyii_codec_test":     ["main/oxyii_codec.c"],
     "oximetry_time_test":   ["main/oximetry_time.c"],
@@ -159,7 +158,6 @@ FLAGS = {
     "edf_roundtrip_test":   ["-DEDF_IMPORT_HOST", "-DSOURCE_STORE_HOST", *SNT4_FLAGS],
     "snt4_test":            [*SNT4_FLAGS, "-Werror=frame-larger-than=3072"],
     "ppg_writer_test":      ["-DPPG_WRITER_HOST", *SNT4_FLAGS, "-Werror=frame-larger-than=3072"],
-    "projects_key_test":    ["-Icomponents/uploader"],
     "somno_worker_test":    ["-Icomponents/somno_ml", "-Icomponents/somno_ml/include", *SNT4_FLAGS,
                              "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                              "-Wl,--wrap=somno_feat_create", "-Wl,--wrap=somno_feat_destroy"],

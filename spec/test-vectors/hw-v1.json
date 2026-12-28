@@ -1,0 +1,157 @@
+{
+ "schema": "hw-v1",
+ "spec": "MCP-API-SHARING-ARCHITECTURE-v1.1.md §11.7",
+ "encoding": {
+  "k_hwid": "base64",
+  "hw_key": "base64url without padding"
+ },
+ "keys": [
+  {
+   "case": "account A, key version 1",
+   "k_hwid": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+   "v": 1,
+   "subject": "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "hw_key": "cZuR8vdKvLJfE2WcCvQahehZxan4JVCs2_azjGirGiE"
+  },
+  {
+   "case": "account A after re-pairing (same account, same key)",
+   "k_hwid": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+   "v": 1,
+   "subject": "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "hw_key": "cZuR8vdKvLJfE2WcCvQahehZxan4JVCs2_azjGirGiE"
+  },
+  {
+   "case": "account B, key version 1",
+   "k_hwid": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+   "v": 1,
+   "subject": "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "hw_key": "KX-uK0NxBtdJw2KWhlfMp_d9ciUahxZuYuU7ckmKtBU"
+  },
+  {
+   "case": "account A, key version 2 (after a rotation)",
+   "k_hwid": "ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4CBgoM=",
+   "v": 2,
+   "subject": "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "hw_key": "m3dl0Dr2v5t6i2YsxqaJPSFk9zuYIfh2aZXsDU_cBkA"
+  }
+ ],
+ "ids": [
+  {
+   "case": "plain ResMed serial",
+   "hw_key": "cZuR8vdKvLJfE2WcCvQahehZxan4JVCs2_azjGirGiE",
+   "hw_key_v": 1,
+   "kind": "cpap",
+   "serial": "23161234567",
+   "normalised": "23161234567",
+   "hw": "wwbuyaeqhiynqt5a7bncvu5uy6"
+  },
+  {
+   "case": "spaces and dashes are removed",
+   "hw_key": "cZuR8vdKvLJfE2WcCvQahehZxan4JVCs2_azjGirGiE",
+   "hw_key_v": 1,
+   "kind": "cpap",
+   "serial": "2316 1234-567",
+   "normalised": "23161234567",
+   "hw": "wwbuyaeqhiynqt5a7bncvu5uy6"
+  },
+  {
+   "case": "lowercase, underscores and dots",
+   "hw_key": "cZuR8vdKvLJfE2WcCvQahehZxan4JVCs2_azjGirGiE",
+   "hw_key_v": 1,
+   "kind": "cpap",
+   "serial": "23161_234.567",
+   "normalised": "23161234567",
+   "hw": "wwbuyaeqhiynqt5a7bncvu5uy6"
+  },
+  {
+   "case": "same serial, ring kind differs",
+   "hw_key": "cZuR8vdKvLJfE2WcCvQahehZxan4JVCs2_azjGirGiE",
+   "hw_key_v": 1,
+   "kind": "ring",
+   "serial": "23161234567",
+   "normalised": "23161234567",
+   "hw": "u3zzem6rgzwqh77x5ihhf4ymef"
+  },
+  {
+   "case": "ring serial",
+   "hw_key": "cZuR8vdKvLJfE2WcCvQahehZxan4JVCs2_azjGirGiE",
+   "hw_key_v": 1,
+   "kind": "ring",
+   "serial": "O2R-A1B2C3",
+   "normalised": "O2RA1B2C3",
+   "hw": "sekfzmfl7544ts7tmbgidhyrjt"
+  },
+  {
+   "case": "same serial, other account",
+   "hw_key": "KX-uK0NxBtdJw2KWhlfMp_d9ciUahxZuYuU7ckmKtBU",
+   "hw_key_v": 1,
+   "kind": "cpap",
+   "serial": "23161234567",
+   "normalised": "23161234567",
+   "hw": "qowbxc5cohdvhfdseejf3in7jg"
+  },
+  {
+   "case": "same serial, key version 2",
+   "hw_key": "m3dl0Dr2v5t6i2YsxqaJPSFk9zuYIfh2aZXsDU_cBkA",
+   "hw_key_v": 2,
+   "kind": "cpap",
+   "serial": "23161234567",
+   "normalised": "23161234567",
+   "hw": "buk3t55c7klehmkspwecuvj4e2"
+  },
+  {
+   "case": "exactly 6 characters",
+   "hw_key": "cZuR8vdKvLJfE2WcCvQahehZxan4JVCs2_azjGirGiE",
+   "hw_key_v": 1,
+   "kind": "ring",
+   "serial": "ab12cd",
+   "normalised": "AB12CD",
+   "hw": "isapfrqxanwfi4fzupl6fge7we"
+  },
+  {
+   "case": "rejected: shorter than 6 after normalisation",
+   "hw_key": "cZuR8vdKvLJfE2WcCvQahehZxan4JVCs2_azjGirGiE",
+   "hw_key_v": 1,
+   "kind": "cpap",
+   "serial": "12-34 5",
+   "normalised": null,
+   "hw": null
+  },
+  {
+   "case": "rejected: character outside A-Z0-9",
+   "hw_key": "cZuR8vdKvLJfE2WcCvQahehZxan4JVCs2_azjGirGiE",
+   "hw_key_v": 1,
+   "kind": "cpap",
+   "serial": "SN#123456",
+   "normalised": null,
+   "hw": null
+  },
+  {
+   "case": "rejected: non-ASCII",
+   "hw_key": "cZuR8vdKvLJfE2WcCvQahehZxan4JVCs2_azjGirGiE",
+   "hw_key_v": 1,
+   "kind": "ring",
+   "serial": "Ä1234567",
+   "normalised": null,
+   "hw": null
+  },
+  {
+   "case": "rejected: empty",
+   "hw_key": "cZuR8vdKvLJfE2WcCvQahehZxan4JVCs2_azjGirGiE",
+   "hw_key_v": 1,
+   "kind": "cpap",
+   "serial": "",
+   "normalised": null,
+   "hw": null
+  },
+  {
+   "case": "rejected: placeholder text",
+   "hw_key": "cZuR8vdKvLJfE2WcCvQahehZxan4JVCs2_azjGirGiE",
+   "hw_key_v": 1,
+   "kind": "ring",
+   "serial": "N/A",
+   "normalised": null,
+   "hw": null
+  }
+ ]
+}

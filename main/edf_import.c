@@ -69,6 +69,7 @@
 #include "import_spool_marker.h"
 
 #ifndef EDF_IMPORT_HOST
+#include "uploader_projects.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_heap_caps.h"
@@ -5680,7 +5681,13 @@ static esp_err_t process_root_pass(edf_import_ctx_t *ctx, edf_import_unit_t *u)
             ESP_LOGW(TAG, "import: source store unavailable (error %d); "
                      "processing STR but retaining staged source", (int)stored);
         }
+        int settings_before = u->settings_written;
         str_import_result_t result = import_str_edf(IMP_IMPORT_DIR "/STR.edf", ctx, u);
+        /* Settings for nights that may already be uploaded: let Project S
+         * look again (late settings are sent as a new revision). */
+#ifndef EDF_IMPORT_HOST
+        if (u->settings_written != settings_before) projects_settings_changed();
+#endif
         if (result == STR_IMPORT_RETAIN || result == STR_IMPORT_RETRY) {
             ESP_LOGW(TAG, "import: STR retained for retry");
             retain_root_for_next_run(ctx, u);

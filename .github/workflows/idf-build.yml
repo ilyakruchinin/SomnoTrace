@@ -121,6 +121,10 @@ jobs:
           grep -m1 'Firmware version:' "idf-build-${{ matrix.config.name }}.log" \
             || echo "::warning::no version line in the build log"
 
+      - name: Naming audit of the image
+        # Until open beta no service name or preset destination may ship (spec §11.1).
+        run: bash scripts/check_naming.sh "build-${{ matrix.config.name }}/somnotrace.bin"
+
       - name: Confirm this leg built the board it claims
         # A leg that silently falls back to the default board is worse than no leg: it reports a
         # board as covered while compiling something else. Compare the resolved sdkconfig against

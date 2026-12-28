@@ -61,8 +61,14 @@ esp_tls_t *uph_connect(const char *host, int timeout_ms)
         return NULL;
     }
 
-    char url[128];
-    snprintf(url, sizeof(url), "https://%s", host);
+    /* 8 for the scheme, up to 253 for a DNS name. */
+    char url[272];
+    if (!host || !host[0] ||
+        snprintf(url, sizeof(url), "https://%s", host) >= (int)sizeof(url)) {
+        ESP_LOGE(TAG, "host name too long");
+        esp_tls_conn_destroy(tls);
+        return NULL;
+    }
     if (esp_tls_conn_http_new_sync(url, &tls_cfg, tls) != 1) {
         ESP_LOGE(TAG, "TLS connect to %s failed", host);
         esp_tls_conn_destroy(tls);
@@ -113,7 +119,16 @@ int uph_write_all(esp_tls_t *tls, const void *data, size_t len)
 int uph_read_response(esp_tls_t *tls, size_t buf_cap, size_t body_cap,
                       char **body_out, size_t *body_len, bool *peer_close)
 {
+    return uph_read_response_ra(tls, buf_cap, body_cap, body_out, body_len,
+                                peer_close, NULL);
+}
+
+int uph_read_response_ra(esp_tls_t *tls, size_t buf_cap, size_t body_cap,
+                         char **body_out, size_t *body_len, bool *peer_close,
+                         int *retry_after)
+{
     bool dead = false;
+    if (retry_after) *retry_after = -1;
 #define UPH_FAIL() do { dead = true; goto fail; } while (0)
     if (peer_close) *peer_close = false;
 
@@ -185,6 +200,14 @@ int uph_read_response(esp_tls_t *tls, size_t buf_cap, size_t body_cap,
         }
         if (strncasecmp(line, "Connection:", 11) == 0) {
             if (strcasestr(line + 11, "close")) dead = true;
+        }
+        if (retry_after && strncasecmp(line, "Retry-After:", 12) == 0) {
+            /* Delta-seconds only; an HTTP-date leaves it unknown (-1). */
+            char *v = line + 12;
+            while (*v == ' ' || *v == '\t') v++;
+            char *end = NULL;
+            long n = strtol(v, &end, 10);
+            if (end != v && *end == '\0' && n >= 0 && n <= 86400) *retry_after = (int)n;
         }
 
         *eol = '\r';
@@ -336,41 +359,63 @@ int uph_request_ex(esp_tls_t *tls, const char *host, const char *method,
                    size_t buf_cap, size_t body_cap,
                    char **body_out, size_t *body_len, bool *peer_close)
 {
-    /* Build request line + headers */
-    char req[2048];
+    return uph_request_ra(tls, host, method, path, query, bearer, accept,
+                          extra_headers, body, content_type, buf_cap, body_cap,
+                          body_out, body_len, peer_close, NULL);
+}
+
+int uph_request_ra(esp_tls_t *tls, const char *host, const char *method,
+                   const char *path, const char *query,
+                   const char *bearer, const char *accept,
+                   const char *extra_headers,
+                   const char *body, const char *content_type,
+                   size_t buf_cap, size_t body_cap,
+                   char **body_out, size_t *body_len, bool *peer_close,
+                   int *retry_after)
+{
+    /* Build request line + headers. Heap, not stack: a 2 KB frame this size is
+     * exactly what jumps the 64-byte end-of-stack watchpoint window when a task
+     * overflows — and the callers' chains already carry mbedTLS underneath. */
+    const size_t req_cap = 2048;
+    char *req = heap_caps_malloc(req_cap, MALLOC_CAP_SPIRAM);
+    if (!req) {
+        ESP_LOGE(TAG, "failed to allocate request buffer");
+        return -1;
+    }
     int pos = 0;
 
     if (query) {
-        pos += snprintf(req + pos, sizeof(req) - pos, "%s %s?%s HTTP/1.1\r\n", method, path, query);
+        pos += snprintf(req + pos, req_cap - pos, "%s %s?%s HTTP/1.1\r\n", method, path, query);
     } else {
-        pos += snprintf(req + pos, sizeof(req) - pos, "%s %s HTTP/1.1\r\n", method, path);
+        pos += snprintf(req + pos, req_cap - pos, "%s %s HTTP/1.1\r\n", method, path);
     }
-    pos += snprintf(req + pos, sizeof(req) - pos, "Host: %s\r\n", host);
-    pos += snprintf(req + pos, sizeof(req) - pos, "Accept: %s\r\n",
+    pos += snprintf(req + pos, req_cap - pos, "Host: %s\r\n", host);
+    pos += snprintf(req + pos, req_cap - pos, "Accept: %s\r\n",
                     accept ? accept : "application/json");
-    pos += snprintf(req + pos, sizeof(req) - pos, "Connection: keep-alive\r\n");
+    pos += snprintf(req + pos, req_cap - pos, "Connection: keep-alive\r\n");
 
     if (bearer) {
-        pos += snprintf(req + pos, sizeof(req) - pos, "Authorization: Bearer %s\r\n", bearer);
+        pos += snprintf(req + pos, req_cap - pos, "Authorization: Bearer %s\r\n", bearer);
     }
 
     if (extra_headers && extra_headers[0]) {
-        pos += snprintf(req + pos, sizeof(req) - pos, "%s", extra_headers);
+        pos += snprintf(req + pos, req_cap - pos, "%s", extra_headers);
     }
 
     if (body && content_type) {
-        pos += snprintf(req + pos, sizeof(req) - pos, "Content-Type: %s\r\n", content_type);
-        pos += snprintf(req + pos, sizeof(req) - pos, "Content-Length: %d\r\n", (int)strlen(body));
+        pos += snprintf(req + pos, req_cap - pos, "Content-Type: %s\r\n", content_type);
+        pos += snprintf(req + pos, req_cap - pos, "Content-Length: %d\r\n", (int)strlen(body));
     }
 
-    pos += snprintf(req + pos, sizeof(req) - pos, "\r\n");
+    pos += snprintf(req + pos, req_cap - pos, "\r\n");
 
     if (body) {
-        pos += snprintf(req + pos, sizeof(req) - pos, "%s", body);
+        pos += snprintf(req + pos, req_cap - pos, "%s", body);
     }
 
-    if (pos >= (int)sizeof(req) - 1) {
+    if (pos >= (int)req_cap - 1) {
         ESP_LOGE(TAG, "request header too long (%d bytes)", pos);
+        free(req);
         return -1;
     }
 
@@ -379,11 +424,13 @@ int uph_request_ex(esp_tls_t *tls, const char *host, const char *method,
     if (uph_write_all(tls, req, pos) < 0) {
         ESP_LOGE(TAG, "failed to send request");
         if (peer_close) *peer_close = true;
+        free(req);
         return -1;
     }
+    free(req);
 
-    int status = uph_read_response(tls, buf_cap, body_cap, body_out, body_len,
-                                   peer_close);
+    int status = uph_read_response_ra(tls, buf_cap, body_cap, body_out, body_len,
+                                      peer_close, retry_after);
     if (status < 0) {
         ESP_LOGE(TAG, "failed to read response");
         return -1;
@@ -479,9 +526,15 @@ int uph_put_file(esp_tls_t *tls, const char *host, const char *req_path,
     size_t total_body_len = part1_len + part2_len + part3_len + file_size
                            + footer_hdr_len + 32 + closing_len;
 
-    /* Build HTTP request headers */
-    char req_hdr[1024];
-    int hdr_pos = snprintf(req_hdr, sizeof(req_hdr),
+    /* Build HTTP request headers (heap — see uph_request_ra). */
+    const size_t req_hdr_cap = 1024;
+    char *req_hdr = heap_caps_malloc(req_hdr_cap, MALLOC_CAP_SPIRAM);
+    if (!req_hdr) {
+        ESP_LOGE(TAG, "  failed to allocate request header");
+        fclose(f);
+        return -1;
+    }
+    int hdr_pos = snprintf(req_hdr, req_hdr_cap,
         "POST %s HTTP/1.1\r\n"
         "Host: %s\r\n"
         "Authorization: Bearer %s\r\n"
@@ -494,14 +547,17 @@ int uph_put_file(esp_tls_t *tls, const char *host, const char *req_path,
         accept ? accept : "application/json",
         boundary, (unsigned)total_body_len);
 
-    if (hdr_pos <= 0 || hdr_pos >= (int)sizeof(req_hdr)) {
+    if (hdr_pos <= 0 || hdr_pos >= (int)req_hdr_cap) {
         ESP_LOGE(TAG, "  request header too long");
+        free(req_hdr);
         fclose(f);
         return -1;
     }
 
     /* Send HTTP headers */
-    if (uph_write_all(tls, req_hdr, hdr_pos) < 0) {
+    int hdr_write = uph_write_all(tls, req_hdr, hdr_pos);
+    free(req_hdr);
+    if (hdr_write < 0) {
         ESP_LOGE(TAG, "  failed to send HTTP headers for %s", filename);
         fclose(f);
         if (peer_close) *peer_close = true;
@@ -611,43 +667,6 @@ int uph_put_file(esp_tls_t *tls, const char *host, const char *req_path,
     return status;
 }
 
-bool uph_file_md5_hex(const char *local_path, char hex_out[33])
-{
-    if (!local_path || !hex_out) return false;
-    FILE *f = fopen(local_path, "rb");
-    if (!f) return false;
-
-    uint8_t *buf = heap_caps_malloc(UPH_STREAM_CHUNK, MALLOC_CAP_SPIRAM);
-    if (!buf) buf = malloc(UPH_STREAM_CHUNK);
-    if (!buf) {
-        fclose(f);
-        return false;
-    }
-
-    mbedtls_md5_context ctx;
-    mbedtls_md5_init(&ctx);
-    mbedtls_md5_starts(&ctx);
-
-    size_t nr;
-    while ((nr = fread(buf, 1, UPH_STREAM_CHUNK, f)) > 0) {
-        mbedtls_md5_update(&ctx, buf, nr);
-    }
-    bool io_err = ferror(f) != 0;
-    fclose(f);
-    free(buf);
-
-    uint8_t digest[16];
-    mbedtls_md5_finish(&ctx, digest);
-    mbedtls_md5_free(&ctx);
-    if (io_err) return false;
-
-    for (int i = 0; i < 16; i++) {
-        snprintf(hex_out + i * 2, 3, "%02x", digest[i]);
-    }
-    hex_out[32] = '\0';
-    return true;
-}
-
 bool uph_parse_https_url(const char *full_url, char *host_out, size_t host_cap,
                          const char **path_out)
 {
@@ -660,6 +679,11 @@ bool uph_parse_https_url(const char *full_url, char *host_out, size_t host_cap,
 
     size_t host_len = (size_t)(slash - host_start);
     if (host_len >= host_cap) return false;
+    /* A userinfo part or an explicit port has no place in a presigned URL. */
+    for (size_t i = 0; i < host_len; i++) {
+        char c = host_start[i];
+        if (c == '@' || c == ':' || c == '\\') return false;
+    }
 
     memcpy(host_out, host_start, host_len);
     host_out[host_len] = '\0';
@@ -667,20 +691,40 @@ bool uph_parse_https_url(const char *full_url, char *host_out, size_t host_cap,
     return true;
 }
 
-int uph_put_raw_on_conn(esp_tls_t *tls, const char *host,
-                        const char *path_and_query, const char *local_path,
-                        const char *content_type, const char *content_md5_b64,
-                        bool keep_alive, bool *peer_close)
+/* Content-Length value inside a CRLF-terminated header block, or -1. */
+static long long uph_header_length(const char *headers)
+{
+    for (const char *p = headers; p && *p; ) {
+        if (strncasecmp(p, "Content-Length:", 15) == 0) {
+            const char *v = p + 15;
+            while (*v == ' ') v++;
+            char *end = NULL;
+            long long n = strtoll(v, &end, 10);
+            return (end && end != v && *end == '\r') ? n : -1;
+        }
+        const char *eol = strstr(p, "\r\n");
+        p = eol ? eol + 2 : NULL;
+    }
+    return -1;
+}
+
+int uph_put_signed(esp_tls_t *tls, const char *host, const char *path_and_query,
+                   const char *headers, const char *local_path,
+                   char **resp_body_out, size_t resp_cap, bool *peer_close)
 {
     if (peer_close) *peer_close = false;
+    if (resp_body_out) *resp_body_out = NULL;
     if (!tls || !host || !host[0] || !path_and_query || path_and_query[0] != '/' ||
-        !local_path) {
+        !headers || !local_path) {
         return -1;
     }
 
     struct stat st;
     if (stat(local_path, &st) != 0 || st.st_size < 0) return -1;
     size_t file_size = (size_t)st.st_size;
+    /* The signature covers the length: sending a file that changed size since
+     * it was hashed can only fail at the far end, after the bytes are spent. */
+    if (uph_header_length(headers) != (long long)file_size) return UPH_PUT_CHANGED;
 
     FILE *f = fopen(local_path, "rb");
     if (!f) return -1;
@@ -692,8 +736,8 @@ int uph_put_raw_on_conn(esp_tls_t *tls, const char *host,
         return -1;
     }
 
-    /* Presigned S3 URLs can be ~900 bytes; allocate header buffer in PSRAM. */
-    size_t hdr_cap = strlen(path_and_query) + 512;
+    /* Presigned URLs run to ~1.5 KB; the header block is a few hundred bytes. */
+    size_t hdr_cap = strlen(path_and_query) + strlen(host) + strlen(headers) + 96;
     char *hdr = heap_caps_malloc(hdr_cap, MALLOC_CAP_SPIRAM);
     if (!hdr) hdr = malloc(hdr_cap);
     if (!hdr) {
@@ -705,16 +749,9 @@ int uph_put_raw_on_conn(esp_tls_t *tls, const char *host,
     int hlen = snprintf(hdr, hdr_cap,
         "PUT %s HTTP/1.1\r\n"
         "Host: %s\r\n"
-        "Content-Length: %u\r\n"
-        "Content-Type: %s\r\n"
-        "%s%s%s"
-        "Connection: %s\r\n\r\n",
-        path_and_query, host, (unsigned)file_size,
-        content_type ? content_type : "application/octet-stream",
-        (content_md5_b64 && content_md5_b64[0]) ? "Content-MD5: " : "",
-        (content_md5_b64 && content_md5_b64[0]) ? content_md5_b64 : "",
-        (content_md5_b64 && content_md5_b64[0]) ? "\r\n" : "",
-        keep_alive ? "keep-alive" : "close");
+        "%s"
+        "Connection: keep-alive\r\n\r\n",
+        path_and_query, host, headers);
 
     bool ok = (hlen > 0 && (size_t)hlen < hdr_cap &&
                uph_write_all(tls, hdr, (size_t)hlen) >= 0);
@@ -740,32 +777,14 @@ int uph_put_raw_on_conn(esp_tls_t *tls, const char *host,
         return -1;
     }
 
-    char *err_body = NULL;
-    int status = uph_read_response(tls, 4096, 1024, &err_body, NULL, peer_close);
-    if (status >= 0 && (status < 200 || status >= 300) && err_body && err_body[0]) {
-        ESP_LOGW(TAG, "PUT HTTP %d: %s", status, err_body);
+    size_t cap = resp_cap > 0 ? resp_cap : 1024;
+    char *body = NULL;
+    int status = uph_read_response(tls, 4096 + cap, cap, &body, NULL, peer_close);
+    if (status >= 0 && (status < 200 || status >= 300) && body && body[0]) {
+        ESP_LOGW(TAG, "PUT HTTP %d: %.200s", status, body);
     }
-    free(err_body);
-    return status;
-}
-
-int uph_put_raw_url(const char *full_url, const char *local_path,
-                    const char *content_type, const char *content_md5_b64,
-                    int timeout_ms)
-{
-    char host[128];
-    const char *path_q = NULL;
-    if (!uph_parse_https_url(full_url, host, sizeof(host), &path_q)) {
-        return -1;
-    }
-
-    esp_tls_t *tls = uph_connect(host, timeout_ms);
-    if (!tls) return -1;
-
-    int status = uph_put_raw_on_conn(tls, host, path_q, local_path,
-                                     content_type, content_md5_b64,
-                                     false, NULL);
-    uph_disconnect(tls);
+    if (resp_body_out) *resp_body_out = body;
+    else free(body);
     return status;
 }
 
@@ -841,9 +860,14 @@ int uph_put_files_named(esp_tls_t *tls, const char *host, const char *req_path,
     if (closing_len <= 0 || closing_len >= (int)sizeof(closing)) return -1;
     total_body_len += (size_t)closing_len;
 
-    /* Request headers */
-    char req_hdr[1024];
-    int hdr_pos = snprintf(req_hdr, sizeof(req_hdr),
+    /* Request headers (heap — see uph_request_ra). */
+    const size_t req_hdr_cap = 1024;
+    char *req_hdr = heap_caps_malloc(req_hdr_cap, MALLOC_CAP_SPIRAM);
+    if (!req_hdr) {
+        ESP_LOGE(TAG, "  failed to allocate request header");
+        return -1;
+    }
+    int hdr_pos = snprintf(req_hdr, req_hdr_cap,
         "POST %s HTTP/1.1\r\n"
         "Host: %s\r\n"
         "Authorization: Bearer %s\r\n"
@@ -855,11 +879,14 @@ int uph_put_files_named(esp_tls_t *tls, const char *host, const char *req_path,
         req_path, host, bearer ? bearer : "",
         accept ? accept : "application/json",
         boundary, (unsigned)total_body_len);
-    if (hdr_pos <= 0 || hdr_pos >= (int)sizeof(req_hdr)) {
+    if (hdr_pos <= 0 || hdr_pos >= (int)req_hdr_cap) {
         ESP_LOGE(TAG, "  request header too long");
+        free(req_hdr);
         return -1;
     }
-    if (uph_write_all(tls, req_hdr, hdr_pos) < 0) {
+    int hdr_write = uph_write_all(tls, req_hdr, hdr_pos);
+    free(req_hdr);
+    if (hdr_write < 0) {
         if (peer_close) *peer_close = true;
         return -1;
     }
