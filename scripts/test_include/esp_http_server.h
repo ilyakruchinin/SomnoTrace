@@ -23,5 +23,6 @@
 #pragma once
 #include <stddef.h>
 #include "esp_err.h"
+typedef void *httpd_handle_t;
 typedef struct { const char *uri; const char *query; esp_err_t query_error; } httpd_req_t;
 esp_err_t httpd_req_get_url_query_str(httpd_req_t *req, char *out, size_t cap);

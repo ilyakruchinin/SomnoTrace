@@ -552,6 +552,55 @@ esp_err_t upload_ox_save(void)
     return ret;
 }
 
+/* Derive the civil noon-day YYYYMMDD that live_rec_open_or_resume used when
+ * naming /PPG/<noon_day>/raw_ppg_<recording_id>.snt from a 14-digit local-wall
+ * recording_id YYYYMMDDHHMMSS (hours 00..11 belong to the previous civil day). */
+static bool recording_id_noon_day(const char *id, char out_day[9])
+{
+    if (!id || !out_day || strlen(id) != 14) return false;
+    for (int i = 0; i < 14; i++) {
+        if (id[i] < '0' || id[i] > '9') return false;
+    }
+    int y = (id[0] - '0') * 1000 + (id[1] - '0') * 100 + (id[2] - '0') * 10 + (id[3] - '0');
+    int m = (id[4] - '0') * 10 + (id[5] - '0');
+    int d = (id[6] - '0') * 10 + (id[7] - '0');
+    int hh = (id[8] - '0') * 10 + (id[9] - '0');
+    if (y < 2015 || y > 2099 || m < 1 || m > 12 || d < 1 || d > 31 || hh > 23)
+        return false;
+    if (hh < 12) {
+        static const int k_dim[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+        d--;
+        if (d == 0) {
+            m--;
+            if (m == 0) {
+                m = 12;
+                y--;
+            }
+            bool leap = ((y % 4 == 0) && (y % 100 != 0)) || (y % 400 == 0);
+            d = (m == 2 && leap) ? 29 : k_dim[m - 1];
+        }
+    }
+    return snprintf(out_day, 9, "%04d%02d%02d", y, m, d) == 8;
+}
+
+static bool probe_raw_ppg_in_day(const char *ppg_day, const char *recording_id,
+                                 char *out_path, size_t out_sz)
+{
+    static const char *const k_ppg_exts[2] = { ".snt", ".ppg.gz" };
+    char cand[UPLOAD_OX_PATH_LEN];
+    for (int pe = 0; pe < 2; pe++) {
+        if (snprintf(cand, sizeof(cand), "%s/%s/raw_ppg_%s%s",
+                     SD_PPG_DIR, ppg_day, recording_id, k_ppg_exts[pe]) < (int)sizeof(cand)) {
+            struct stat pst;
+            if (stat(cand, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size > 0) {
+                strlcpy(out_path, cand, out_sz);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static int scan_day(const char *day, upload_ox_ref_t *out, int max_out,
                     bool *truncated)
 {
@@ -605,16 +654,14 @@ static int scan_day(const char *day, upload_ox_ref_t *out, int max_out,
             r->fingerprint = file_fp(r->fingerprint, all[i], local);
         }
         cJSON_Delete(p);
-        char ppg_path[UPLOAD_OX_PATH_LEN];
-        static const char *const k_ppg_exts[2] = { ".snt", ".ppg.gz" };
-        for (int pe = 0; pe < 2 && !r->has_ppg; pe++) {
-            if (snprintf(ppg_path, sizeof(ppg_path), "%s/%s/raw_ppg_%s%s",
-                         SD_PPG_DIR, day, r->recording_id, k_ppg_exts[pe]) < (int)sizeof(ppg_path)) {
-                struct stat pst;
-                if (stat(ppg_path, &pst) == 0 && S_ISREG(pst.st_mode) && pst.st_size > 0) {
-                    r->has_ppg = true;
-                    strlcpy(r->ppg_path, ppg_path, sizeof(r->ppg_path));
-                }
+        if (probe_raw_ppg_in_day(day, r->recording_id, r->ppg_path, sizeof(r->ppg_path))) {
+            r->has_ppg = true;
+        } else {
+            char id_day[9];
+            if (recording_id_noon_day(r->recording_id, id_day) &&
+                strcmp(id_day, day) != 0 &&
+                probe_raw_ppg_in_day(id_day, r->recording_id, r->ppg_path, sizeof(r->ppg_path))) {
+                r->has_ppg = true;
             }
         }
         if (r->n_files >= 2) n++;

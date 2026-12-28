@@ -151,6 +151,7 @@ run_test as11_events_test  -I"$SHIM" -I"$MAIN_DIR" scripts/as11_events_test.c "$
 run_test vld3_decoder_test -I"$SHIM" -I"$MAIN_DIR" scripts/vld3_decoder_test.c "$MAIN_DIR/oximetry_vld3.c"
 run_test oxyii_trailer_test -I"$SHIM" -I"$MAIN_DIR" scripts/oxyii_trailer_test.c "$MAIN_DIR/oxyii_trailer.c"
 run_test oxyii_codec_test -I"$SHIM" -I"$MAIN_DIR" scripts/oxyii_codec_test.c "$MAIN_DIR/oxyii_codec.c"
+run_test oximetry_live_guard_test -I"$SHIM" -I"$MAIN_DIR" scripts/oximetry_live_guard_test.c "$MAIN_DIR/oximetry_live_guard.c"
 run_test oximetry_time_test -I"$SHIM" -I"$MAIN_DIR" scripts/oximetry_time_test.c "$MAIN_DIR/oximetry_time.c"
 run_test session_gap_test -I"$SHIM" -I"$MAIN_DIR" scripts/session_gap_test.c
 run_test session_detect_test -I"$SHIM" -I"$MAIN_DIR" scripts/session_detect_test.c
@@ -254,6 +255,7 @@ if [ -z "$CJ_INC" ]; then
     skip_test edf_properties_test "no cJSON"
     skip_test source_store_test "no cJSON"
     skip_test upload_ox_test "no cJSON"
+    skip_test oximetry_canonical_test "no cJSON"
     skip_test upload_stage_test "no cJSON"
     skip_test br_parse_test "no cJSON"
     skip_test br_backend_test "no cJSON"
@@ -295,6 +297,15 @@ if [ -n "$CJ_INC" ]; then
         '-DSD_MOUNT_POINT="/tmp/somnotrace_oxt/sd"' \
         '-DUPLOAD_STATE_DIR="/tmp/somnotrace_oxt/ustate"' \
         scripts/upload_ox_test.c "$UPLOADER_DIR/upload_ox.c" $CJ_SRC $CJ_LIB
+    run_test oximetry_canonical_test $CJ_INC -I"$SHIM" -I"$MAIN_DIR" \
+        -Icomponents/snt4/include -I"$SOMNO_DIR/include" -DSNT4_HOST \
+        '-DSD_MOUNT_POINT="/tmp/somnotrace_oxcanon/sd"' \
+        scripts/oximetry_canonical_test.c "$MAIN_DIR/oximetry_canonical.c" \
+        "$MAIN_DIR/oxyii_trailer.c" "$MAIN_DIR/oximetry_vld3.c" \
+        "$MAIN_DIR/oximetry_time.c" \
+        components/snt4/snt4_codec.c components/snt4/snt4_gzip.c \
+        components/snt4/snt4_writer.c components/snt4/snt4_reader.c \
+        $CJ_SRC $CJ_LIB -lz
     # Stage CSV upload-state store: scan/reconcile/fingerprint-reset/clear —
     # the #317 reset path plus the max_days window gating of pending counts.
     run_test upload_stage_test $CJ_INC -I"$SHIM" -I"$UPLOADER_DIR" \

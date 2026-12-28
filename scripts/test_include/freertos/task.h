@@ -24,6 +24,7 @@
 #include "freertos/FreeRTOS.h"
 typedef void *TaskHandle_t;
 typedef void (*TaskFunction_t)(void *);
+static inline void vTaskDelay(TickType_t ticks) { (void)ticks; }
 TaskHandle_t xTaskCreateStaticPinnedToCore(TaskFunction_t fn, const char *name,
     uint32_t stack_size, void *arg, UBaseType_t priority, StackType_t *stack,
     StaticTask_t *tcb, BaseType_t core);

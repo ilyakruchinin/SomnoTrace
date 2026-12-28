@@ -325,7 +325,7 @@ static bool find_recording_day(const char *recording_id, char out[9])
             access(pointer, F_OK) != 0)
             continue;
         if (!found || strcmp(de->d_name, out) > 0)
-            snprintf(out, 9, "%s", de->d_name);
+            memcpy(out, de->d_name, 9);
         found = true;
     }
     free(pointer);
@@ -970,7 +970,6 @@ esp_err_t oximetry_canonical_convert_vld3(const char *device_id,
         return ESP_ERR_INVALID_SIZE;
     }
 
-    mkdir_one(p->day_dir);
     mkdir_one(p->stage_dir);
     mkdir_one(p->stage_source_dir);
     if (!path_join2(p->gen_parent, sizeof(p->gen_parent), p->stage_dir, OX_GEN)) {
@@ -1052,6 +1051,7 @@ esp_err_t oximetry_canonical_convert_vld3(const char *device_id,
             return ESP_FAIL;
         }
     }
+    mkdir_one(p->day_dir);
     if (rename(p->stage_dir, p->final_dir) != 0) {
         ESP_LOGW(TAG, "publish %s -> %s failed: %s", p->stage_dir, p->final_dir, strerror(errno));
         if (p->replaced_path[0]) rename(p->replaced_path, p->final_dir);
@@ -1236,7 +1236,10 @@ static esp_err_t publish_format_a_package(convert_ctx_t *p,
     }
 
     /* The stage and final directory are on the same FAT volume.  The root
-     * pointer is written before publication and is the final readiness gate. */
+     * pointer is written before publication and is the final readiness gate.
+     * Create p->day_dir here (only after staging succeeded) so a failed
+     * conversion never leaves an empty YYYYMMDD folder under OX_RECORDINGS. */
+    mkdir_one(p->day_dir);
     if (rename(p->stage_dir, p->final_dir) != 0) {
         ESP_LOGW(TAG, "publish %s -> %s failed: %s", p->stage_dir, p->final_dir, strerror(errno));
         if (p->replaced_path[0]) rename(p->replaced_path, p->final_dir);
@@ -1324,7 +1327,6 @@ static esp_err_t prepare_format_a_stage(const char *recording_id,
     }
 
     if (*out_replace_existing) rm_tree(p->stage_dir, 5);
-    mkdir_one(p->day_dir);
     mkdir_one(p->stage_dir);
     mkdir_one(p->stage_source_dir);
     mkdir_one(p->gen_parent);
@@ -1745,19 +1747,44 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
         return ESP_ERR_INVALID_ARG;
     if (oximetry_canonical_ensure_dirs() != ESP_OK) return ESP_FAIL;
 
-    char day[9];
-    convert_ctx_t *p = NULL;
-    bool already_ready = false;
-    bool replace_existing = false;
-    esp_err_t prep = prepare_format_a_stage(recording_id, start_utc_ms, 0,
-                                            false, day, &p, &already_ready,
-                                            &replace_existing);
-    if (prep != ESP_OK || already_ready) return prep;
+    /* Short-circuit if this recording_id is already published anywhere. */
+    char existing_day[9];
+    if (find_recording_day(recording_id, existing_day)) {
+        char existing_ptr[OXIMETRY_CANONICAL_MAX_PATH];
+        if (path_join4(existing_ptr, sizeof(existing_ptr),
+                       OX_RECORDINGS, existing_day, recording_id, "recording.json")) {
+            cJSON *ex = read_json_file(existing_ptr);
+            if (ex) {
+                cJSON_Delete(ex);
+                return ESP_OK;
+            }
+        }
+    }
 
-    if (!path_join2(p->pi_tmp, sizeof(p->pi_tmp), p->stage_data_dir, "pi.tmp")) {
+    convert_ctx_t *p = heap_caps_calloc(1, sizeof(*p), MALLOC_CAP_SPIRAM);
+    if (!p) p = calloc(1, sizeof(*p));
+    if (!p) return ESP_ERR_NO_MEM;
+
+    if (!path_join2(p->stage_dir, sizeof(p->stage_dir), OX_STAGING, recording_id) ||
+        !path_join2(p->stage_source_dir, sizeof(p->stage_source_dir), p->stage_dir, "source") ||
+        !path_join2(p->gen_parent, sizeof(p->gen_parent), p->stage_dir, OX_GEN) ||
+        !path_join3(p->stage_gen_dir, sizeof(p->stage_gen_dir), p->stage_dir, OX_GEN, "1") ||
+        !path_join2(p->stage_data_dir, sizeof(p->stage_data_dir), p->stage_gen_dir, "data") ||
+        !path_join2(p->stage_source, sizeof(p->stage_source), p->stage_source_dir, "source.bin") ||
+        !path_join2(p->stage_track_tmp, sizeof(p->stage_track_tmp), p->stage_data_dir, "vitals.snt.tmp") ||
+        !path_join2(p->stage_track, sizeof(p->stage_track), p->stage_data_dir, "vitals.snt") ||
+        !path_join2(p->stage_gen_manifest, sizeof(p->stage_gen_manifest), p->stage_gen_dir, "manifest.json") ||
+        !path_join2(p->pi_tmp, sizeof(p->pi_tmp), p->stage_data_dir, "pi.tmp")) {
         free(p);
         return ESP_ERR_INVALID_SIZE;
     }
+
+    rm_tree(p->stage_dir, 5);
+    mkdir_one(p->stage_dir);
+    mkdir_one(p->stage_source_dir);
+    mkdir_one(p->gen_parent);
+    mkdir_one(p->stage_gen_dir);
+    mkdir_one(p->stage_data_dir);
 
     FILE *csv = fopen(metrics_csv_path, "r");
     FILE *bin = fopen(p->stage_source, "w+b");
@@ -1766,7 +1793,7 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
         if (csv) fclose(csv);
         if (bin) fclose(bin);
         if (pi_f) fclose(pi_f);
-        unlink(p->pi_tmp);
+        rm_tree(p->stage_dir, 5);
         free(p);
         return ESP_FAIL;
     }
@@ -1845,6 +1872,7 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
     }
     fclose(csv);
 
+    uint32_t valid_post_warmup = 0;
     if (ok && count > 0) {
         if (!filter_live_bin_spo2_warmup(bin, count)) {
             ok = false;
@@ -1862,9 +1890,12 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
                 for (uint32_t j = 0u; j < chunk; j++) {
                     const uint8_t *r = &sbuf[j * 3u];
                     oxyii_stats_feed(&p->stats_acc, r[0], r[1], r[2]);
+                    if ((r[0] > 0u && r[0] <= 100u) || (r[1] > 0u && r[1] <= 250u))
+                        valid_post_warmup++;
                 }
                 rem -= chunk;
             }
+            if (valid_post_warmup == 0u) ok = false;
             if (ok && fseek(bin, (long)OX_SOURCE_HEADER + (long)count * 3L, SEEK_SET) != 0) {
                 ok = false;
             }
@@ -1889,22 +1920,35 @@ esp_err_t oximetry_canonical_convert_live_metrics(const char *device_id,
     if (fclose(bin) != 0) ok = false;
     if (fclose(pi_f) != 0) ok = false;
 
-    if (!ok) {
-        unlink(p->stage_source);
-        unlink(p->pi_tmp);
+    int64_t eff_start_utc_ms = start_utc_ms + lead_skip_s * 1000LL;
+    char day[9];
+    if (!ok || !day_for_epoch(eff_start_utc_ms, day) ||
+        !path_join2(p->day_dir, sizeof(p->day_dir), OX_RECORDINGS, day) ||
+        !path_join3(p->final_dir, sizeof(p->final_dir), OX_RECORDINGS, day, recording_id) ||
+        !path_join2(p->final_pointer, sizeof(p->final_pointer), p->final_dir, "recording.json")) {
+        rm_tree(p->stage_dir, 5);
         free(p);
         return ESP_FAIL;
     }
 
+    cJSON *existing = read_json_file(p->final_pointer);
+    if (existing) {
+        cJSON_Delete(existing);
+        rm_tree(p->stage_dir, 5);
+        free(p);
+        return ESP_OK;
+    }
+
     uint32_t expected_size = OX_SOURCE_HEADER + count * 3u + OX_SOURCE_TRAILER;
-    int64_t eff_start_utc_ms = start_utc_ms + lead_skip_s * 1000LL;
     esp_err_t ret = publish_format_a_package(p, device_id, recording_id, day,
                                              recording_id, metrics_csv_path,
                                              true, "live_ppg", p->pi_tmp,
-                                             replace_existing,
+                                             false,
                                              eff_start_utc_ms, 1000000u,
                                              expected_size);
-    unlink(p->pi_tmp);
+    if (ret != ESP_OK) {
+        rm_tree(p->stage_dir, 5);
+    }
     free(p);
     if (ret == ESP_OK) {
         int64_t eff_end_ms = eff_start_utc_ms + (count > 1 ? (int64_t)(count - 1) * 1000LL : 0);
@@ -2267,6 +2311,83 @@ static void reconcile_index_converted_flags(void)
     cJSON_Delete(arr);
 }
 
+/* Repair live_ppg recordings filed under a pre-noon charger start day when
+ * lead_skip_s shifted start_epoch_ms past 12:00 noon (#385).
+ * Requiring day_for_epoch(id_epoch_ms) == cur_day proves the device timezone
+ * has not changed since the recording was created, so historical nights from
+ * another timezone are never moved. */
+static void maybe_relocate_shifted_live_recording(const char *cur_day,
+                                                  const char *rec_id,
+                                                  const char *record_path)
+{
+    char pointer[OXIMETRY_CANONICAL_MAX_PATH];
+    if (!path_join2(pointer, sizeof(pointer), record_path, "recording.json"))
+        return;
+    cJSON *ptr = read_json_file(pointer);
+    if (!ptr) return;
+
+    const cJSON *sk = cJSON_GetObjectItemCaseSensitive(ptr, "source_kind");
+    const cJSON *js = cJSON_GetObjectItemCaseSensitive(ptr, "start_epoch_ms");
+    bool is_live = cJSON_IsString(sk) && sk->valuestring &&
+                   (strcmp(sk->valuestring, "live_ppg") == 0 ||
+                    strcmp(sk->valuestring, "live_metrics_fallback") == 0);
+    int64_t start_ms = cJSON_IsNumber(js) ? (int64_t)js->valuedouble : 0;
+    int64_t id_ms = oximetry_filename_epoch_ms(rec_id);
+    char id_day[9] = "", true_day[9] = "";
+    if (!is_live || start_ms <= 0 || id_ms <= 0 || start_ms <= id_ms ||
+        !day_for_epoch(id_ms, id_day) || strcmp(id_day, cur_day) != 0 ||
+        !day_for_epoch(start_ms, true_day) || strcmp(true_day, cur_day) == 0) {
+        cJSON_Delete(ptr);
+        return;
+    }
+
+    char target_day_dir[OXIMETRY_CANONICAL_MAX_PATH];
+    char target_rec_dir[OXIMETRY_CANONICAL_MAX_PATH];
+    struct stat tst;
+    if (!path_join2(target_day_dir, sizeof(target_day_dir), OX_RECORDINGS, true_day) ||
+        !path_join3(target_rec_dir, sizeof(target_rec_dir), OX_RECORDINGS, true_day, rec_id) ||
+        stat(target_rec_dir, &tst) == 0) {
+        cJSON_Delete(ptr);
+        return;
+    }
+
+    if (cJSON_GetObjectItemCaseSensitive(ptr, "noon_day"))
+        cJSON_ReplaceItemInObjectCaseSensitive(ptr, "noon_day", cJSON_CreateString(true_day));
+    else
+        cJSON_AddStringToObject(ptr, "noon_day", true_day);
+
+    if (write_json_atomic(pointer, ptr) == ESP_OK) {
+        mkdir_one(target_day_dir);
+        if (rename(record_path, target_rec_dir) == 0) {
+            ESP_LOGI(TAG, "reconcile: relocated shifted live recording %s from %s to %s",
+                     rec_id, cur_day, true_day);
+        } else {
+            cJSON_ReplaceItemInObjectCaseSensitive(ptr, "noon_day", cJSON_CreateString(cur_day));
+            write_json_atomic(pointer, ptr);
+        }
+    }
+    cJSON_Delete(ptr);
+}
+
+static bool day_has_ready_recording(const char *day_path)
+{
+    DIR *records = opendir(day_path);
+    if (!records) return false;
+    bool found = false;
+    struct dirent *re;
+    while ((re = readdir(records)) != NULL) {
+        if (!safe_component(re->d_name, OXIMETRY_CANONICAL_MAX_COMPONENT)) continue;
+        char record_path[OXIMETRY_CANONICAL_MAX_PATH];
+        if (!path_join2(record_path, sizeof(record_path), day_path, re->d_name)) continue;
+        if (recording_ready_at(record_path)) {
+            found = true;
+            break;
+        }
+    }
+    closedir(records);
+    return found;
+}
+
 esp_err_t oximetry_canonical_reconcile(void)
 {
     if (oximetry_canonical_ensure_dirs() != ESP_OK) return ESP_ERR_INVALID_STATE;
@@ -2320,13 +2441,17 @@ esp_err_t oximetry_canonical_reconcile(void)
             if (!safe_component(re->d_name, OXIMETRY_CANONICAL_MAX_COMPONENT)) continue;
             char record_path[OXIMETRY_CANONICAL_MAX_PATH];
             if (!path_join2(record_path, sizeof(record_path), day_path, re->d_name)) continue;
-            if (!recording_ready_at(record_path))
+            if (!recording_ready_at(record_path)) {
                 ESP_LOGW(TAG, "recording is not ready: %s", record_path);
-            else
+            } else {
                 repair_live_source_bin_trailer(record_path, re->d_name);
+                maybe_relocate_shifted_live_recording(de->d_name, re->d_name, record_path);
+            }
             vTaskDelay(1);
         }
         closedir(records);
+        /* Remove empty YYYYMMDD directories left behind by failed conversions. */
+        rmdir(day_path);
     }
     closedir(days);
     reconcile_index_converted_flags();
@@ -2408,6 +2533,9 @@ esp_err_t oximetry_canonical_list_days(cJSON **out)
     while ((de = readdir(days)) != NULL) {
         if (de->d_type != DT_UNKNOWN && de->d_type != DT_DIR) continue;
         if (!valid_day_name(de->d_name)) continue;
+        char day_path[OXIMETRY_CANONICAL_MAX_PATH];
+        if (!path_join2(day_path, sizeof(day_path), OX_RECORDINGS, de->d_name)) continue;
+        if (!day_has_ready_recording(day_path)) continue;
         if (n >= cap) {
             int next_cap = cap * 2;
             char (*tmp)[9] = heap_caps_malloc((size_t)next_cap * sizeof(*tmp), MALLOC_CAP_SPIRAM);
