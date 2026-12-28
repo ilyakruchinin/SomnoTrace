@@ -2846,6 +2846,18 @@ var sbPairingActive = false;  /* a bridge pairing attempt is running  */
 var sbCfgAutoShown = false;   /* config dialog already auto-opened    */
 function sbSet(id, val) { var el = document.getElementById(id); if (el) el.textContent = val; }
 
+/* Time since the last complete bridge sync, or '' when there was none. */
+function sbSyncAge(b) {
+  var s = b.last_sync_age_s;
+  if (typeof s !== 'number' || s < 0) return '';
+  var m = Math.floor(s / 60);
+  if (m < 1) return 'just now';
+  if (m < 60) return m + ' min ago';
+  var h = Math.floor(m / 60);
+  if (h < 48) return h + ' h ' + (m % 60) + ' min ago';
+  return Math.floor(h / 24) + ' days ago';
+}
+
 function renderBridge(b) {
   var card = document.getElementById('sb-status-card');
   var act  = document.getElementById('sb-actions-card');
@@ -2880,15 +2892,14 @@ function renderBridge(b) {
     trEl.style.color = b.transfer_allowed ? 'var(--success)' : 'var(--warning)';
   }
   sbSet('sb-sync', b.sync_running ? 'Syncing…' : 'Idle');
-  sbSet('sb-lastsync', b.last_sync_s > 0
-        ? Math.round(b.last_sync_s / 60) + ' min ago' : '—');
+  sbSet('sb-lastsync', sbSyncAge(b) || '—');
   sbSet('sb-err', b.last_error || b.error || '—');
 
   var l = document.getElementById('sb-status-line');
   if (l) {
     var bits = [];
     if (b.sync_running) bits.push('syncing…');
-    if (b.last_sync_s > 0) bits.push('last sync ' + Math.round(b.last_sync_s / 60) + ' min ago');
+    if (sbSyncAge(b)) bits.push('last sync ' + sbSyncAge(b));
     if (!b.transfer_allowed && !b.card_wifi) bits.push('bridge needs card Wi-Fi — Configure SomnoBridge');
     else if (!b.transfer_allowed) bits.push('bridge is verifying the card is idle');
     if (b.last_error) bits.push('last error: ' + b.last_error);

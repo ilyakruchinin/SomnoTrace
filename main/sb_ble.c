@@ -3153,7 +3153,12 @@ cJSON *sb_ble_status_json(void)
     cJSON_AddNumberToObject(o, "mtu", s_mtu);
     if (s_error[0]) cJSON_AddStringToObject(o, "error", s_error);
     if (s_last_error[0]) cJSON_AddStringToObject(o, "last_error", s_last_error);
+    /* last_sync_s is uptime at the sync; a client cannot turn it into an
+     * age without the uptime of the same instant, so send the age too.  */
     cJSON_AddNumberToObject(o, "last_sync_s", s_last_sync_ms / 1000);
+    if (s_last_sync_ms > 0)
+        cJSON_AddNumberToObject(o, "last_sync_age_s",
+            (esp_timer_get_time() / 1000 - s_last_sync_ms) / 1000);
     cJSON_AddNumberToObject(o, "last_sync_attempt_s", s_last_sync_attempt_ms / 1000);
     cJSON_AddNumberToObject(o, "sync_days", s_sync_days_done);
     cJSON_AddNumberToObject(o, "sync_files", s_sync_files_done);
