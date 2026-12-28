@@ -24,11 +24,13 @@ synthetic TZif files.  The last line is the summary that run_host_tests.sh
 prints."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
 import sys
 import tempfile
+import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gen_tz_db as g  # noqa: E402
@@ -69,11 +71,33 @@ STALE = {
 }
 
 
-def run_main(tmp, fetcher):
+def no_pypi(url):
+    raise OSError("no network")
+
+
+def pypi(files, version="2099z", sha=None):
+    """A stub PyPI that serves one tzdata wheel."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, data in files.items():
+            z.writestr("tzdata/zoneinfo/" + name, data)
+        if version:
+            z.writestr("tzdata/zoneinfo/tzdata.zi", f"# version {version}\n")
+        z.writestr("tzdata/__init__.py", "raise SystemExit('never run')\n")
+    wheel = buf.getvalue()
+    url = "https://files.example/tzdata.whl"
+    meta = {"urls": [
+        {"packagetype": "sdist", "url": "https://files.example/x.tar.gz", "digests": {"sha256": "0"}},
+        {"packagetype": "bdist_wheel", "url": url,
+         "digests": {"sha256": sha or hashlib.sha256(wheel).hexdigest()}}]}
+    return lambda u: json.dumps(meta).encode() if u == g.PYPI else {url: wheel}[u]
+
+
+def run_main(tmp, fetcher, tz_fetcher=no_pypi):
     out = os.path.join(tmp, "zones.json")
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-        rc = g.main(out=out, fetcher=fetcher)
+        rc = g.main(out=out, fetcher=fetcher, tz_fetcher=tz_fetcher)
     return rc, out, buf.getvalue()
 
 
@@ -171,6 +195,52 @@ def test_no_tzdata_writes_the_download_with_a_warning():
               "an empty download falls back to the existing table")
 
 
+def test_newest():
+    a, b, c = ("/a", "2025b"), ("/b", "2026f"), ("/c", "unknown")
+    check(g.newest([]) == (None, None), "nothing found")
+    check(g.newest([a, b, c]) == b and g.newest([b, a]) == b, "the latest version wins")
+    check(g.newest([c, a]) == a, "a known version beats an unknown one")
+    check(g.newest([c]) == c, "an unknown version is still used")
+    check(g.newest([("/1", "2026f"), ("/2", "2026f")])[0] == "/1", "a tie keeps the first")
+
+
+def test_current_tzdata_beats_the_containers_old_copy():
+    """The build image has an old tzdata that still agrees with the table (#384)."""
+    os.environ.pop("TZDATA_DIR", None)
+    real = g.find_zoneinfo
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.path.join(tmp, "old")
+            make_tree(old, {"America/Vancouver": tzif(STALE["America/Vancouver"].encode())})
+            g.find_zoneinfo = lambda: [(old, "2025b")]
+            new = {"America/Vancouver": tzif(b"MST7")}
+            stale = lambda url: json.dumps(STALE)
+
+            def rule(tz_fetcher):
+                rc, out, log = run_main(tmp, stale, tz_fetcher)
+                with open(out) as f:
+                    return rc, json.load(f)["America/Vancouver"], log
+
+            rc, got, log = rule(pypi(new))
+            check(rc == 0 and got == "MST7", "the PyPI rule is written")
+            check("tzdata 2099z" in log and "WARNING" not in log, "the log names its version")
+            rc, got, log = rule(no_pypi)
+            check(rc == 0 and got == STALE["America/Vancouver"] and "tzdata 2025b" in log,
+                  "offline: the local copy is used")
+            check("WARNING: no current tzdata from PyPI" in log, "and the build says so")
+            rc, got, log = rule(pypi(new, sha="0" * 64))
+            check(got != "MST7" and "SHA-256" in log, "a wheel with a wrong hash is refused")
+            rc, got, log = rule(pypi(new, version=None))
+            check(got != "MST7" and "WARNING" in log, "a wheel with no version is refused")
+            rc, got, log = rule(pypi(new, version="2024a"))
+            check(got != "MST7" and "tzdata 2025b" in log, "an older wheel does not win")
+            os.environ["TZDATA_DIR"] = old
+            rc, got, log = rule(pypi(new))
+            check(got != "MST7", "$TZDATA_DIR overrides PyPI")
+    finally:
+        g.find_zoneinfo = real
+
+
 def main():
     saved = os.environ.get("TZDATA_DIR")
     try:
@@ -179,6 +249,8 @@ def main():
         test_main_writes_a_refreshed_table()
         test_offline_build_refreshes_the_existing_table()
         test_no_tzdata_writes_the_download_with_a_warning()
+        test_newest()
+        test_current_tzdata_beats_the_containers_old_copy()
     finally:
         if saved is None:
             os.environ.pop("TZDATA_DIR", None)

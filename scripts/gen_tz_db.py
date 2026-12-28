@@ -24,26 +24,37 @@
 The zone names come from nayarsystems/posix_tz_db (MIT License), so the list
 the web UI offers stays the same.  That table is not kept current (issue
 #384), so each rule is then replaced by the POSIX footer of the zone's TZif
-file in a local tzdata, when one is found:
+file in the newest tzdata among:
 
-  1. the directory in $TZDATA_DIR,
-  2. the `tzdata` Python package (pip install tzdata),
+  1. the current `tzdata` release on PyPI, checked against its SHA-256,
+  2. the `tzdata` Python package, when it is installed,
   3. /usr/share/zoneinfo.
 
-The script prints the tzdata version it used and every rule it replaced.  With
-no tzdata found, the downloaded rules are written as they are, with a warning.
+The build container's own copy is as old as its image: espressif/idf:v5.5.1
+has 2025b, which predates the rule changes of 2026.  $TZDATA_DIR names a
+directory to use instead of all three.
+
+The script prints the tzdata version it used and every rule it replaced.  It
+warns when the PyPI copy cannot be had, and with no tzdata at all it writes
+the downloaded rules as they are, with a warning.
 When the download fails and main/zones.json exists, that file is refreshed in
 the same way; without it the build fails.
 
 Source: https://github.com/nayarsystems/posix_tz_db (MIT License)
 """
 
+import hashlib
+import io
 import json
 import os
+import re
 import sys
+import tempfile
 import urllib.request
+import zipfile
 
 URL = "https://raw.githubusercontent.com/nayarsystems/posix_tz_db/master/zones.json"
+PYPI = "https://pypi.org/pypi/tzdata/json"
 OUTPUT = os.path.join(os.path.dirname(__file__), "..", "main", "zones.json")
 
 
@@ -82,24 +93,77 @@ def _version_of(root):
     return first.split()[-1] if first.startswith("# version") else None
 
 
+def fetch_bytes(url):
+    with urllib.request.urlopen(url, timeout=60) as r:
+        return r.read()
+
+
+def unpack_pypi_tzdata(dest, fetcher=fetch_bytes):
+    """Unpack the zoneinfo of PyPI's current tzdata wheel under `dest`.
+
+    Returns (directory, version).  Raises when it cannot be had or verified.
+    """
+    meta = json.loads(fetcher(PYPI))
+    wheel = next(u for u in meta["urls"] if u["packagetype"] == "bdist_wheel")
+    if not wheel["url"].startswith("https://"):
+        raise ValueError("the wheel URL is not https")
+    data = fetcher(wheel["url"])
+    if hashlib.sha256(data).hexdigest() != wheel["digests"]["sha256"]:
+        raise ValueError("the wheel does not match its SHA-256")
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        z.extractall(dest, [n for n in z.namelist() if n.startswith("tzdata/zoneinfo/")])
+    root = os.path.join(dest, "tzdata", "zoneinfo")
+    version = _version_of(root)
+    if not version:
+        raise ValueError("the wheel holds no tzdata.zi version")
+    return root, version
+
+
+def newest(found):
+    """The (directory, version) with the latest IANA version, or (None, None).
+
+    An unreadable version sorts last; on a tie the first one wins.
+    """
+    best = (None, None)
+    for root, version in found:
+        if root is None:
+            continue
+        key = version if re.fullmatch(r"\d{4}[a-z]+", version or "") else ""
+        if best[0] is None or key > best[2]:
+            best = (root, version, key)
+    return best[:2]
+
+
 def find_zoneinfo():
-    """(directory, version) of the first tzdata found, or (None, None)."""
-    env = os.environ.get("TZDATA_DIR")
-    if env:
-        return (env, _version_of(env) or "unknown") if os.path.isdir(env) else (None, None)
+    """(directory, version) of each tzdata on this machine."""
+    found = []
     try:
         import importlib.resources
         import tzdata  # type: ignore
 
         root = str(importlib.resources.files("tzdata") / "zoneinfo")
         if os.path.isdir(root):
-            return root, getattr(tzdata, "IANA_VERSION", None) or "unknown"
+            found.append((root, getattr(tzdata, "IANA_VERSION", None) or "unknown"))
     except Exception:
         pass
     root = "/usr/share/zoneinfo"
     if os.path.isdir(root) and _version_of(root):
-        return root, _version_of(root)
-    return None, None
+        found.append((root, _version_of(root)))
+    return found
+
+
+def choose_zoneinfo(tmp, fetcher=fetch_bytes):
+    """(directory, version) of the tzdata to build from, or (None, None)."""
+    env = os.environ.get("TZDATA_DIR")
+    if env:
+        return (env, _version_of(env) or "unknown") if os.path.isdir(env) else (None, None)
+    found = []
+    try:
+        found.append(unpack_pypi_tzdata(tmp, fetcher))
+    except Exception as e:
+        print(f"gen_tz_db: WARNING: no current tzdata from PyPI ({e}); "
+              "using this machine's copy, which may be out of date", file=sys.stderr)
+    return newest(found + find_zoneinfo())
 
 
 def refresh_rules(zones, root):
@@ -132,7 +196,7 @@ def fetch(url):
         return r.read().decode("utf-8")
 
 
-def main(out=None, url=URL, fetcher=fetch):
+def main(out=None, url=URL, fetcher=fetch, tz_fetcher=fetch_bytes):
     out = os.path.normpath(out or OUTPUT)
     try:
         zones = load_table(fetcher(url))
@@ -150,15 +214,16 @@ def main(out=None, url=URL, fetcher=fetch):
             print(f"gen_tz_db: FAILED: the existing {out} is unusable: {e2}", file=sys.stderr)
             return 1
 
-    root, version = find_zoneinfo()
-    if root:
-        replaced = refresh_rules(zones, root)
-        print(f"gen_tz_db: tzdata {version} at {root}: {len(replaced)} rule(s) replaced")
-        for name in replaced:
-            print(f"gen_tz_db:   {name} -> {zones[name]}")
-    else:
-        print("gen_tz_db: WARNING: no tzdata found (pip install tzdata); "
-              "the rules are written as downloaded and may be out of date", file=sys.stderr)
+    with tempfile.TemporaryDirectory() as unpacked:
+        root, version = choose_zoneinfo(unpacked, tz_fetcher)
+        if root:
+            replaced = refresh_rules(zones, root)
+            print(f"gen_tz_db: tzdata {version} at {root}: {len(replaced)} rule(s) replaced")
+            for name in replaced:
+                print(f"gen_tz_db:   {name} -> {zones[name]}")
+        else:
+            print("gen_tz_db: WARNING: no tzdata found (pip install tzdata); "
+                  "the rules are written as downloaded and may be out of date", file=sys.stderr)
 
     tmp = out + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
