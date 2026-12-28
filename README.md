@@ -97,6 +97,9 @@ SomnoTrace runs on a compact, affordable, all-in-one development board:
     - Wellue O2Ring
     - LOOKEE O2Ring
     - SleepHQ O2 Ring (non-Pro)
+  - **Checkme O2 Max** (wrist-worn, Viatom / Wellue)
+  - **Checkme O2 Ultra** (wrist-worn, Viatom / Wellue)
+    - *Note: some users find the O2 Ultra uncomfortable overnight, as the wristband can fall off.*
 - **Upload Destinations:**
   - Local network share (SMB — Windows, macOS, Linux/Samba) - for use with [OSCAR](https://www.sleepfiles.com/OSCAR/) or as a backup storage solution
   - [SleepHQ](https://sleephq.com)
