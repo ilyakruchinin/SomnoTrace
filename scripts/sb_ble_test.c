@@ -380,6 +380,181 @@ static void test_get_drift_retry_policy(void)
     CHECK(sb_get_drift_retry_ms("SIZE_MISMATCH", 0) == 0, "mismatch final");
 }
 
+static void test_next_day(void)
+{
+    static const char *const ok[][2] = {
+        {"20261226", "20261227"}, {"20261130", "20261201"},
+        {"20261231", "20270101"}, {"20260228", "20260301"},
+        {"20280228", "20280229"}, {"20280229", "20280301"},
+        {"21000228", "21000301"}, {"20000228", "20000229"},
+        {"20260430", "20260501"}, {"20260930", "20261001"},
+    };
+    char out[9];
+    for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
+        out[0] = '\0';
+        CHECK(sb_next_day(ok[i][0], out), ok[i][0]);
+        CHECK_STR(out, ok[i][1], "next day");
+    }
+    static const char *const bad[] = {
+        "", "2026122", "202612266", "2026122x", "20261301", "20260001",
+        "20260100", "20260229", "20260431", "99991231",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        CHECK(!sb_next_day(bad[i], out), bad[i]);
+    CHECK(!sb_next_day(NULL, out), "NULL day");
+}
+
+/* A scripted bridge: it answers for `session_day` only, like the real one,
+ * after `fail_n` requests that fail with `fail_code`. */
+typedef struct {
+    const char *session_day, *fail_code, *fail_day;
+    int fail_n, gets, waits;
+    unsigned waited_ms;
+    bool link_up;
+    char asked[8][9];
+} fake_bridge_t;
+
+static cJSON *fake_get(void *ctx, const char *day, char *code, size_t cap)
+{
+    fake_bridge_t *b = ctx;
+    if (b->gets < 8) snprintf(b->asked[b->gets], 9, "%s", day);
+    b->gets++;
+    if (b->fail_n > 0 && (!b->fail_day || !strcmp(b->fail_day, day))) {
+        b->fail_n--;
+        snprintf(code, cap, "%s", b->fail_code);
+        return NULL;
+    }
+    if (!b->session_day || strcmp(b->session_day, day) != 0) {
+        snprintf(code, cap, "METADATA_UNAVAILABLE");
+        return NULL;
+    }
+    cJSON *r = cJSON_CreateObject();
+    cJSON_AddNumberToObject(r, "schema", 5);
+    return r;
+}
+
+static bool fake_wait(void *ctx, unsigned ms)
+{
+    fake_bridge_t *b = ctx;
+    b->waits++;
+    b->waited_ms += ms;
+    return b->link_up;
+}
+
+static void test_drift_fetch(void)
+{
+    char code[32];
+
+    /* The bridge's latest session is of the day asked for. */
+    fake_bridge_t b = {.session_day = "20261226", .link_up = true};
+    cJSON *r = sb_drift_fetch("20261226", fake_get, fake_wait, &b,
+                              code, sizeof(code));
+    CHECK(r != NULL && b.gets == 1, "own day answers at once");
+    CHECK(r && !cJSON_GetObjectItem(r, "answered_day"),
+          "own record is not marked");
+    cJSON_Delete(r);
+
+    /* #392: a mask-on after noon moved the bridge on to the next day. */
+    b = (fake_bridge_t){.session_day = "20261227", .link_up = true};
+    r = sb_drift_fetch("20261226", fake_get, fake_wait, &b, code, sizeof(code));
+    CHECK(r != NULL && b.gets == 2, "day before the latest session answers");
+    if (r) {
+        CHECK_STR(cJSON_GetStringValue(cJSON_GetObjectItem(r, "requested_day")),
+                  "20261226", "requested day recorded");
+        CHECK_STR(cJSON_GetStringValue(cJSON_GetObjectItem(r, "answered_day")),
+                  "20261227", "answered day recorded");
+    }
+    cJSON_Delete(r);
+
+    /* Two days back is unrelated: refused, and settled. */
+    b = (fake_bridge_t){.session_day = "20261228", .link_up = true};
+    r = sb_drift_fetch("20261226", fake_get, fake_wait, &b, code, sizeof(code));
+    CHECK(r == NULL && b.gets == 2 && b.waits == 0, "older day is refused");
+    CHECK_STR(code, "METADATA_UNAVAILABLE", "refusal is settled");
+    CHECK_STR(b.asked[1], "20261227", "only the following day is tried");
+
+    /* The day after the latest session does not borrow from the past. */
+    b = (fake_bridge_t){.session_day = "20261225", .link_up = true};
+    r = sb_drift_fetch("20261226", fake_get, fake_wait, &b, code, sizeof(code));
+    CHECK(r == NULL, "earlier session is not borrowed");
+
+    /* Transport failures retry; three in a row leave the day pending. */
+    b = (fake_bridge_t){.session_day = "20261226", .fail_code = "",
+                        .fail_n = 2, .link_up = true};
+    r = sb_drift_fetch("20261226", fake_get, fake_wait, &b, code, sizeof(code));
+    CHECK(r != NULL && b.gets == 3 && b.waited_ms == 3000,
+          "third attempt lands");
+    cJSON_Delete(r);
+    b = (fake_bridge_t){.session_day = "20261226", .fail_code = "",
+                        .fail_n = 9, .link_up = true};
+    r = sb_drift_fetch("20261226", fake_get, fake_wait, &b, code, sizeof(code));
+    CHECK(r == NULL && b.gets == 3 && !code[0], "transport failure is open");
+
+    /* A failure on the following day is not a refusal either. */
+    b = (fake_bridge_t){.session_day = "20261227", .fail_code = "",
+                        .fail_day = "20261227", .fail_n = 9, .link_up = true};
+    r = sb_drift_fetch("20261226", fake_get, fake_wait, &b, code, sizeof(code));
+    CHECK(r == NULL && b.gets == 4 && !code[0], "open on the second question");
+
+    /* Other refusals are final and do not reach for the next day. */
+    b = (fake_bridge_t){.session_day = "20261227", .fail_code = "BAD_REQUEST",
+                        .fail_n = 1, .link_up = true};
+    r = sb_drift_fetch("20261226", fake_get, fake_wait, &b, code, sizeof(code));
+    CHECK(r == NULL && b.gets == 1, "bad request is final");
+    CHECK_STR(code, "BAD_REQUEST", "bad request code kept");
+
+    /* A bridge short on memory has not answered: open, for either day. */
+    static const char *const open_codes[] = {"RESOURCE_LIMIT", "BUSY", "STALE"};
+    static const char *const fail_days[] = {"20261226", "20261227"};
+    for (size_t i = 0; i < 3; i++) {
+        for (size_t d = 0; d < 2; d++) {
+            b = (fake_bridge_t){.session_day = "20261227",
+                                .fail_code = open_codes[i],
+                                .fail_day = fail_days[d],
+                                .fail_n = 9, .link_up = true};
+            r = sb_drift_fetch("20261226", fake_get, fake_wait, &b,
+                               code, sizeof(code));
+            CHECK(r == NULL && !code[0], open_codes[i]);
+            CHECK_STR(b.asked[b.gets - 1], fail_days[d], "stops at that day");
+            cJSON_Delete(r);
+        }
+    }
+
+    /* Any other refusal for the following day settles on the first one. */
+    b = (fake_bridge_t){.session_day = "20261227", .fail_code = "BAD_REQUEST",
+                        .fail_day = "20261227", .fail_n = 1, .link_up = true};
+    r = sb_drift_fetch("20261226", fake_get, fake_wait, &b, code, sizeof(code));
+    CHECK(r == NULL && b.gets == 2, "refused on the second question");
+    CHECK_STR(code, "METADATA_UNAVAILABLE", "the first refusal is reported");
+
+    /* A lost link stops the retries. */
+    b = (fake_bridge_t){.session_day = "20261226", .fail_code = "",
+                        .fail_n = 9, .link_up = false};
+    r = sb_drift_fetch("20261226", fake_get, fake_wait, &b, code, sizeof(code));
+    CHECK(r == NULL && b.gets == 1 && !code[0], "lost link stops");
+}
+
+/* A borrowed record fills a gap; it never replaces the day's own record. */
+static void test_drift_may_store(void)
+{
+    char code[32];
+    fake_bridge_t b = {.session_day = "20261227", .link_up = true};
+    cJSON *borrowed = sb_drift_fetch("20261226", fake_get, fake_wait, &b,
+                                     code, sizeof(code));
+    cJSON *own = sb_drift_fetch("20261227", fake_get, fake_wait, &b,
+                                code, sizeof(code));
+    CHECK(borrowed && own, "both records fetched");
+    CHECK(sb_drift_may_store(borrowed, false, false), "borrowed: no sidecar");
+    CHECK(sb_drift_may_store(borrowed, true, true), "borrowed: placeholder");
+    CHECK(!sb_drift_may_store(borrowed, true, false),
+          "borrowed never replaces a good record");
+    CHECK(sb_drift_may_store(own, false, false), "own: no sidecar");
+    CHECK(sb_drift_may_store(own, true, true), "own: placeholder");
+    CHECK(sb_drift_may_store(own, true, false), "own: refreshes itself");
+    cJSON_Delete(borrowed);
+    cJSON_Delete(own);
+}
+
 /* Compact-frame sequence check, modulo 65536: duplicates behind the
  * expected position must be dropped, forward jumps are lost frames. */
 static void test_seq_class(void)
@@ -622,6 +797,9 @@ int main(void)
     test_stream_begin_match();
     test_retry_policy();
     test_get_drift_retry_policy();
+    test_next_day();
+    test_drift_fetch();
+    test_drift_may_store();
     test_seq_class();
     test_parse_u64();
     test_hex_str_ok();

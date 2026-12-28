@@ -2077,13 +2077,39 @@ static bool drift_sidecar_is_pending(const char *path)
     return pending;
 }
 
+static cJSON *drift_get(void *ctx, const char *day, char *code, size_t code_cap)
+{
+    (void)ctx;
+    /* json_op() consumes args — rebuild each attempt. */
+    cJSON *args = cJSON_CreateObject();
+    cJSON_AddStringToObject(args, "day", day);
+    cJSON_AddBoolToObject(args, "best_available", true);
+    cJSON *res = NULL;
+    if (json_op("GET_DRIFT", args, &res) != ESP_OK || !res) {
+        cJSON_Delete(res);
+        snprintf(code, code_cap, "%s", s_last_code);
+        return NULL;
+    }
+    return res;
+}
+
+static bool drift_wait(void *ctx, unsigned ms)
+{
+    (void)ctx;
+    if (s_conn == BLE_HS_CONN_HANDLE_NONE) return false;
+    vTaskDelay(pdMS_TO_TICKS(ms));
+    return true;
+}
+
 /* Fetch the GET_DRIFT sidecar for one day, with retries on transport
  * failures.  The bridge can still be tearing down the previous stream
  * when this call lands — a one-shot timeout would bake drift=0 into
  * every session manifest the importer produces for the day.  Transport
  * failures (empty s_last_code) and deferrable refusals (BUSY/STALE)
  * retry with a short backoff; an explicit bridge answer such as
- * METADATA_UNAVAILABLE is final.
+ * METADATA_UNAVAILABLE is final, once the following day has been asked
+ * too (sb_drift_fetch).  RESOURCE_LIMIT is not an answer: the day stays
+ * pending, as after a transport failure.
  *
  * On exhausted transport retries the day is marked drift-pending in the
  * ledger so a later pass re-fetches when its files are already synced —
@@ -2105,25 +2131,24 @@ static esp_err_t sync_drift_sidecar(const char *day)
     char dp[260];
     snprintf(dp, sizeof(dp), "%s/_bridge_drift.json", ddir);
 
-    cJSON *gres = NULL;
-    esp_err_t derr = ESP_FAIL;
-    for (int attempt = 0; attempt < 3; attempt++) {
-        /* json_op() consumes args — rebuild each attempt. */
-        cJSON *ga = cJSON_CreateObject();
-        cJSON_AddStringToObject(ga, "day", day);
-        cJSON_AddBoolToObject(ga, "best_available", true);
-        derr = json_op("GET_DRIFT", ga, &gres);
-        if (derr == ESP_OK && gres) break;
-        cJSON_Delete(gres);
-        gres = NULL;
-        derr = ESP_FAIL;
-        unsigned wait = sb_get_drift_retry_ms(s_last_code, attempt);
-        if (!wait || attempt + 1 >= 3) break;
-        if (s_conn == BLE_HS_CONN_HANDLE_NONE) break;
-        vTaskDelay(pdMS_TO_TICKS(wait));
-    }
-
-    if (derr == ESP_OK && gres) {
+    char code[32];
+    cJSON *gres = sb_drift_fetch(day, drift_get, drift_wait, NULL,
+                                 code, sizeof(code));
+    if (gres) {
+        const char *from = cJSON_GetStringValue(
+            cJSON_GetObjectItem(gres, "answered_day"));
+        if (from)
+            ESP_LOGI(TAG, "sync: %s drift answered by the session of %s",
+                     day, from);
+        struct stat own;
+        if (!sb_drift_may_store(gres, stat(dp, &own) == 0,
+                                drift_sidecar_is_pending(dp))) {
+            /* The day's own record is better evidence than a borrowed one. */
+            ESP_LOGI(TAG, "sync: %s keeps its own drift record", day);
+            cJSON_Delete(gres);
+            ledger_drift_pending_set(day, false);
+            return ESP_OK;
+        }
         char *txt = cJSON_PrintUnformatted(gres);
         cJSON_Delete(gres);
         if (!txt) return ESP_FAIL;
@@ -2136,9 +2161,8 @@ static esp_err_t sync_drift_sidecar(const char *day)
         ledger_drift_pending_set(day, false);
         return ESP_OK;
     }
-    cJSON_Delete(gres);
 
-    if (s_last_code[0]) {
+    if (code[0]) {
         /* The bridge answered: METADATA_UNAVAILABLE or another explicit
          * refusal is a settled outcome — record it and stop pending.
          * Keep somnobridge provenance, but never overwrite a known-good
@@ -2162,7 +2186,9 @@ static esp_err_t sync_drift_sidecar(const char *day)
              day);
     ledger_drift_pending_set(day, true);
     struct stat st;
-    if (stat(dp, &st) != 0) {
+    /* An older "metadata_unavailable" placeholder would let the importer
+     * settle on zero drift, so it is replaced too; a real record never is. */
+    if (stat(dp, &st) != 0 || drift_sidecar_is_pending(dp)) {
         const char *pending = "{\"schema\":5,\"pending\":true,"
                               "\"reason\":\"transport_error\"}";
         if (!sb_write_file_atomic(dp, pending))
