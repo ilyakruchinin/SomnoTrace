@@ -2108,7 +2108,8 @@ static bool drift_wait(void *ctx, unsigned ms)
  * failures (empty s_last_code) and deferrable refusals (BUSY/STALE)
  * retry with a short backoff; an explicit bridge answer such as
  * METADATA_UNAVAILABLE is final, once the following day has been asked
- * too (sb_drift_fetch).
+ * too (sb_drift_fetch).  RESOURCE_LIMIT is not an answer: the day stays
+ * pending, as after a transport failure.
  *
  * On exhausted transport retries the day is marked drift-pending in the
  * ledger so a later pass re-fetches when its files are already synced —
@@ -2137,8 +2138,17 @@ static esp_err_t sync_drift_sidecar(const char *day)
         const char *from = cJSON_GetStringValue(
             cJSON_GetObjectItem(gres, "answered_day"));
         if (from)
-            ESP_LOGI(TAG, "sync: %s drift taken from the session of %s",
+            ESP_LOGI(TAG, "sync: %s drift answered by the session of %s",
                      day, from);
+        struct stat own;
+        if (!sb_drift_may_store(gres, stat(dp, &own) == 0,
+                                drift_sidecar_is_pending(dp))) {
+            /* The day's own record is better evidence than a borrowed one. */
+            ESP_LOGI(TAG, "sync: %s keeps its own drift record", day);
+            cJSON_Delete(gres);
+            ledger_drift_pending_set(day, false);
+            return ESP_OK;
+        }
         char *txt = cJSON_PrintUnformatted(gres);
         cJSON_Delete(gres);
         if (!txt) return ESP_FAIL;
@@ -2176,7 +2186,9 @@ static esp_err_t sync_drift_sidecar(const char *day)
              day);
     ledger_drift_pending_set(day, true);
     struct stat st;
-    if (stat(dp, &st) != 0) {
+    /* An older "metadata_unavailable" placeholder would let the importer
+     * settle on zero drift, so it is replaced too; a real record never is. */
+    if (stat(dp, &st) != 0 || drift_sidecar_is_pending(dp)) {
         const char *pending = "{\"schema\":5,\"pending\":true,"
                               "\"reason\":\"transport_error\"}";
         if (!sb_write_file_atomic(dp, pending))

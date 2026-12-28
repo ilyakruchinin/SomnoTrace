@@ -367,11 +367,27 @@ static cJSON *drift_get_retry(const char *day, sb_drift_get_fn get,
     }
 }
 
+/* Codes that say "not now" rather than "there is nothing": a transport
+ * failure (empty), a busy bridge, or one that is short on memory. */
+static bool drift_code_is_open(const char *code)
+{
+    return !code[0] || !strcmp(code, "BUSY") || !strcmp(code, "STALE") ||
+           !strcmp(code, "RESOURCE_LIMIT");
+}
+
+bool sb_drift_may_store(const cJSON *rec, bool have_sidecar,
+                        bool sidecar_pending)
+{
+    if (!cJSON_GetObjectItem(rec, "answered_day")) return true;
+    return !have_sidecar || sidecar_pending;
+}
+
 cJSON *sb_drift_fetch(const char *day, sb_drift_get_fn get,
                       sb_drift_wait_fn wait, void *ctx,
                       char *code, size_t code_cap)
 {
     cJSON *rec = drift_get_retry(day, get, wait, ctx, code, code_cap);
+    if (!rec && drift_code_is_open(code)) code[0] = '\0';
     char next[9];
     if (rec || strcmp(code, "METADATA_UNAVAILABLE") != 0 ||
         !sb_next_day(day, next)) return rec;
@@ -381,7 +397,7 @@ cJSON *sb_drift_fetch(const char *day, sb_drift_get_fn get,
     if (rec) {
         cJSON_AddStringToObject(rec, "requested_day", day);
         cJSON_AddStringToObject(rec, "answered_day", next);
-    } else if (!next_code[0]) {
+    } else if (drift_code_is_open(next_code)) {
         code[0] = '\0';           /* unknown, not refused: stay pending */
     }
     return rec;

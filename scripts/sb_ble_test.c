@@ -503,11 +503,56 @@ static void test_drift_fetch(void)
     CHECK(r == NULL && b.gets == 1, "bad request is final");
     CHECK_STR(code, "BAD_REQUEST", "bad request code kept");
 
+    /* A bridge short on memory has not answered: open, for either day. */
+    static const char *const open_codes[] = {"RESOURCE_LIMIT", "BUSY", "STALE"};
+    static const char *const fail_days[] = {"20261226", "20261227"};
+    for (size_t i = 0; i < 3; i++) {
+        for (size_t d = 0; d < 2; d++) {
+            b = (fake_bridge_t){.session_day = "20261227",
+                                .fail_code = open_codes[i],
+                                .fail_day = fail_days[d],
+                                .fail_n = 9, .link_up = true};
+            r = sb_drift_fetch("20261226", fake_get, fake_wait, &b,
+                               code, sizeof(code));
+            CHECK(r == NULL && !code[0], open_codes[i]);
+            CHECK_STR(b.asked[b.gets - 1], fail_days[d], "stops at that day");
+            cJSON_Delete(r);
+        }
+    }
+
+    /* Any other refusal for the following day settles on the first one. */
+    b = (fake_bridge_t){.session_day = "20261227", .fail_code = "BAD_REQUEST",
+                        .fail_day = "20261227", .fail_n = 1, .link_up = true};
+    r = sb_drift_fetch("20261226", fake_get, fake_wait, &b, code, sizeof(code));
+    CHECK(r == NULL && b.gets == 2, "refused on the second question");
+    CHECK_STR(code, "METADATA_UNAVAILABLE", "the first refusal is reported");
+
     /* A lost link stops the retries. */
     b = (fake_bridge_t){.session_day = "20261226", .fail_code = "",
                         .fail_n = 9, .link_up = false};
     r = sb_drift_fetch("20261226", fake_get, fake_wait, &b, code, sizeof(code));
     CHECK(r == NULL && b.gets == 1 && !code[0], "lost link stops");
+}
+
+/* A borrowed record fills a gap; it never replaces the day's own record. */
+static void test_drift_may_store(void)
+{
+    char code[32];
+    fake_bridge_t b = {.session_day = "20261227", .link_up = true};
+    cJSON *borrowed = sb_drift_fetch("20261226", fake_get, fake_wait, &b,
+                                     code, sizeof(code));
+    cJSON *own = sb_drift_fetch("20261227", fake_get, fake_wait, &b,
+                                code, sizeof(code));
+    CHECK(borrowed && own, "both records fetched");
+    CHECK(sb_drift_may_store(borrowed, false, false), "borrowed: no sidecar");
+    CHECK(sb_drift_may_store(borrowed, true, true), "borrowed: placeholder");
+    CHECK(!sb_drift_may_store(borrowed, true, false),
+          "borrowed never replaces a good record");
+    CHECK(sb_drift_may_store(own, false, false), "own: no sidecar");
+    CHECK(sb_drift_may_store(own, true, true), "own: placeholder");
+    CHECK(sb_drift_may_store(own, true, false), "own: refreshes itself");
+    cJSON_Delete(borrowed);
+    cJSON_Delete(own);
 }
 
 /* Compact-frame sequence check, modulo 65536: duplicates behind the
@@ -754,6 +799,7 @@ int main(void)
     test_get_drift_retry_policy();
     test_next_day();
     test_drift_fetch();
+    test_drift_may_store();
     test_seq_class();
     test_parse_u64();
     test_hex_str_ok();
