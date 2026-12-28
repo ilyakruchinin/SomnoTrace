@@ -4813,7 +4813,11 @@ function connectWs() {
     if (!wsReconnectTimer) {
       wsReconnectTimer = setTimeout(function() {
         wsReconnectTimer = null;
-        connectWs();
+        /* A refused WebSocket looks like a lost one: ask whether this browser
+         * was signed out before trying again. */
+        fetch('/api/auth/status', { cache: 'no-store' }).then(function(r) { return r.json(); })
+          .then(function(a) { if (a.enabled && !a.authenticated) showLogin(); else connectWs(); })
+          .catch(connectWs);
       }, wsReconnectDelay);
       wsReconnectDelay = Math.min(wsReconnectDelay * 1.5, WS_MAX_DELAY);
     }

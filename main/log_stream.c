@@ -92,6 +92,7 @@ static ws_clients_t      s_ws_registry;
 static SemaphoreHandle_t s_ws_mutex;
 static TaskHandle_t     s_ws_fwd_task;
 static unsigned         s_ws_queue_in_flight;
+static ws_sendq_t       s_ws_sendq;     /* under s_ws_mutex */
 
 /**
  * Custom vprintf hook installed via esp_log_set_vprintf().
@@ -434,27 +435,6 @@ static void ws_session_free(void *arg)
     free(client);
 }
 
-void log_stream_ws_server_stopping(httpd_handle_t server)
-{
-    if (!s_ws_mutex || !server) return;
-    for (;;) {
-        xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
-        ws_clients_server_stopping(&s_ws_registry, server);
-        bool drained = s_ws_queue_in_flight == 0;
-        xSemaphoreGive(s_ws_mutex);
-        if (drained) return;
-        vTaskDelay(pdMS_TO_TICKS(1) ? pdMS_TO_TICKS(1) : 1);
-    }
-}
-
-void log_stream_ws_server_started(httpd_handle_t server)
-{
-    if (!s_ws_mutex || !server) return;
-    xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
-    ws_clients_server_started(&s_ws_registry, server);
-    xSemaphoreGive(s_ws_mutex);
-}
-
 typedef struct {
     ws_client_t client;
     uint8_t type;
@@ -462,31 +442,58 @@ typedef struct {
     size_t len;
 } ws_send_work_t;
 
-static void ws_send_work(void *arg)
+static void ws_work_free(ws_send_work_t *work)
 {
-    ws_send_work_t *work = arg;
     if (!work) return;
-    bool matches = false;
-    if (xSemaphoreTake(s_ws_mutex, portMAX_DELAY) == pdTRUE) {
-        matches = ws_clients_matches(&s_ws_registry, &work->client);
-        xSemaphoreGive(s_ws_mutex);
-    }
-    if (!matches) goto cleanup;
-    httpd_ws_frame_t pkt = {
-        .final = true,
-        .type = work->type,
-        .payload = (uint8_t *)work->payload,
-        .len = work->len,
-    };
-    esp_err_t err = httpd_ws_send_frame_async(work->client.server, work->client.fd, &pkt);
-    if (err != ESP_OK && err != ESP_ERR_TIMEOUT && err != ESP_ERR_NO_MEM) {
-        ws_forget(&work->client);
-    }
-cleanup:
     free(work->payload);
     free(work);
 }
 
+static ws_send_work_t *ws_work_next(bool *matches)
+{
+    ws_send_work_t *work = NULL;
+    if (xSemaphoreTake(s_ws_mutex, portMAX_DELAY) == pdTRUE) {
+        work = ws_sendq_pop(&s_ws_sendq);
+        *matches = work && ws_clients_matches(&s_ws_registry, &work->client);
+        xSemaphoreGive(s_ws_mutex);
+    }
+    return work;
+}
+
+/* Runs on the HTTP server thread and sends what is waiting.  Bounded, so a
+ * busy log cannot keep the server from its other sockets. */
+static void ws_send_pending(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < WS_SENDQ_LIMIT; i++) {
+        bool matches = false;
+        ws_send_work_t *work = ws_work_next(&matches);
+        if (!work) return;
+        if (matches) {
+            httpd_ws_frame_t pkt = {
+                .final = true,
+                .type = work->type,
+                .payload = (uint8_t *)work->payload,
+                .len = work->len,
+            };
+            esp_err_t err = httpd_ws_send_frame_async(work->client.server,
+                                                      work->client.fd, &pkt);
+            if (err != ESP_OK && err != ESP_ERR_TIMEOUT && err != ESP_ERR_NO_MEM) {
+                ws_forget(&work->client);
+            }
+        }
+        ws_work_free(work);
+    }
+}
+
+/* Queue one frame for the HTTP server thread.
+ *
+ * httpd_queue_work() goes through a loopback UDP socket with a short mailbox.
+ * When that is full lwIP drops the message and still reports success, so a
+ * frame handed over as the work argument would never be freed (#381).  The
+ * frame therefore waits in s_ws_sendq, and the message only wakes the server:
+ * a lost one is made good by the next.  When the queue is full the new frame
+ * is dropped, which is not logged because the log itself is sent from here. */
 static esp_err_t ws_queue_send(const ws_client_t *client, uint8_t type,
                                const char *payload, size_t len)
 {
@@ -501,27 +508,50 @@ static esp_err_t ws_queue_send(const ws_client_t *client, uint8_t type,
     }
     work->client = *client; work->type = type; work->len = len;
     if (xSemaphoreTake(s_ws_mutex, portMAX_DELAY) != pdTRUE) {
-        free(work->payload); free(work);
+        ws_work_free(work);
         return ESP_FAIL;
     }
     bool allowed = ws_clients_server_accepting(&s_ws_registry, client->server) &&
                    ws_clients_matches(&s_ws_registry, client);
+    bool queued = allowed && ws_sendq_push(&s_ws_sendq, work);
     if (allowed) s_ws_queue_in_flight++;
     xSemaphoreGive(s_ws_mutex);
-    if (!allowed) {
-        free(work->payload); free(work);
-        return ESP_ERR_INVALID_STATE;
-    }
-    esp_err_t err = httpd_queue_work(client->server, ws_send_work, work);
+    if (!queued) ws_work_free(work);
+    if (!allowed) return ESP_ERR_INVALID_STATE;
+
+    /* Wake the server even when the queue was full: the earlier wake-ups may
+     * be the ones that were lost.  From here `work` belongs to the queue. */
+    httpd_queue_work(client->server, ws_send_pending, NULL);
     if (xSemaphoreTake(s_ws_mutex, portMAX_DELAY) == pdTRUE) {
         s_ws_queue_in_flight--;
         xSemaphoreGive(s_ws_mutex);
     }
-    if (err != ESP_OK) {
-        free(work->payload);
-        free(work);
+    return queued ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+void log_stream_ws_server_stopping(httpd_handle_t server)
+{
+    if (!s_ws_mutex || !server) return;
+    for (;;) {
+        xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+        ws_clients_server_stopping(&s_ws_registry, server);
+        bool drained = s_ws_queue_in_flight == 0;
+        xSemaphoreGive(s_ws_mutex);
+        if (drained) break;
+        vTaskDelay(pdMS_TO_TICKS(1) ? pdMS_TO_TICKS(1) : 1);
     }
-    return err;
+    /* Nothing more is accepted for this server, so drop what still waits. */
+    bool matches;
+    ws_send_work_t *work;
+    while ((work = ws_work_next(&matches)) != NULL) ws_work_free(work);
+}
+
+void log_stream_ws_server_started(httpd_handle_t server)
+{
+    if (!s_ws_mutex || !server) return;
+    xSemaphoreTake(s_ws_mutex, portMAX_DELAY);
+    ws_clients_server_started(&s_ws_registry, server);
+    xSemaphoreGive(s_ws_mutex);
 }
 
 static esp_err_t ws_send_frame_internal(const char *payload_str, size_t len,
@@ -1195,6 +1225,17 @@ static esp_err_t logs_level_handler(httpd_req_t *req)
 
     /* Apply globally (wildcard "*" sets the default for all tags). */
     esp_log_level_set("*", new_level);
+    /* Writing the log file and sending the live log run through these, so
+     * their debug lines would each produce more log to write and send. */
+    if (new_level > ESP_LOG_INFO) {
+        static const char *const quiet[] = {
+            "vfs_fat", "httpd", "httpd_ws", "httpd_sess", "httpd_parse", "httpd_uri",
+        };
+        for (size_t i = 0; i < sizeof(quiet) / sizeof(quiet[0]); i++)
+            esp_log_level_set(quiet[i], ESP_LOG_INFO);
+    }
+    /* "*" also cleared the limit that the web server start puts on this tag. */
+    if (new_level > ESP_LOG_ERROR) esp_log_level_set("httpd_txrx", ESP_LOG_ERROR);
     s_current_level = new_level;
 
     ESP_LOGI(TAG, "global log level changed to %s", level_to_str(new_level));

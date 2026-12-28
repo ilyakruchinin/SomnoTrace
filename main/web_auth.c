@@ -332,16 +332,21 @@ static void clear_session_cookie(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Set-Cookie", s_cookie_hdr);
 }
 
-/* Drop every other connection, so nothing opened under the old password
- * (a log WebSocket, a keep-alive socket) outlives a change. */
+/* Drop every other connection, so nothing opened before a password change or
+ * a logout (a live WebSocket, a keep-alive socket) outlives it.
+ *
+ * Not httpd_sess_trigger_close(): it queues each close for the server thread
+ * in a mailbox of CONFIG_LWIP_UDP_RECVMBOX_SIZE messages.  This runs on that
+ * thread, so the mailbox cannot empty here and the closes beyond it are lost.
+ * After a shutdown the server finds each socket at its end and closes it. */
 static void close_other_sessions(httpd_req_t *req)
 {
-    int fds[24];
+    int fds[CONFIG_LWIP_MAX_SOCKETS];   /* more than the server can have open */
     size_t n = sizeof(fds) / sizeof(fds[0]);
     if (httpd_get_client_list(req->handle, &n, fds) != ESP_OK) return;
     int own = httpd_req_to_sockfd(req);
     for (size_t i = 0; i < n; i++) {
-        if (fds[i] != own) httpd_sess_trigger_close(req->handle, fds[i]);
+        if (fds[i] != own) shutdown(fds[i], SHUT_RDWR);
     }
 }
 
@@ -388,7 +393,7 @@ static esp_err_t gate(httpd_req_t *req)
     req->user_ctx = r->user_ctx;
 
     /* A WebSocket data frame arrives on a socket whose handshake already
-     * passed this gate; every password change closes all other sockets. */
+     * passed this gate; a password change or logout closes all other sockets. */
     if (r->is_websocket && req->method != HTTP_GET) return r->handler(req);
 
     auth_result_t a = authenticate(req);
@@ -491,8 +496,11 @@ static esp_err_t auth_logout_handler(httpd_req_t *req)
 {
     /* Ends every session, not just this one: tokens are stateless, so the
      * only way to revoke one is to change the key that signs them all. */
-    if (s_enabled && rotate_key() != ESP_OK) {
-        return send_json_status(req, "500 Internal Server Error", "{\"error\":\"storage\"}");
+    if (s_enabled) {
+        if (rotate_key() != ESP_OK) {
+            return send_json_status(req, "500 Internal Server Error", "{\"error\":\"storage\"}");
+        }
+        close_other_sessions(req);
     }
     clear_session_cookie(req);
     return send_json_status(req, "200 OK", "{\"ok\":true}");

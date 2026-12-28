@@ -27,6 +27,7 @@
 #include <stdint.h>
 
 #define WS_CLIENT_LIMIT 4
+#define WS_SENDQ_LIMIT  32
 
 typedef struct {
     void *server;
@@ -43,6 +44,19 @@ typedef struct {
     uint64_t last_generation;
     void *stopping_server;
 } ws_clients_t;
+
+/* Frames waiting for the HTTP server thread, oldest first.  Holds pointers
+ * only; whoever pops a frame owns it.  The caller serializes access. */
+typedef struct {
+    void *items[WS_SENDQ_LIMIT];
+    int head;
+    int count;
+} ws_sendq_t;
+
+/* False when the queue is full: the caller still owns the item. */
+bool ws_sendq_push(ws_sendq_t *q, void *item);
+/* The oldest item, or NULL when the queue is empty. */
+void *ws_sendq_pop(ws_sendq_t *q);
 
 bool ws_clients_add(ws_clients_t *clients, void *server, int fd,
                     ws_client_t *added, ws_client_t *evicted);

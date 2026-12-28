@@ -106,3 +106,20 @@ bool ws_clients_server_accepting(const ws_clients_t *clients, void *server)
 {
     return clients && server && clients->stopping_server != server;
 }
+
+bool ws_sendq_push(ws_sendq_t *q, void *item)
+{
+    if (!q || !item || q->count == WS_SENDQ_LIMIT) return false;
+    q->items[(q->head + q->count) % WS_SENDQ_LIMIT] = item;
+    q->count++;
+    return true;
+}
+
+void *ws_sendq_pop(ws_sendq_t *q)
+{
+    if (!q || q->count == 0) return NULL;
+    void *item = q->items[q->head];
+    q->head = (q->head + 1) % WS_SENDQ_LIMIT;
+    q->count--;
+    return item;
+}

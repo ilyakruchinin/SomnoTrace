@@ -75,7 +75,7 @@ closed straight after the handshake.
 |----------|------|------|--------|
 | `GET /api/auth/status` | public | – | `{"enabled":bool,"authenticated":bool}` (cookie only) |
 | `POST /api/auth/login` | public | `{"password":"…"}` | `200` + cookie · `401 wrong_password` · `429` |
-| `POST /api/auth/logout` | required | – | Rotates the signing key: **every** browser session ends. Clears the cookie. |
+| `POST /api/auth/logout` | required | – | Rotates the signing key: **every** browser session ends, and all other open connections are closed. Clears the cookie. |
 | `POST /api/auth/password` | required | `{"current":"…","new":"…"}` | Set (`new` 8–64 bytes, no control characters), change, or remove (`new` = `""`). `current` is required whenever a password is set, even with a valid session. `403 wrong_password` · `400 weak_password` · `429`. |
 
 Setting, changing or removing the password rotates the signing key (ending
@@ -139,7 +139,8 @@ full `erase_flash` + reflash) clears it, together with all other settings.
 - With a password set and no valid session, the page shows only a login
   screen. Any later `401` from a same-origin request (session expired, signed
   out elsewhere, password changed) brings the login screen back, and the log
-  WebSocket stops reconnecting.
+  WebSocket stops reconnecting. A page whose WebSocket was closed checks
+  `/api/auth/status` before it reconnects, so an idle one shows it too.
 - **Settings → Web Interface Password**: set, change or remove the password,
   and "Sign out on all devices". The card is hidden in SoftAP mode: the
   password should not be chosen over an open hotspot. A password that was
