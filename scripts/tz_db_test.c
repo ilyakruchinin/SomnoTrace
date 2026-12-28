@@ -22,6 +22,7 @@
  * (https://github.com/ilyakruchinin)." See the NOTICE file for details.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "tz_db.h"
@@ -115,6 +116,29 @@ static void test_lookup_refuses_bad_input(void)
           "the scan stops at json_len");
 }
 
+/* Cut the table at every length, in a buffer of exactly that length, so that
+ * AddressSanitizer sees any read past json_len. */
+static void test_lookup_never_reads_past_a_cut_table(void)
+{
+    static const char entry[] = "\"Etc/GMT-14\":\"<+14>-14\"";
+    const char *last = strstr(TABLE, entry);
+    CHECK(last != NULL, "the last entry is in the table");
+    if (!last) return;
+    size_t complete = (size_t)(last - TABLE) + strlen(entry);
+    for (size_t n = 1; n <= TABLE_LEN; n++) {
+        char out[64];
+        char *cut = malloc(n);
+        CHECK(cut != NULL, "malloc");
+        if (!cut) return;
+        memcpy(cut, TABLE, n);
+        CHECK(!tz_db_rule_for_name(cut, n, "Mars/Olympus", out, sizeof(out)),
+              "an absent name, at every cut");
+        CHECK(tz_db_rule_for_name(cut, n, "Etc/GMT-14", out, sizeof(out)) == (n >= complete),
+              "the last entry is found only when it is whole");
+        free(cut);
+    }
+}
+
 static void test_stale_rule_is_replaced(void)
 {
     char fresh[64];
@@ -144,6 +168,7 @@ int main(void)
     test_lookup_finds_each_entry();
     test_lookup_matches_the_whole_name();
     test_lookup_refuses_bad_input();
+    test_lookup_never_reads_past_a_cut_table();
     test_stale_rule_is_replaced();
 
     if (g_failures) {
