@@ -41,7 +41,7 @@ static int g_failures;
  * interesting range is covered by every exhaustive property below. */
 #define SWEEP_MAX_MS (SW_SPLIT_GAP_MS * 2)
 
-/* THE REGRESSION FOR #279.  Padding fabricates sample-and-hold waveform, so a
+/* THE REGRESSION FOR #279.  The EDF exporter holds values over padded positions, so a
  * gap long enough to split must never also be eligible to pad — otherwise a
  * radio dropout is rendered as ~10 s of continuous breathing, which scores as
  * physiology in OSCAR / SleepHQ.  This is the property, not the arithmetic:

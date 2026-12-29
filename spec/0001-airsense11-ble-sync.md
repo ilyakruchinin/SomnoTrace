@@ -3,7 +3,7 @@
 - **Status:** Draft
 - **Author(s):** Ilya Kruchinin (@ilyakruchinin)
 - **Created:** 2026-06-17
-- **Last updated:** 2026-06-24
+- **Last updated:** 2026-12-29
 - **Related specs:** `0002-edf-export.md`
 
 ## 1. Summary
@@ -87,6 +87,31 @@ IDLE -> CONNECTING -> WAIT_PASSKEY -> CONFIRMING -> PAIRED
 - **Credentials:** stored in NVS namespace `as11`: `client_id` (string),
   `master_pair_key` (hex string), `ble_addr`, `ble_name`.
 
+#### 4.3.1 Live recording and short transport gaps
+
+The native SNTv4 recording is authoritative. Compare consecutive machine
+StreamData start times using `sw_gap_action` in `main/session_gap.h`. Preserve
+the existing midnight rollover, jitter tolerance and split at 10,000 ms.
+Below the split threshold each lost 200 ms notification reserves five
+40 ms positions in both flow and pressure. Advance the normal 1 s SA2
+and 2 s PLD counters once per lost notification. Reserve a row only when due.
+
+- Write `SNT_MISSING` (i16 −32768) for lost values. Keep measured zeros.
+  A measured SpO₂ arriving later in the same 1 s bin remains available.
+- Split each affected stream into consecutive DATA_BLOCK runs. Bit 3 of
+  `block_flags` (`SNT4_BLOCK_TRANSPORT_GAP`, 0x0008) identifies rows due
+  during lost notifications. The block timestamp, period and count locate
+  the loss. All rows keep their original positions on the sample clock.
+  The flag does not imply a clock discontinuity.
+- Leave an ordinary unavailable device field unflagged. The 1 s flow envelope
+  ignores missing samples and marks both extrema missing for an empty second.
+  Derive exact loss duration from the raw flow stream.
+- Reserve space for the gap and returning packet together. Switch batches
+  when needed. If the storage queue cannot take the batch, split the session
+  to preserve the returning packet and its time.
+- Only [EDF generation](0002-edf-export.md#45-short-bluetooth-gaps) may
+  reconstruct held values. Existing recordings remain unchanged.
+
 ### 4.4 Error handling & edge cases
 
 - **Notification silently dropped:** If `CONFIG_BT_NIMBLE_GATT_SERVER` is
@@ -124,6 +149,9 @@ IDLE -> CONNECTING -> WAIT_PASSKEY -> CONFIRMING -> PAIRED
 - [x] Pairing credentials are saved to NVS.
 - [ ] Subsequent reconnection using stored credentials succeeds.
 - [ ] Therapy data can be pulled and exported to EDF.
+
+- [ ] A short loss preserves elapsed time and marks the missing positions
+  at each sample rate. A 10,000 ms start-to-start gap opens a new session.
 
 ## 6. Security / privacy considerations
 

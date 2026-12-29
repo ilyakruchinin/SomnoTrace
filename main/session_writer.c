@@ -60,6 +60,7 @@
 #include "session_writer.h"
 #include "session_graph.h"
 #include "session_gap.h"
+#include "session_batch.h"
 #include "session_detect.h"
 #include "session_stream_guard.h"
 #include "sd_storage.h"
@@ -151,9 +152,6 @@ typedef struct __attribute__((packed)) {
  * RAM than one larger buffer: it absorbs a slow card without ever letting
  * the producer block on I/O. */
 
-#define BRP_CAP              1500   /* 60 s @ 25 Hz, per channel */
-#define SA2_CAP               180   /* 180 s @ 1 Hz              */
-#define PLD_CAP               300   /* 600 s @ 0.5 Hz            */
 #define BRP_COMMIT_THRESHOLD 1400   /* hand off before clipping  */
 #define SW_BATCH_POOL           3
 
@@ -181,23 +179,6 @@ typedef struct __attribute__((packed)) {
 #define SW_STORAGE_QUEUE_LEN    24
 #define SW_POST_QUEUE_LEN        4
 #define MAX_SESSION_DIR_LEN    128
-
-/* ── Stream batch ─────────────────────────────────────────────────────
- * Immutable once handed to the storage worker.  Flow and pressure share
- * n_brp: they are appended in lockstep and must be written in lockstep. */
-
-typedef struct {
-    int16_t  brp_flow[BRP_CAP];
-    int16_t  brp_press[BRP_CAP];
-    uint32_t n_brp;
-    int16_t  sa2_hr[SA2_CAP];
-    int16_t  sa2_spo2[SA2_CAP];
-    uint32_t n_sa2;
-    int16_t  pld[PLD_CAP][12];
-    uint32_t n_pld;
-    int64_t  elapsed_us;      /* monotonic span covered by this batch */
-    int64_t  last_stream_us;
-} stream_batch_t;
 
 /* ── Storage worker commands ──────────────────────────────────────── */
 
@@ -267,15 +248,8 @@ struct session_writer {
     uint8_t  sa2_countdown;
     uint8_t  pld_countdown;
 
-    /* missing-packet compensation / hold-last-value cache */
     int64_t  prev_stream_ms;
     bool     prev_stream_ms_valid;
-    int16_t  last_flow, last_press;
-    bool     last_brp_valid;
-    int16_t  last_hr, last_spo2;
-    bool     last_hr_valid, last_spo2_valid;
-    int16_t  last_pld[12];
-    bool     last_pld_valid;
 
     /* ── stats (producer writes, worker reads at finalize) ────────── */
     uint32_t stream_notifications;
@@ -568,15 +542,6 @@ static bool write_cpap_overview_schemas(snt4_writer_t *w)
 
 /* ── Batch pool ───────────────────────────────────────────────────── */
 
-static void batch_reset(stream_batch_t *b)
-{
-    b->n_brp = 0;
-    b->n_sa2 = 0;
-    b->n_pld = 0;
-    b->elapsed_us = 0;
-    b->last_stream_us = 0;
-}
-
 static bool batch_pool_create(session_writer_t *s)
 {
     s->batch_pool = xQueueCreate(SW_BATCH_POOL, sizeof(stream_batch_t *));
@@ -831,19 +796,16 @@ static void storage_write_batch(session_writer_t *s, stream_batch_t *b)
 
     if (b->n_brp > 0) {
         int64_t f_t0 = base_us + (int64_t)s->flow.sample_count * 40000LL;
-        uint64_t f_dur = (uint64_t)b->n_brp * 40000ULL;
         const void *f_ptrs[1] = { b->brp_flow };
         const void *p_ptrs[1] = { b->brp_press };
-        if (snt4_writer_write_block(s->flow.w4, 1u, f_t0, f_dur, b->n_brp,
-                                    0u, SNT4_ENC_PLANAR_DELTA_VARINT,
-                                    k_sw_ch_flow, f_ptrs, 1) != 0) {
+        if (batch_write_runs(s->flow.w4, 1u, f_t0, 40000u, b->n_brp,
+                             b->brp_gap, k_sw_ch_flow, f_ptrs, 1) != 0) {
             io_fail(s, "flow write");
             lat_end(SW_OP_WRITE, t0);
             return;
         }
-        if (snt4_writer_write_block(s->press.w4, 1u, f_t0, f_dur, b->n_brp,
-                                    0u, SNT4_ENC_PLANAR_DELTA_VARINT,
-                                    k_sw_ch_press, p_ptrs, 1) != 0) {
+        if (batch_write_runs(s->press.w4, 1u, f_t0, 40000u, b->n_brp,
+                             b->brp_gap, k_sw_ch_press, p_ptrs, 1) != 0) {
             io_fail(s, "press write");
             lat_end(SW_OP_WRITE, t0);
             return;
@@ -891,11 +853,9 @@ static void storage_write_batch(session_writer_t *s, stream_batch_t *b)
 
     if (b->n_sa2 > 0) {
         int64_t s_t0 = base_us + (int64_t)s->sa2.sample_count * 1000000LL;
-        uint64_t s_dur = (uint64_t)b->n_sa2 * 1000000ULL;
         const void *sa2_ptrs[2] = { b->sa2_hr, b->sa2_spo2 };
-        if (snt4_writer_write_block(s->w_overview, 3u, s_t0, s_dur, b->n_sa2,
-                                    0u, SNT4_ENC_PLANAR_DELTA_VARINT,
-                                    k_sw_ch_sa2, sa2_ptrs, 2) != 0) {
+        if (batch_write_runs(s->w_overview, 3u, s_t0, 1000000u, b->n_sa2,
+                             b->sa2_gap, k_sw_ch_sa2, sa2_ptrs, 2) != 0) {
             io_fail(s, "sa2 write");
             lat_end(SW_OP_WRITE, t0);
             return;
@@ -912,10 +872,8 @@ static void storage_write_batch(session_writer_t *s, stream_batch_t *b)
         for (int c = 0; c < 12; c++)
             pld_ptrs[c] = s->scratch->pld_ch[c];
         int64_t p_t0 = base_us + (int64_t)s->pld_f.sample_count * 2000000LL;
-        uint64_t p_dur = (uint64_t)b->n_pld * 2000000ULL;
-        if (snt4_writer_write_block(s->w_overview, 2u, p_t0, p_dur, b->n_pld,
-                                    0u, SNT4_ENC_PLANAR_DELTA_VARINT,
-                                    k_sw_ch_pld, pld_ptrs, 12) != 0) {
+        if (batch_write_runs(s->w_overview, 2u, p_t0, 2000000u, b->n_pld,
+                             b->pld_gap, k_sw_ch_pld, pld_ptrs, 12) != 0) {
             io_fail(s, "pld write");
             lat_end(SW_OP_WRITE, t0);
             return;
@@ -2489,14 +2447,8 @@ void session_writer_on_stream_data_raw(const char *json, int len)
     s->stream_notifications++;
     stream_batch_t *b = s->fill;
 
-    /* ── Missing-packet compensation ───────────────────────────────
-     * Short gaps (< SW_SPLIT_GAP_MS) hold the previous value,
-     * absorbing AirSense 11 internal SD card write latency (cluster allocation,
-     * directory updates, flash erase/write stalls) without losing 25 Hz waveform
-     * phase. Long gaps (>= SW_SPLIT_GAP_MS) are true radio dropouts and are NOT padded:
-     * fabricated physiological data would manufacture artificial apneas in
-     * clinical scoring (OSCAR / SleepHQ). Beyond SW_SPLIT_GAP_MS the session
-     * is split. */
+    /* Preserve the grid and mark lost transport rows. Only the EDF
+     * exporter may substitute the previous value for these rows. */
     bool want_split = false;
     int64_t gap = 0;
     if (cur_stream_ms >= 0 && s->prev_stream_ms_valid) {
@@ -2506,51 +2458,21 @@ void session_writer_on_stream_data_raw(const char *json, int len)
         sw_gap_action_t action = sw_gap_action(gap, &missing);
         if (action != SW_GAP_NONE) {
             if (action == SW_GAP_PAD) {
-                ESP_LOGW(TAG, "StreamData gap: %lldms (%d missing notifications), "
-                         "inserting compensation", (long long)gap, missing);
+                ESP_LOGW(TAG, "StreamData gap: %lldms (%d missing notifications)",
+                         (long long)gap, missing);
                 s->gap_events++;
                 s->gap_missing_total += missing;
-
-                for (int m = 0; m < missing; m++) {
-                    uint32_t base = b->n_brp;
-                    if (base + 5 <= BRP_CAP && s->last_brp_valid) {
-                        for (int j = 0; j < 5; j++) {
-                            b->brp_flow[base + j] = s->last_flow;
-                            b->brp_press[base + j] = s->last_press;
-                        }
-                        b->n_brp = base + 5;
-                    } else if (s->last_brp_valid) {
-                        s->brp_dropped += 5;
+                uint32_t pairs = (uint32_t)(flow_n > press_n ? flow_n : press_n);
+                if (!batch_gap_fits(b, missing, pairs)) {
+                    if (!swap_and_enqueue_locked(s)) {
+                        /* The storage queue is saturated. Split rather than
+                         * dropping the returning packet or compressing time. */
+                        want_split = true;
                     }
+                    b = s->fill;
                 }
-                for (int m = 0; m < missing; m++) {
-                    if (s->sa2_countdown <= 1) {
-                        s->sa2_countdown = 5;
-                        if (b->n_sa2 < SA2_CAP) {
-                            b->sa2_hr[b->n_sa2] = s->last_hr_valid ? s->last_hr : SNT_MISSING;
-                            b->sa2_spo2[b->n_sa2] = s->last_spo2_valid ? s->last_spo2 : SNT_MISSING;
-                            b->n_sa2++;
-                        } else {
-                            s->sa2_dropped++;
-                        }
-                    } else {
-                        s->sa2_countdown--;
-                    }
-                }
-                for (int m = 0; m < missing; m++) {
-                    if (s->pld_countdown <= 1) {
-                        s->pld_countdown = 10;
-                        if (s->last_pld_valid && b->n_pld < PLD_CAP) {
-                            for (int k = 0; k < 12; k++)
-                                b->pld[b->n_pld][k] = s->last_pld[k];
-                            b->n_pld++;
-                        } else if (s->last_pld_valid) {
-                            s->pld_dropped++;
-                        }
-                    } else {
-                        s->pld_countdown--;
-                    }
-                }
+                if (!want_split)
+                    batch_append_gap(b, missing, &s->sa2_countdown, &s->pld_countdown);
             } else if (action == SW_GAP_SPLIT) {
                 /* Uncompensated discontinuity — record it honestly. */
                 int64_t offset_ms = s->start_epoch_ms > 0
@@ -2572,12 +2494,8 @@ void session_writer_on_stream_data_raw(const char *json, int len)
     }
 
     if (want_split) {
-        /* Split rather than emit a continuous-looking timeline across a
-         * radio drop.  .snt assumes uniform sampling, so a gap this large
-         * cannot be represented honestly inside one session without
-         * fabricating false physiological data. */
         xSemaphoreGive(s->fill_mutex);
-        ESP_LOGW(TAG, "splitting session at long gap (%lld ms)", (long long)gap);
+        ESP_LOGW(TAG, "splitting session at StreamData gap (%lld ms)", (long long)gap);
         /* Latch the incident for the deferred diagnostic pull (Phase C in
          * .ai/RECONNECT/PLAN.md).  A gap this large is either a
          * supervision-timeout drop (already latched by the disconnect
@@ -2586,7 +2504,7 @@ void session_writer_on_stream_data_raw(const char *json, int len)
          * diagnostics.  Collection itself never happens here — the split
          * path is mid-therapy and the new session must start streaming
          * immediately. */
-        as11_ble_incident_mark("long_gap");
+        if (gap >= SW_SPLIT_GAP_MS) as11_ble_incident_mark("long_gap");
         int64_t now_ms = sw_now_epoch_ms();
         int64_t end_epoch_ms = now_ms - gap;
         if (end_epoch_ms < s->start_epoch_ms) {
@@ -2618,11 +2536,6 @@ void session_writer_on_stream_data_raw(const char *json, int len)
             b->brp_press[base + j] = (j < press_n) ? press_vals[j] : SNT_MISSING;
         }
         b->n_brp = base + (uint32_t)added;
-        if (added > 0) {
-            s->last_flow = b->brp_flow[b->n_brp - 1];
-            s->last_press = b->brp_press[b->n_brp - 1];
-            s->last_brp_valid = true;
-        }
     }
 
     /* SA2: 1 Hz, decimated from the 5 Hz report. */
@@ -2635,12 +2548,10 @@ void session_writer_on_stream_data_raw(const char *json, int len)
         } else {
             s->sa2_dropped++;
         }
-        if (hr_found) { s->last_hr = hr_val; s->last_hr_valid = true; }
-        if (spo2_found) { s->last_spo2 = spo2_val; s->last_spo2_valid = true; }
     } else if (spo2_found && b->n_sa2 > 0) {
+        /* A measured SpO2 can still arrive in this 1 s bin after a lost
+         * tick. Keep it even if the pulse in that row remains missing. */
         b->sa2_spo2[b->n_sa2 - 1] = spo2_val;
-        s->last_spo2 = spo2_val;
-        s->last_spo2_valid = true;
     }
 
     /* PLD: 12 channels at 0.5 Hz, decimated from the 5 Hz report. */
@@ -2655,9 +2566,6 @@ void session_writer_on_stream_data_raw(const char *json, int len)
                 for (int k = 0; k < 12; k++)
                     b->pld[b->n_pld][k] = pld_found[k] ? pld_vals[k] : SNT_MISSING;
                 b->n_pld++;
-                for (int k = 0; k < 12; k++)
-                    s->last_pld[k] = b->pld[b->n_pld - 1][k];
-                s->last_pld_valid = true;
             } else {
                 s->pld_dropped++;
             }

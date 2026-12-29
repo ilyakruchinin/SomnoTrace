@@ -69,7 +69,7 @@ extern "C" {
 
 typedef enum {
     SW_GAP_NONE = 0,   /* jitter - append normally                          */
-    SW_GAP_PAD,        /* hold-last-value for `missing` notifications        */
+    SW_GAP_PAD,        /* reserve missing slots for lost packets            */
     SW_GAP_SPLIT,      /* a true dropout - finalise and start a new session  */
 } sw_gap_action_t;
 

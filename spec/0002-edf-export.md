@@ -3,7 +3,7 @@
 - **Status:** Draft
 - **Author(s):** Ilya Kruchinin (@ilyakruchinin)
 - **Created:** 2026-06-17
-- **Last updated:** 2026-06-29
+- **Last updated:** 2026-12-29
 - **Related specs:** `0001-airsense11-ble-sync.md`, `0003-o2ring-ble-sync.md`
 
 ## 1. Summary
@@ -268,6 +268,32 @@ domains:
      out of that day's mask events when a BRP file exported for the day before
      covers it. Uncertain cases keep the entry.
 
+### 4.5 Short Bluetooth gaps
+
+During EDF generation for live SNTv4 recordings, expand only the short
+transport gaps defined in [0001 §4.3.1](0001-airsense11-ble-sync.md#431-live-recording-and-short-transport-gaps).
+Use temporary decoded data and retain the source files unchanged. The
+compatibility behavior matches the earlier recorder's sample-and-hold.
+
+| EDF signal | Rule for a flagged row |
+| --- | --- |
+| BRP airflow and pressure | Repeat the preceding sample for each channel, including measured zero |
+| PLD | Repeat the previous row, preserving its unavailable fields |
+| SA2 | Keep real readings and fill only absent fields from the last available reading of that channel. A never-seen sensor stays unavailable |
+
+Keep the history within one recording, including across SNTv4 blocks and
+60 s EDF records. Read the prefix of a cropped window to recover its prior
+sample. Reset on a discontinuity. Reject a marked BRP run without a
+predecessor, a run lasting 10 s or longer, or a marked BRP or PLD block
+containing measured data. Do not clamp a lost flow sample to the negative
+limit. Unmarked rows follow the existing conversion rules, including
+historical files and ordinary unavailable channels.
+
+An EDF file alone cannot recover the original gap locations. Upload the
+native recording to SomnoClub directly. Never treat a flat region in an
+imported EDF as proof of packet loss. The noon mask-window rules in §4.3.5
+continue to apply independently.
+
 ## 5. Acceptance criteria
 
 - [x] STR.edf stats fields match AS11 firmware output (verified via
@@ -284,6 +310,12 @@ domains:
       fallback (2026-09-18).  See §4.3.5.
 - [ ] Multi-day STR.edf opens correctly in OSCAR.
 - [ ] BRP/PLD/SA2/EVE EDF files match AS11 SD card output.
+
+- [ ] Compare BRP, PLD and SA2 bytes against held-value fixtures, including a
+  gap spanning a record boundary and a window starting inside that gap.
+  Verify that reopening the native file still yields the missing markers.
+- [ ] Before release, check the generated files in OSCAR and SleepHQ using
+  synthetic recordings with short gaps and a separate long interruption.
 
 ## 6. Security / privacy considerations
 

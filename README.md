@@ -18,6 +18,15 @@
 
 ---
 
+**Airflow gaps on Series 11.** The native SNTv4 recording and direct
+SomnoClub upload preserve missing samples. For compatibility with existing
+EDF readers, SomnoTrace repeats the preceding values in the exported waveform
+during short Bluetooth dropouts. Those flat stretches are synthetic. Keep
+the native recording if you need the exact gaps. See the
+[EDF export rules](spec/0002-edf-export.md#45-short-bluetooth-gaps).
+
+---
+
 ## Key PAP features
 | Feature | Series 11 | Series 10 | Notes | Exclusive to SomnoTrace 💎 |
 |---------|-----------|-----------|-------|-------------------------|

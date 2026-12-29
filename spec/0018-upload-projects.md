@@ -68,6 +68,9 @@ different `destination_id` resets only that slot's ledger and history (new recor
 - `unit_id` = base32(HMAC-SHA256(slot `unit_salt`, `"<path>|<start>"`))[:26]: opaque, stable across retries,
   no serial or file name. `revision` increases when a unit's content changes after an accepted upload (for
   example raw PPG accepted later).
+- Send the native flow and overview, including their missing markers and
+  transport-gap flags ([0001 §4.3.1](0001-airsense11-ble-sync.md#431-live-recording-and-short-transport-gaps)).
+  EDF compatibility filling is confined to the export path.
 - Only finalized SNTv4 CPAP sessions with writer provenance are sent. `unit.session` is required for
   CPAP and absent for oximetry. Example: `{"start_reason":"event","stop_reason":"standby","recovered":false}`.
   Starts are `event` (TherapyStart) or `heuristic` (signal detection). Stops are `event` (TherapyStop),

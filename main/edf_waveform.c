@@ -22,6 +22,7 @@
  */
 
 #include "edf_waveform.h"
+#include "session_gap.h"
 
 static const char *TAG = "edf_wav";
 
@@ -348,6 +349,8 @@ typedef struct {
     const char *const *ch_names;
     int                n_ch;
     int16_t           *planar;
+    int16_t            previous[12];  /* per channel, scoped to this source */
+    uint32_t           brp_gap_samples;
     uint32_t           cap;
     uint32_t           len;
     uint32_t           pos;
@@ -369,7 +372,9 @@ static bool wav_v4_cur_open(wav_v4_cur_t *c, const char *path,
     memset(c, 0, sizeof(*c));
     c->stream_type = stream_type;
     c->ch_names = ch_names;
+    if (n_ch <= 0 || n_ch > 12) return false;
     c->n_ch = n_ch;
+    for (int i = 0; i < n_ch; i++) c->previous[i] = SNT_MISSING;
 
     if (out_total_samples) {
         snt4_reader_t *scan = snt4_reader_open(path);
@@ -403,76 +408,87 @@ static bool wav_v4_cur_open(wav_v4_cur_t *c, const char *path,
     return true;
 }
 
-static bool wav_v4_cur_skip(wav_v4_cur_t *c, uint32_t skip)
+/* Expand only producer-marked transport gaps, in the temporary EDF
+ * planes. Ordinary unavailable channels keep their original encoding.
+ * Decode skipped rows too: a mask window may start inside a lost packet. */
+static bool wav_v4_next_plane(wav_v4_cur_t *c)
 {
-    while (skip > 0 && !c->eof && !c->err) {
-        if (c->pos < c->len) {
-            uint32_t take = c->len - c->pos;
-            if (take > skip) take = skip;
-            c->pos += take;
-            skip -= take;
-            continue;
-        }
-        snt4_record_t rec;
+    snt4_record_t rec;
+    while (true) {
         snt4_iter_status_t st = snt4_reader_next(c->r, &rec);
-        if (st == SNT4_ITER_EOF) { if (snt4_reader_had_error(c->r)) c->err = true; else c->eof = true; break; }
-        if (st < 0) { c->err = true; break; }
-        if (st != SNT4_ITER_DATA_BLOCK || !rec.stream ||
-            strcmp(rec.stream->stream_type, c->stream_type) != 0 ||
-            rec.block.n_samples == 0)
-            continue;
-        if (rec.block.n_samples <= skip) {
-            skip -= rec.block.n_samples;
-            continue;
+        if (st == SNT4_ITER_EOF) {
+            c->eof = !snt4_reader_had_error(c->r);
+            return false;
         }
-        if (rec.block.n_samples > c->cap) {
-            int16_t *nb = heap_caps_realloc(c->planar,
-                (size_t)c->n_ch * rec.block.n_samples * sizeof(int16_t),
-                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (!nb) { c->err = true; break; }
-            c->planar = nb;
-            c->cap = rec.block.n_samples;
-        }
-        void *ptrs[12];
-        for (int i = 0; i < c->n_ch; i++) ptrs[i] = c->planar + (size_t)i * c->cap;
-        if (snt4_reader_decode_channels(&rec, c->ch_names, ptrs, c->n_ch) != 0) {
-            c->err = true; break;
-        }
-        c->len = rec.block.n_samples;
-        c->pos = skip;
-        skip = 0;
+        if (st < 0) return false;
+        if (st == SNT4_ITER_DATA_BLOCK && rec.stream &&
+            strcmp(rec.stream->stream_type, c->stream_type) == 0 &&
+            rec.block.n_samples > 0) break;
     }
-    return !c->err;
+    uint32_t n = rec.block.n_samples;
+    if (n > c->cap) {
+        int16_t *nb = heap_caps_realloc(c->planar, (size_t)c->n_ch * n * sizeof(int16_t),
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!nb) return false;
+        c->planar = nb;
+        c->cap = n;
+    }
+    void *ptrs[12];
+    for (int i = 0; i < c->n_ch; i++) ptrs[i] = c->planar + (size_t)i * c->cap;
+    if (snt4_reader_decode_channels(&rec, c->ch_names, ptrs, c->n_ch) != 0) return false;
+
+    bool gap = (rec.block.block_flags & SNT4_BLOCK_TRANSPORT_GAP) != 0;
+    bool brp = !strcmp(c->stream_type, "cpap.flow") || !strcmp(c->stream_type, "cpap.press");
+    bool sa2 = !strcmp(c->stream_type, "cpap.sa2");
+    if (rec.block.block_flags & SNT4_BLOCK_DISCONTINUITY) {
+        for (int i = 0; i < c->n_ch; i++) c->previous[i] = SNT_MISSING;
+        c->brp_gap_samples = 0;
+    }
+    if (gap && brp) {
+        /* Never turn a leading, corrupt or long gap into a saturated breath. */
+        if (c->previous[0] == SNT_MISSING ||
+            n >= SW_SPLIT_GAP_MS / 40u - c->brp_gap_samples) return false;
+        c->brp_gap_samples += n;
+    } else {
+        c->brp_gap_samples = 0;
+    }
+    for (int ch = 0; ch < c->n_ch; ch++) {
+        int16_t *values = ptrs[ch];
+        if (sa2) {
+            /* A later SpO2 reading can share a lost tick's 1 s bin.
+             * Retain real readings and hold each available channel independently. */
+            for (uint32_t i = 0; i < n; i++) {
+                if (values[i] != SNT_MISSING) c->previous[ch] = values[i];
+                else if (gap) values[i] = c->previous[ch];
+            }
+        } else if (gap) {
+            for (uint32_t i = 0; i < n; i++) {
+                if (values[i] != SNT_MISSING) return false;
+                values[i] = c->previous[ch];
+            }
+        } else {
+            c->previous[ch] = values[n - 1];
+        }
+    }
+    c->pos = 0;
+    c->len = n;
+    return true;
 }
 
 static int wav_v4_cur_read(wav_v4_cur_t *c, int16_t *out, int stride, int off, int want)
 {
     int got = 0;
     while (got < want && !c->eof && !c->err) {
-        if (c->pos >= c->len) {
-            c->pos = c->len = 0;
-            snt4_record_t rec;
-            snt4_iter_status_t st = snt4_reader_next(c->r, &rec);
-            if (st == SNT4_ITER_EOF) { if (snt4_reader_had_error(c->r)) c->err = true; else c->eof = true; break; }
-            if (st < 0) { c->err = true; break; }
-            if (st != SNT4_ITER_DATA_BLOCK || !rec.stream ||
-                strcmp(rec.stream->stream_type, c->stream_type) != 0 ||
-                rec.block.n_samples == 0)
-                continue;
-            if (rec.block.n_samples > c->cap) {
-                int16_t *nb = heap_caps_realloc(c->planar,
-                    (size_t)c->n_ch * rec.block.n_samples * sizeof(int16_t),
-                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-                if (!nb) { c->err = true; break; }
-                c->planar = nb;
-                c->cap = rec.block.n_samples;
-            }
-            void *ptrs[12];
-            for (int i = 0; i < c->n_ch; i++) ptrs[i] = c->planar + (size_t)i * c->cap;
-            if (snt4_reader_decode_channels(&rec, c->ch_names, ptrs, c->n_ch) != 0) {
-                c->err = true; break;
-            }
-            c->len = rec.block.n_samples;
+        if (c->pos >= c->len && !wav_v4_next_plane(c)) {
+            c->err = !c->eof;
+            break;
+        }
+        if (!out) {
+            uint32_t skip = c->len - c->pos;
+            if (skip > (uint32_t)(want - got)) skip = (uint32_t)(want - got);
+            c->pos += skip;
+            got += (int)skip;
+            continue;
         }
         while (got < want && c->pos < c->len) {
             for (int ch = 0; ch < c->n_ch; ch++)
@@ -625,8 +641,8 @@ static esp_err_t edf_convert_snt4_to_edf(const char *open1, const char *snt_path
     }
 
     if (skip_samples > 0) {
-        wav_v4_cur_skip(&c1, skip_samples);
-        if (snt_path2) wav_v4_cur_skip(&c2, skip_samples);
+        wav_v4_cur_read(&c1, NULL, 0, 0, skip_samples);
+        if (snt_path2) wav_v4_cur_read(&c2, NULL, 0, 0, skip_samples);
     }
 
     char tmp_path[380];

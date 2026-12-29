@@ -94,6 +94,7 @@ static void *test_cjson_alloc_failure(size_t size)
 #include <stdlib.h>
 #include <string.h>
 #include "snt4_writer.h"
+#include "session_batch.h"
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -4194,11 +4195,98 @@ static void test_str_skips_corrupt_and_empty_spools(void)
     cJSON_Delete(ident);
 }
 
-static void test_snt4_v2_differential(void)
+/* Decode through the same cursor used to cut EDF mask windows. */
+static void test_gap_export_guards(void)
+{
+    static const snt4_channel_desc_t ch[] = {
+        { .name = "flow", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 }
+    };
+    static const char *names[] = {"flow"};
+    const uint16_t lost = SNT4_BLOCK_TRANSPORT_GAP;
+    const struct {
+        uint16_t first_flags, next_flags;
+        int16_t first, next;
+        int count;
+        bool ok;
+    } cases[] = {
+        {0, 0, 12, SNT_MISSING, 5, true}, /* ordinary missing stays missing */
+        {0, lost, 0, SNT_MISSING, 245, true},
+        {lost, 0, SNT_MISSING, 10, 5, false}, /* no previous value */
+        {0, lost, 12, 8, 5, false}, /* contradictory provenance */
+        {0, lost | SNT4_BLOCK_DISCONTINUITY, 12, SNT_MISSING, 5, false},
+        {0, lost, 12, SNT_MISSING, 250, false}
+    };
+    for (unsigned k = 0; k < sizeof(cases)/sizeof(*cases); k++) {
+        char path[400];
+        snprintf(path, sizeof(path), "%s/guard%u_flow.snt", g_root, k);
+        snt4_writer_t *w = snt4_writer_open(path, false);
+        CHECK(w && snt4_writer_write_schema(w, 1, 0,
+            "{\"stream_type\":\"cpap.flow\",\"kind\":\"periodic\",\"period_us\":[40000,1],"
+            "\"default_encoding\":1,\"channels\":[{\"name\":\"flow\",\"dtype\":\"i16\","
+            "\"scale\":0.6,\"missing\":-32768}]}") == 0, "guard schema");
+        int16_t v[250];
+        const void *planes[] = {v};
+        v[0] = cases[k].first;
+        CHECK(snt4_writer_write_block(w, 1, 1000000, 40000, 1, cases[k].first_flags,
+              1, ch, planes, 1) == 0, "guard start");
+        int n = cases[k].count;
+        for (int i = 0; i < n; i++) v[i] = cases[k].next;
+        CHECK(snt4_writer_write_block(w, 1, 1040000, n*40000ULL, n, cases[k].next_flags,
+              1, ch, planes, 1) == 0, "guard next");
+        CHECK(snt4_writer_close(w) == 0, "guard close");
+        wav_v4_cur_t cur;
+        CHECK(wav_v4_cur_open(&cur, path, "cpap.flow", names, 1, NULL, NULL), "guard open");
+        int16_t result[251];
+        int got = wav_v4_cur_read(&cur, result, 1, 0, n+1);
+        CHECK(cur.err == !cases[k].ok, "guard %u", k);
+        if (cases[k].ok)
+            CHECK(got == n+1 && result[n] == (cases[k].next_flags ? cases[k].first : cases[k].next),
+                  "missing provenance %u", k);
+        wav_v4_cur_close(&cur);
+    }
+}
+
+static void test_gap_cadences(void)
+{
+    stream_batch_t *b = calloc(1, sizeof(*b));
+    CHECK(b != NULL, "gap batch");
+    b->n_brp = BRP_CAP - 250;
+    CHECK(batch_gap_fits(b, 49, 5), "last possible exact fit");
+    b->n_brp++;
+    CHECK(!batch_gap_fits(b, 49, 5), "reserve room for the returning packet");
+    for (int ms = 300; ms < SW_SPLIT_GAP_MS; ms += 100) {
+        int lost = 0;
+        CHECK(sw_gap_action(ms, &lost) == SW_GAP_PAD, "expected short gap");
+        for (int phase = 0; phase < 10; phase++) {
+            batch_reset(b);
+            uint8_t sa = 5 - phase % 5, pl = 10 - phase;
+            batch_append_gap(b, lost, &sa, &pl);
+            CHECK(b->n_brp == 5u * lost && b->n_sa2 == (phase % 5 + lost) / 5u &&
+                  b->n_pld == (phase + lost) / 10u, "gap cadence");
+            CHECK(sa == 5 - (phase + lost) % 5 && pl == 10 - (phase + lost) % 10, "return phase");
+            CHECK(batch_is_gap(b->brp_gap, b->n_brp-1) && !batch_is_gap(b->brp_gap, b->n_brp),
+                  "returning packet must remain real");
+        }
+    }
+    for (unsigned i = 0; i < b->n_brp; i++)
+        CHECK(b->brp_flow[i] == SNT_MISSING && b->brp_press[i] == SNT_MISSING, "BRP lost");
+    for (unsigned i = 0; i < b->n_sa2; i++)
+        CHECK(b->sa2_hr[i] == SNT_MISSING && b->sa2_spo2[i] == SNT_MISSING &&
+              batch_is_gap(b->sa2_gap, i), "SA2 lost");
+    for (unsigned i = 0; i < b->n_pld; i++)
+        for (int c = 0; c < 12; c++)
+            CHECK(b->pld[i][c] == SNT_MISSING && batch_is_gap(b->pld_gap, i), "PLD lost");
+    batch_reset(b);
+    CHECK(!batch_is_gap(b->brp_gap, 0) && !batch_is_gap(b->sa2_gap, 0) &&
+          !batch_is_gap(b->pld_gap, 0), "recycled batch cleared");
+    free(b);
+}
+
+static void compare_snt4_v2(bool gap)
 {
     char d2[360], d4[360], edf2[400], edf4[400], p[420];
-    snprintf(d2, sizeof(d2), "%s/diff_v2", g_root);
-    snprintf(d4, sizeof(d4), "%s/diff_v4", g_root);
+    snprintf(d2, sizeof(d2), "%s/diff_v2%s", g_root, gap ? "_gap" : "");
+    snprintf(d4, sizeof(d4), "%s/diff_v4%s", g_root, gap ? "_gap" : "");
     mkdir(d2, 0755); mkdir(d4, 0755);
 
     const int n_brp = 3000;
@@ -4235,6 +4323,25 @@ static void test_snt4_v2_differential(void)
         }
     }
 
+    /* Legacy capture held each channel over [58,62), across an EDF record
+     * boundary. A second loss follows a genuine zero flow sample. */
+    if (gap) {
+        for (int i = 1450; i < 1550; i++) {
+            flow[i] = flow[1449];
+            press[i] = press[1449];
+        }
+        flow[1999] = 0;
+        for (int i = 2000; i < 2005; i++) {
+            flow[i] = flow[1999];
+            press[i] = press[1999];
+        }
+        for (int i = 58; i < 62; i++)
+            memcpy(sa2_inter + 2*i, sa2_inter + 2*57, 2*sizeof(int16_t));
+        sa2_inter[2*61+1] = 9900; /* measured SpO2 within the last second */
+        for (int i = 29; i < 31; i++)
+            memcpy(pld_inter + 12*i, pld_inter + 12*28, 12*sizeof(int16_t));
+    }
+
     /* Write SNTv2 files */
     FILE *f;
     snt_header_t h = { .magic = SNT_MAGIC, .version = 2, .tier = SNT_TIER_RAW,
@@ -4258,6 +4365,26 @@ static void test_snt4_v2_differential(void)
     h.n_channels = 12; h.sample_hz_x10 = 5; h.sample_count = n_pld;
     fwrite(&h, 1, sizeof(h), f); fwrite(pld_inter, 2, n_pld * 12, f); fclose(f);
 
+    /* Native SNTv4 stores only the missing positions, without held data. */
+    uint8_t brp_gap[375] = {0}, sa_gap[15] = {0}, pl_gap[8] = {0};
+    if (gap) {
+        for (int i = 0; i < n_brp; i++) {
+            if ((i >= 1450 && i < 1550) || (i >= 2000 && i < 2005)) {
+                batch_mark_gap(brp_gap, i);
+                flow[i] = press[i] = SNT_MISSING;
+            }
+        }
+        for (int i = 58; i < 62; i++) {
+            batch_mark_gap(sa_gap, i);
+            sa2_pu[i] = sa2_sp[i] = SNT_MISSING;
+        }
+        sa2_sp[61] = 9900;
+        for (int i = 29; i < 31; i++) {
+            batch_mark_gap(pl_gap, i);
+            for (int c = 0; c < 12; c++) pld_pl[c*n_pld+i] = SNT_MISSING;
+        }
+    }
+
     /* Write matching SNTv4 files */
     static const snt4_channel_desc_t cf[1] = {{ .name = "flow", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 }};
     static const snt4_channel_desc_t cp[1] = {{ .name = "press", .dtype = SNT4_DTYPE_I16, .encoding_override = -1 }};
@@ -4280,18 +4407,18 @@ static void test_snt4_v2_differential(void)
     snt4_writer_t *w = snt4_writer_open(p, false);
     CHECK(w && snt4_writer_write_schema(w, 1u, 0u,
         "{\"stream_type\":\"cpap.flow\",\"kind\":\"periodic\",\"period_us\":[40000,1],"
-        "\"default_encoding\":1,\"channels\":[{\"name\":\"flow\",\"dtype\":\"i16\",\"scale\":0.6}]}") == 0, "v4 flow schema");
+        "\"default_encoding\":1,\"channels\":[{\"name\":\"flow\",\"dtype\":\"i16\",\"scale\":0.6,\"missing\":-32768}]}") == 0, "v4 flow schema");
     const void *pf[1] = { flow };
-    CHECK(snt4_writer_write_block(w, 1u, t0_us, (uint64_t)n_brp * 40000ULL, n_brp, 0u, 1u, cf, pf, 1) == 0, "v4 flow blk");
+    CHECK(batch_write_runs(w, 1, t0_us, 40000, n_brp, brp_gap, cf, pf, 1) == 0, "v4 flow blk");
     CHECK(snt4_writer_close(w) == 0, "v4 flow close");
 
     snprintf(p, sizeof(p), "%s/s_press.snt", d4);
     w = snt4_writer_open(p, false);
     CHECK(w && snt4_writer_write_schema(w, 1u, 0u,
         "{\"stream_type\":\"cpap.press\",\"kind\":\"periodic\",\"period_us\":[40000,1],"
-        "\"default_encoding\":1,\"channels\":[{\"name\":\"press\",\"dtype\":\"i16\",\"scale\":0.01}]}") == 0, "v4 press schema");
+        "\"default_encoding\":1,\"channels\":[{\"name\":\"press\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768}]}") == 0, "v4 press schema");
     const void *pp[1] = { press };
-    CHECK(snt4_writer_write_block(w, 1u, t0_us, (uint64_t)n_brp * 40000ULL, n_brp, 0u, 1u, cp, pp, 1) == 0, "v4 press blk");
+    CHECK(batch_write_runs(w, 1, t0_us, 40000, n_brp, brp_gap, cp, pp, 1) == 0, "v4 press blk");
     CHECK(snt4_writer_close(w) == 0, "v4 press close");
 
     snprintf(p, sizeof(p), "%s/s_overview.snt", d4);
@@ -4300,27 +4427,27 @@ static void test_snt4_v2_differential(void)
     CHECK(snt4_writer_write_schema(w, 2u, 0u,
         "{\"stream_type\":\"cpap.pld\",\"kind\":\"periodic\",\"period_us\":[2000000,1],"
         "\"default_encoding\":1,\"channels\":["
-        "{\"name\":\"mask_press\",\"dtype\":\"i16\",\"scale\":0.01},"
-        "{\"name\":\"therapy_press\",\"dtype\":\"i16\",\"scale\":0.01},"
-        "{\"name\":\"epr_press\",\"dtype\":\"i16\",\"scale\":0.01},"
-        "{\"name\":\"leak\",\"dtype\":\"i16\",\"scale\":0.6},"
-        "{\"name\":\"resp_rate\",\"dtype\":\"i16\",\"scale\":0.01},"
-        "{\"name\":\"tid_vol\",\"dtype\":\"i16\",\"scale\":0.01},"
-        "{\"name\":\"min_vent\",\"dtype\":\"i16\",\"scale\":0.01},"
-        "{\"name\":\"tgt_vent\",\"dtype\":\"i16\",\"scale\":0.01},"
-        "{\"name\":\"ie_ratio\",\"dtype\":\"i16\",\"scale\":0.01},"
-        "{\"name\":\"snore\",\"dtype\":\"i16\",\"scale\":0.01},"
-        "{\"name\":\"flow_lim\",\"dtype\":\"i16\",\"scale\":0.01},"
-        "{\"name\":\"insp_time\",\"dtype\":\"i16\",\"scale\":0.01}]}") == 0, "v4 pld schema");
+        "{\"name\":\"mask_press\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"therapy_press\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"epr_press\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"leak\",\"dtype\":\"i16\",\"scale\":0.6,\"missing\":-32768},"
+        "{\"name\":\"resp_rate\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"tid_vol\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"min_vent\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"tgt_vent\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"ie_ratio\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"snore\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"flow_lim\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"insp_time\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768}]}") == 0, "v4 pld schema");
     CHECK(snt4_writer_write_schema(w, 3u, 0u,
         "{\"stream_type\":\"cpap.sa2\",\"kind\":\"periodic\",\"period_us\":[1000000,1],"
         "\"default_encoding\":1,\"channels\":["
-        "{\"name\":\"pulse\",\"dtype\":\"i16\",\"scale\":0.01},"
-        "{\"name\":\"spo2\",\"dtype\":\"i16\",\"scale\":0.01}]}") == 0, "v4 sa2 schema");
+        "{\"name\":\"pulse\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768},"
+        "{\"name\":\"spo2\",\"dtype\":\"i16\",\"scale\":0.01,\"missing\":-32768}]}") == 0, "v4 sa2 schema");
     const void *ppld[12], *psa2[2] = { sa2_pu, sa2_sp };
     for (int c = 0; c < 12; c++) ppld[c] = pld_pl + (size_t)c * n_pld;
-    CHECK(snt4_writer_write_block(w, 2u, t0_us, (uint64_t)n_pld * 2000000ULL, n_pld, 0u, 1u, cpld, ppld, 12) == 0, "v4 pld blk");
-    CHECK(snt4_writer_write_block(w, 3u, t0_us, (uint64_t)n_sa2 * 1000000ULL, n_sa2, 0u, 1u, cs, psa2, 2) == 0, "v4 sa2 blk");
+    CHECK(batch_write_runs(w, 2, t0_us, 2000000, n_pld, pl_gap, cpld, ppld, 12) == 0, "v4 pld blk");
+    CHECK(batch_write_runs(w, 3, t0_us, 1000000, n_sa2, sa_gap, cs, psa2, 2) == 0, "v4 sa2 blk");
     CHECK(snt4_writer_close(w) == 0, "v4 ov close");
 
     /* Differential BRP, SA2, PLD EDF byte comparison */
@@ -4338,6 +4465,39 @@ static void test_snt4_v2_differential(void)
     uint8_t *b2 = read_file(edf2, &l2), *b4 = read_file(edf4, &l4);
     CHECK(b2 && b4 && l2 == l4 && memcmp(b2, b4, l2) == 0, "BRP SNTv4 vs SNTv2 byte-identical");
     free(b2); free(b4);
+
+    if (gap) {
+        /* Starting an export inside a gap must pick up the preceding sample. */
+        CHECK(edf_convert_snt_to_edf(f2p, edf2, "P", "R", "08.07.26", "22.01.00",
+              brp_sigs, 2, "60.00", NULL, 1500, 0, p2p) == ESP_OK, "v2 cropped");
+        CHECK(edf_convert_snt_to_edf(f4p, edf4, "P", "R", "08.07.26", "22.01.00",
+              brp_sigs, 2, "60.00", NULL, 1500, 0, p4p) == ESP_OK, "v4 cropped");
+        b2 = read_file(edf2, &l2); b4 = read_file(edf4, &l4);
+        CHECK(b2 && b4 && l2 == l4 && memcmp(b2, b4, l2) == 0, "cropped BRP parity");
+        free(b2); free(b4);
+
+        snt4_reader_t *r = snt4_reader_open(f4p);
+        CHECK(r != NULL, "native flow after export");
+        snt4_record_t rec;
+        unsigned offset = 0, lost = 0;
+        while (snt4_reader_next(r, &rec) > 0) {
+            if (rec.type != SNT4_REC_DATA_BLOCK) continue;
+            CHECK(rec.block.start_epoch_us == t0_us + offset * 40000LL, "native block time");
+            bool marked = (rec.block.block_flags & SNT4_BLOCK_TRANSPORT_GAP) != 0;
+            int16_t *v = malloc(rec.block.n_samples * sizeof(*v));
+            void *ptrs[] = {v};
+            const char *names[] = {"flow"};
+            CHECK(v && snt4_reader_decode_channels(&rec, names, ptrs, 1) == 0, "decode native");
+            for (unsigned k = 0; k < rec.block.n_samples; k++, offset++) {
+                CHECK(offset < (unsigned)n_brp && v[k] == flow[offset], "native values unchanged");
+                CHECK(marked == (v[k] == SNT_MISSING), "gap boundaries");
+                lost += marked;
+            }
+            free(v);
+        }
+        CHECK(!snt4_reader_had_error(r) && offset == 3000 && lost == 105, "native coverage");
+        snt4_reader_close(r);
+    }
 
     static const edf_signal_def_t sa2_sigs[2] = {
         { .label = "Pulse.1s", .unit = "bpm", .phys_min = 0.0, .phys_max = 300.0, .dig_min = 0, .dig_max = 300, .invalid_passthrough = true },
@@ -4361,6 +4521,9 @@ static void test_snt4_v2_differential(void)
     free(flow); free(press); free(sa2_pu); free(sa2_sp);
     free(sa2_inter); free(pld_pl); free(pld_inter);
 }
+
+static void test_snt4_v2_differential(void) { compare_snt4_v2(false); }
+static void test_snt4_gap_export(void) { compare_snt4_v2(true); }
 
 /* Settings for uploads: each session's own capture, or the day's imported
  * record when no session has one.  Never both in one day. */
@@ -4584,6 +4747,9 @@ int main(void)
         test_str_skips_corrupt_and_empty_spools, NULL);
     run("SNTv4 produces byte-identical BRP/SA2/PLD EDFs to SNTv2",
         test_snt4_v2_differential, NULL);
+    run("EDF holds only marked short gaps within one recording", test_gap_export_guards, NULL);
+    run("short transport gaps preserve all sample clocks", test_gap_cadences, NULL);
+    run("native gaps reproduce legacy BRP/SA2/PLD EDF bytes", test_snt4_gap_export, NULL);
 
     run("uploads take each session's own settings, never mixed with a daily record",
         test_session_settings_for_upload, NULL);

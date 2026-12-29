@@ -52,6 +52,8 @@ extern "C" {
 #define SNT4_BLOCK_DISCONTINUITY  (1u << 0)
 #define SNT4_BLOCK_FIFO_OVERFLOW  (1u << 1)
 #define SNT4_BLOCK_CLOCK_UNSYNCED (1u << 2)
+/* Live CPAP only. Every row in this block represents lost StreamData. */
+#define SNT4_BLOCK_TRANSPORT_GAP  (1u << 3)
 
 #define SNT4_ENC_RAW                 0u
 #define SNT4_ENC_PLANAR_DELTA_VARINT 1u
