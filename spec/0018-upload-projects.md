@@ -3,7 +3,7 @@
 - **Status:** Implemented
 - **Author(s):** Ilya Kruchinin (@ilyakruchinin)
 - **Created:** 2026-12-08
-- **Last updated:** 2026-12-23
+- **Last updated:** 2026-12-29
 - **Related specs:** `0004-upload-smb.md`, `0005-upload-sleephq.md`, `0017-live-ppg-recording-and-format.md`
 
 ## 1. Summary
@@ -59,6 +59,12 @@ different `destination_id` resets only that slot's ledger and history (new recor
 | `ox` | `vitals` → `oximetry/recordings/<recording_id>/generations/<gen>/data/vitals.snt` |
 | `ox` with raw PPG | `vitals` as above + `raw_ppg` → `raw_ppg_<recording_id>.snt`, only when the destination's status says `accept.ppg` and the recording ended after `ppg_min_end` |
 
+- **What a unit is.** One recording by one device on one clock. `start` is the beginning of the first row and
+  `end` the end of the last row of its main stream: `cpap.flow` for CPAP, `ox.vitals` for a ring. All other
+  sampled streams lie inside this interval, apart from the length of a packet or a short stall (120 s at
+  most). SomnoTrace guarantees this before upload; the destination's wider margin of 1 h is only a safety
+  net. The full contract is §36 of the destination's `MCP-API-SHARING-ARCHITECTURE-v1.2.md`. How a ring
+  recording meets it: `0017-live-ppg-recording-and-format.md` §4.3.
 - `unit_id` = base32(HMAC-SHA256(slot `unit_salt`, `"<path>|<start>"`))[:26]: opaque, stable across retries,
   no serial or file name. `revision` increases when a unit's content changes after an accepted upload (for
   example raw PPG accepted later).
@@ -242,6 +248,8 @@ paired with and that ring's advertised name is a Wellue/Viatom ring model (`O2Ri
   fixed options and bounded numbers, so it cannot carry a serial.
 
 ## 7. Changelog
+
+- 2026-12-29: §4.2 states what a unit is and links to the contract. No change in behaviour.
 
 - 2026-12-23: `settings/2` replaces `settings/1`: every therapy mode with its own settings, comfort and equipment settings, one file per session from that session's own capture, and `aircurve11`. Series 11 only.
 

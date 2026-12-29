@@ -27,6 +27,7 @@ that is wanted; nothing here depends on running there.
 | `scripts/upload_ox_test.c` | oximetry upload-state store (`components/uploader/upload_ox.c`): >64 recordings, reboot persistence, fingerprint reset, deleted-recording eviction, legacy `oximetry.json` migration. Re-execs itself so a "reboot" really drops statics; needs real cJSON |
 | `scripts/edf_gen_test.c` | `#include`s the five `edf_*.c` modules — tests the real converter end to end (SNT files in, EDF bytes out) |
 | `scripts/dashboard_panel_test.js` | Exercises the dashboard's PLD parsing and missing/zero/loading states; requires Node.js. |
+| `scripts/oximetry_live_guard_test.c` | When a live ring recording opens, continues and ends (`main/oximetry_live_guard.c`), also against the shared examples `spec/test-vectors/ring-unit-v1.json`. Needs real cJSON |
 | `scripts/as11_time_test.c` | AS11 epoch / noon-day arithmetic |
 | `scripts/as11_events_test.c` | AS11 event parser and lifecycle state machine (`main/as11_events.c`) |
 | `scripts/bridge_indicator_test.c` | Bridge LCD status: pairing, connection epochs, card Wi-Fi and stale status. |

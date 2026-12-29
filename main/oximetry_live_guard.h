@@ -31,13 +31,11 @@
 extern "C" {
 #endif
 
-/* Consecutive 1 Hz ticks with worn=true, invalid vitals, and zero PPG samples
- * before a not-yet-opened session declares charger/idle standby instead of
- * holding a BLE link indefinitely. */
+/* Seconds without a sign of life before a worn ring counts as idle (charger,
+ * dead sensor) instead of holding a BLE link indefinitely. */
 #define OX_LIVE_NO_SIGNAL_STANDBY_S   15u
 
-/* Consecutive 1 Hz ticks with invalid vitals and zero PPG samples inside an
- * active live-PPG session before treating the stream as dead/off-finger. */
+/* Seconds without a sign of life before an open recording ends. */
 #define OX_LIVE_DEAD_STREAM_TIMEOUT_S 90u
 
 /* Wellue batteryState enum shared across Gen1 (0x17[8] / 0x1B[4]) and Gen2
@@ -62,37 +60,45 @@ bool ox_legacy_rt_param_worn(uint8_t bat_state, uint8_t sensor_state);
  * 3 = sensor fault / leftover file handle), payload[12] = batteryState. */
 bool ox_oxyii_rt_param_worn(uint8_t bat_state, uint8_t sensor_state);
 
-/* True when a live-PPG session may open its SD files on this tick: requires
- * either valid vitals or at least one raw optical PPG sample so phantom
- * worn flags with dead sensors never create empty recordings. */
-bool ox_live_should_open(bool vitals_valid, uint32_t ppg_samples);
-
-/* True when a paused session holds real captured signal worth resuming across
- * a toilet break or transient BLE drop (even during initial SpO2 warmup once
- * raw PPG samples have been written).  Zero-vital + zero-PPG shells are
- * discarded so they cannot hijack a later night's start time or noon-day. */
-bool ox_live_can_keep_paused(uint32_t valid_metrics_rows, uint32_t raw_ppg_samples);
+/* True when a paused session holds real vitals worth resuming across a toilet
+ * break or transient BLE drop.  Empty shells are discarded so they cannot
+ * hijack a later night's start time or noon-day. */
+bool ox_live_can_keep_paused(uint32_t valid_metrics_rows);
 
 /* True when a finished live session has enough valid vitals to run canonical
  * SNTv4 conversion. */
 bool ox_live_can_finalize(uint32_t total_metrics_rows, uint32_t valid_metrics_rows);
 
 typedef enum {
-    OX_LIVE_TICK_WARMING = 0,  /* Worn, waiting for first valid vitals or PPG */
-    OX_LIVE_TICK_RECORD  = 1,  /* Open/keep recording this tick */
-    OX_LIVE_TICK_STANDBY = 2,  /* No real signal for timeout window -> off-finger */
-} ox_live_tick_action_t;
+    OX_LIVE_CLOSED = 0,  /* No recording */
+    OX_LIVE_PAUSED = 1,  /* Link was lost; the recording can still continue */
+    OX_LIVE_OPEN   = 2,  /* SD files are open */
+} ox_live_state_t;
 
-/* Advance the 1 Hz signal watchdog by one tick while the ring reports worn.
- *   is_active:     whether SD files are currently open
- *   vitals_valid:  ox_live_vitals_valid(spo2, hr) for this second
- *   ppg_samples:   raw PPG samples observed during this second
- *   streak_inout:  in/out counter of consecutive zero-signal seconds
- */
-ox_live_tick_action_t ox_live_eval_worn_tick(bool is_active,
-                                             bool vitals_valid,
-                                             uint32_t ppg_samples,
-                                             uint32_t *streak_inout);
+typedef enum {
+    OX_LIVE_ROW_WARMING = 0,  /* Do not record this row */
+    OX_LIVE_ROW_RECORD  = 1,  /* Open or continue the recording and write this row */
+    OX_LIVE_ROW_STANDBY = 2,  /* No sign of life for too long: end */
+} ox_live_row_action_t;
+
+/* Decide about one vitals row of a worn ring (spec/0017 §4.3).
+ *
+ * Only vitals rows open, continue or end a recording: raw PPG and ACC must
+ * stay inside the time of the vitals.  A row with valid vitals opens one.
+ * After that a row is a sign of life if its vitals are valid or PPG arrived
+ * since the previous row.
+ *   ppg_samples:   raw PPG samples since the previous row
+ *   last_life_ms:  in/out time of the last sign of life.  The caller sets it to
+ *                  now when the ring connects and when a recording opens. */
+ox_live_row_action_t ox_live_eval_row(ox_live_state_t state,
+                                      bool vitals_valid,
+                                      uint32_t ppg_samples,
+                                      uint32_t now_ms,
+                                      uint32_t *last_life_ms);
+
+/* True when an open recording has to end because no sign of life arrived.  To
+ * be asked before raw samples are written, because the rows may have stopped. */
+bool ox_live_is_silent(uint32_t now_ms, uint32_t last_life_ms);
 
 #ifdef __cplusplus
 }

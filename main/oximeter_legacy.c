@@ -1597,6 +1597,7 @@ typedef struct {
     uint32_t metrics_rows;
     uint32_t valid_metrics_rows;
     int64_t prev_raw_us;
+    uint32_t last_life_ms;
     uint32_t sec_ppg_cnt;
     TickType_t last_sample_tick;
     bool active;
@@ -1631,6 +1632,19 @@ static void legacy_live_unlink_files(const legacy_live_rec_t *rec)
     if (rec->metrics_path[0]) unlink(rec->metrics_path);
 }
 
+static uint32_t legacy_live_now_ms(void)
+{
+    return pdTICKS_TO_MS(xTaskGetTickCount());
+}
+
+static ox_live_state_t legacy_live_state(const legacy_live_rec_t *rec)
+{
+    if (rec->active) return OX_LIVE_OPEN;
+    return rec->resumable &&
+           (xTaskGetTickCount() - rec->last_sample_tick) < pdMS_TO_TICKS(LEGACY_LIVE_RESUME_WINDOW_MS)
+               ? OX_LIVE_PAUSED : OX_LIVE_CLOSED;
+}
+
 static void legacy_live_pause(legacy_live_rec_t *rec)
 {
     if (!rec) return;
@@ -1651,8 +1665,8 @@ static void legacy_live_pause(legacy_live_rec_t *rec)
         rec->active = false;
     }
     if (rec->resumable &&
-        !ox_live_can_keep_paused(rec->valid_metrics_rows, rec->raw_sample_idx)) {
-        ESP_LOGI(TAG, "live PPG: discarding empty paused session %s (valid=0 raw_ppg=0)",
+        !ox_live_can_keep_paused(rec->valid_metrics_rows)) {
+        ESP_LOGI(TAG, "live PPG: discarding empty paused session %s (valid=0)",
                  rec->recording_id);
         legacy_live_unlink_files(rec);
         unlink(LEGACY_LIVE_ACTIVE_MARKER);
@@ -1814,8 +1828,7 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
     if (!sd_storage_is_ready() || !legacy_ensure_ppg_buffers())
         return ESP_FAIL;
 
-    if (rec->resumable && rec->raw_path[0] && rec->metrics_path[0] &&
-        (xTaskGetTickCount() - rec->last_sample_tick) < pdMS_TO_TICKS(LEGACY_LIVE_RESUME_WINDOW_MS)) {
+    if (legacy_live_state(rec) == OX_LIVE_PAUSED && rec->raw_path[0] && rec->metrics_path[0]) {
         if (ppg_writer_open(s_ppg_writer, rec->raw_path, true,
                             PPG_FLAG_GEN1_OXY, 1500) == 0) {
             rec->f_metrics = fopen(rec->metrics_path, "a");
@@ -1846,7 +1859,7 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
     }
     unlink(LEGACY_LIVE_ACTIVE_MARKER);
     memset(rec, 0, sizeof(*rec));
-    rec->sec_ppg_cnt = 0;
+    rec->last_life_ms = legacy_live_now_ms();
     if (!time_is_usable()) {
         static TickType_t s_last_clk_warn = 0;
         TickType_t now_t = xTaskGetTickCount();
@@ -1967,18 +1980,15 @@ static int legacy_poll_rt_param(uint8_t *spo2_out, uint16_t *hr_out,
 
 /* Drain CMD_PPG_RT (0x1C, payload=0x00) until packet count < 50, cap hit,
  * or metrics_deadline_tick arrives (so 1 Hz metrics never starve on slow links).
- * When allow_open is true and samples arrive while !rec->active, opens/resumes
- * the session before pushing so initial warmup PPG is captured without opening
- * phantom files on a dead/charging sensor.
+ * Without an open recording the samples are only counted: they show that the
+ * sensor lives, but only a vitals row opens a recording.
  * Returns:
  *   >=0: last packet sample count (0..50; <50 means FIFO drained cleanly),
  *    -1: BLE/protocol error, -2: SD write error. */
 static int legacy_drain_rt_ppg(legacy_live_rec_t *rec, TickType_t metrics_deadline_tick,
-                               TickType_t *est_pkt_ticks, bool allow_open)
+                               TickType_t *est_pkt_ticks)
 {
     if (!rec || rec->raw_ppg_unsupported)
-        return 0;
-    if (!rec->active && !allow_open)
         return 0;
     if (!legacy_ensure_ppg_buffers())
         return -2;
@@ -2040,14 +2050,8 @@ static int legacy_drain_rt_ppg(legacy_live_rec_t *rec, TickType_t metrics_deadli
             hit_cap = true;
     }
 
-    if (total > 0) {
-        if (!rec->active) {
-            esp_err_t oe = legacy_live_open_or_resume(rec);
-            if (oe == ESP_ERR_INVALID_STATE)
-                return 0;
-            if (oe != ESP_OK)
-                return -2;
-        }
+    rec->sec_ppg_cnt += total;
+    if (total > 0 && rec->active) {
         struct timeval tv;
         gettimeofday(&tv, NULL);
         int64_t now_us = (int64_t)tv.tv_sec * 1000000LL + (int64_t)tv.tv_usec;
@@ -2071,7 +2075,6 @@ static int legacy_drain_rt_ppg(legacy_live_rec_t *rec, TickType_t metrics_deadli
             return -2;
         }
         rec->raw_sample_idx += total;
-        rec->sec_ppg_cnt += total;
         rec->prev_raw_us = now_us;
     }
     return last_cnt;
@@ -2271,12 +2274,8 @@ static void pull_task(void *arg)
             TickType_t est_pkt_ticks = pdMS_TO_TICKS(350);
             int consec_err = 0;
             int off_finger_streak = 0;
-            uint32_t zero_signal_streak = 0;
-            bool pending_row = false;
-            struct timeval pending_tv = {0};
-            uint8_t pending_spo2 = 0, pending_bat = 0, pending_motion = 0;
-            uint8_t pending_pi = 0, pending_st = 0;
-            uint16_t pending_hr = 0;
+            s_live_rec.last_life_ms = legacy_live_now_ms();
+            s_live_rec.sec_ppg_cnt = 0;
 
             while (s_paired && s_probe_mode == OX_PROBE_LIVE_PPG &&
                    s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
@@ -2314,7 +2313,6 @@ static void pull_task(void *arg)
                     just_polled = true;
 
                     if (pstat == 1) {
-                        pending_row = false;
                         if ((s_live_rec.metrics_rows > 0 || s_live_rec.raw_sample_idx > 0) &&
                             ++off_finger_streak < LEGACY_LIVE_OFF_FINGER_DEBOUNCE) {
                             if (off_finger_streak == 1) {
@@ -2334,45 +2332,31 @@ static void pull_task(void *arg)
                     s_synced_this_idle = false;
                     bool v_ok = ox_live_vitals_valid(spo2, hr);
 
-                    if (!s_live_rec.active) {
-                        if (v_ok) {
-                            esp_err_t oe = legacy_live_open_or_resume(&s_live_rec);
-                            if (oe == ESP_ERR_INVALID_STATE) {
-                                vTaskDelay(pdMS_TO_TICKS(1000));
-                                need_metrics = true;
-                                has_metrics_grid = false;
-                                continue;
-                            }
-                            if (oe != ESP_OK) {
-                                break;
-                            }
-                            zero_signal_streak = 0;
-                        } else {
-                            /* Defer file creation until either valid vitals or
-                             * non-zero 0x1C PPG samples confirm real contact. */
-                            gettimeofday(&pending_tv, NULL);
-                            pending_spo2 = spo2;
-                            pending_hr = hr;
-                            pending_bat = bat;
-                            pending_motion = motion;
-                            pending_pi = pi_raw;
-                            pending_st = st_b;
-                            pending_row = true;
-                            set_state(OX_STATUS_MONITORING);
+                    ox_live_row_action_t act = ox_live_eval_row(
+                        legacy_live_state(&s_live_rec), v_ok, s_live_rec.sec_ppg_cnt,
+                        legacy_live_now_ms(), &s_live_rec.last_life_ms);
+                    if (act == OX_LIVE_ROW_STANDBY) {
+                        ESP_LOGW(TAG, "live PPG: no valid vitals or PPG — entering standby");
+                        live_off_finger = true;
+                        break;
+                    }
+                    if (act == OX_LIVE_ROW_WARMING) {
+                        s_live_rec.sec_ppg_cnt = 0;
+                        set_state(OX_STATUS_MONITORING);
+                    } else if (!s_live_rec.active) {
+                        esp_err_t oe = legacy_live_open_or_resume(&s_live_rec);
+                        if (oe == ESP_ERR_INVALID_STATE) {
+                            vTaskDelay(pdMS_TO_TICKS(1000));
+                            need_metrics = true;
+                            has_metrics_grid = false;
+                            continue;
                         }
-                    } else {
-                        ox_live_tick_action_t act = ox_live_eval_worn_tick(
-                            true, v_ok, s_live_rec.sec_ppg_cnt, &zero_signal_streak);
-                        if (act == OX_LIVE_TICK_STANDBY) {
-                            ESP_LOGW(TAG, "live PPG: no valid vitals or PPG for %us — finalizing session",
-                                     (unsigned)zero_signal_streak);
-                            live_off_finger = true;
+                        if (oe != ESP_OK) {
                             break;
                         }
                     }
 
                     if (s_live_rec.active) {
-                        pending_row = false;
                         set_state(OX_STATUS_RECORDING_PPG);
                         struct timeval tv;
                         gettimeofday(&tv, NULL);
@@ -2407,7 +2391,7 @@ static void pull_task(void *arg)
                 }
 
                 int drc = legacy_drain_rt_ppg(&s_live_rec, next_metrics_tick,
-                                              &est_pkt_ticks, pending_row);
+                                              &est_pkt_ticks);
                 if (drc == -2) {
                     legacy_live_pause(&s_live_rec);
                     break;
@@ -2419,35 +2403,6 @@ static void pull_task(void *arg)
                     continue;
                 }
                 consec_err = 0;
-
-                if (s_live_rec.sec_ppg_cnt > 0) {
-                    zero_signal_streak = 0;
-                }
-                if (pending_row) {
-                    pending_row = false;
-                    if (s_live_rec.active) {
-                        zero_signal_streak = 0;
-                        set_state(OX_STATUS_RECORDING_PPG);
-                        fprintf(s_live_rec.f_metrics,
-                                "%lld.%06ld,%lu,%u,%u,%u,%u,%u,0,%u,%u,%u\n",
-                                (long long)pending_tv.tv_sec, (long)pending_tv.tv_usec,
-                                (unsigned long)s_live_rec.metrics_rows,
-                                (unsigned)(pending_st & 0x01u), 1u,
-                                (unsigned)pending_spo2, (unsigned)pending_hr,
-                                (unsigned)pending_motion, (unsigned)pending_pi,
-                                (unsigned)pending_bat,
-                                (unsigned)(s_live_rec.sec_ppg_cnt > 65535u ? 65535u : s_live_rec.sec_ppg_cnt));
-                        s_live_rec.sec_ppg_cnt = 0;
-                        s_live_rec.metrics_rows++;
-                        s_live_rec.last_sample_tick = xTaskGetTickCount();
-                    } else if (ox_live_eval_worn_tick(false, false, 0, &zero_signal_streak) ==
-                               OX_LIVE_TICK_STANDBY) {
-                        ESP_LOGW(TAG, "live PPG: worn flag without valid vitals or PPG for %us — entering standby",
-                                 (unsigned)zero_signal_streak);
-                        live_off_finger = true;
-                        break;
-                    }
-                }
 
                 int32_t met_rem = (int32_t)(next_metrics_tick - xTaskGetTickCount());
                 if (drc == LEGACY_PPG_PKT_CAP && met_rem >= (int32_t)est_pkt_ticks) {

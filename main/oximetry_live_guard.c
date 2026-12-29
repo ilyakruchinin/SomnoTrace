@@ -44,14 +44,9 @@ bool ox_oxyii_rt_param_worn(uint8_t bat_state, uint8_t sensor_state)
     return sensor_state == 1u && !ox_live_bat_state_on_charger(bat_state);
 }
 
-bool ox_live_should_open(bool vitals_valid, uint32_t ppg_samples)
+bool ox_live_can_keep_paused(uint32_t valid_metrics_rows)
 {
-    return vitals_valid || ppg_samples > 0u;
-}
-
-bool ox_live_can_keep_paused(uint32_t valid_metrics_rows, uint32_t raw_ppg_samples)
-{
-    return valid_metrics_rows > 0u || raw_ppg_samples > 0u;
+    return valid_metrics_rows > 0u;
 }
 
 bool ox_live_can_finalize(uint32_t total_metrics_rows, uint32_t valid_metrics_rows)
@@ -59,25 +54,27 @@ bool ox_live_can_finalize(uint32_t total_metrics_rows, uint32_t valid_metrics_ro
     return total_metrics_rows >= 10u && valid_metrics_rows > 0u;
 }
 
-ox_live_tick_action_t ox_live_eval_worn_tick(bool is_active,
-                                             bool vitals_valid,
-                                             uint32_t ppg_samples,
-                                             uint32_t *streak_inout)
+ox_live_row_action_t ox_live_eval_row(ox_live_state_t state,
+                                      bool vitals_valid,
+                                      uint32_t ppg_samples,
+                                      uint32_t now_ms,
+                                      uint32_t *last_life_ms)
 {
-    uint32_t streak = streak_inout ? *streak_inout : 0u;
-    bool has_signal = ox_live_should_open(vitals_valid, ppg_samples);
-    if (has_signal) {
-        if (streak_inout) *streak_inout = 0u;
-        return OX_LIVE_TICK_RECORD;
+    if (vitals_valid || ppg_samples > 0u) {
+        *last_life_ms = now_ms;
+        return (vitals_valid || state != OX_LIVE_CLOSED) ? OX_LIVE_ROW_RECORD
+                                                         : OX_LIVE_ROW_WARMING;
     }
-
-    streak++;
-    if (streak_inout) *streak_inout = streak;
-
-    uint32_t limit = is_active ? OX_LIVE_DEAD_STREAM_TIMEOUT_S
-                               : OX_LIVE_NO_SIGNAL_STANDBY_S;
-    if (streak >= limit) {
-        return OX_LIVE_TICK_STANDBY;
+    if (state == OX_LIVE_CLOSED) {
+        return (now_ms - *last_life_ms) >= OX_LIVE_NO_SIGNAL_STANDBY_S * 1000u
+                   ? OX_LIVE_ROW_STANDBY : OX_LIVE_ROW_WARMING;
     }
-    return is_active ? OX_LIVE_TICK_RECORD : OX_LIVE_TICK_WARMING;
+    if (ox_live_is_silent(now_ms, *last_life_ms))
+        return OX_LIVE_ROW_STANDBY;
+    return state == OX_LIVE_OPEN ? OX_LIVE_ROW_RECORD : OX_LIVE_ROW_WARMING;
+}
+
+bool ox_live_is_silent(uint32_t now_ms, uint32_t last_life_ms)
+{
+    return (now_ms - last_life_ms) >= OX_LIVE_DEAD_STREAM_TIMEOUT_S * 1000u;
 }

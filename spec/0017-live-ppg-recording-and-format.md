@@ -3,7 +3,7 @@
 - **Status:** Implemented
 - **Author(s):** Ilya Kruchinin (@ilyakruchinin)
 - **Created:** 2026-12-01
-- **Last updated:** 2026-12-14
+- **Last updated:** 2026-12-29
 - **Related specs:** `0003-o2ring-ble-sync.md`, `0018-upload-projects.md`
 
 ## 1. Summary
@@ -61,6 +61,24 @@ Live measurements against real hardware (`Oxyfit 0677` FW `1.4.0` and `SHQO2Pro 
   - Live hex inspection of `0x05` (`6600 4a2a0300 0b430000 00 ...`, `len = 922`) confirmed **`[0..1]` is `u16 LE count`** and records start at **`offset 2`** with `(ir_raw: u32 LE, red_raw: u32 LE, motion: u8)` — identical to `0x13` (`len = 920`) and Gen1 `0x1C` (the `motion` byte inside `0x05`/`0x13` stays `0`, while `0x14` carries 3-axis ACC).
 
 ### 4.3 Lifecycle, Toilet Breaks & Live-Only Finalization
+
+**Only vitals rows open, continue or end a recording.** This holds for auto-push, polled mode and Gen1. It keeps raw PPG and ACC inside the time of the vitals, as the unit contract requires (`0018-upload-projects.md` §4.2).
+
+- A row with valid vitals (SpO₂ or pulse) from a worn ring opens a recording. PPG and ACC before that row are drained and dropped.
+- After that, a row is a **sign of life** if its vitals are valid or PPG arrived since the previous row.
+- After **90 s** without a sign of life, while connected, the recording ends. The time is checked without waiting for a row, and before queued PPG or ACC is written.
+- PPG and ACC on their own never open, continue or extend a recording.
+
+| Input | Before a recording is open | With an open recording |
+|---|---|---|
+| Worn, valid vitals | open | continue |
+| Worn, no valid vitals, PPG arrives (cold finger) | stay closed | continue, vitals written as missing |
+| Worn, no valid vitals, no PPG | standby after 15 s | end after 90 s |
+| Connected, no vitals rows, with or without PPG | stay closed | end after 90 s |
+| Off-finger or charger | stay closed | end after 12 s |
+| Connection lost | stay closed | pause; continue in the same recording within 30 min of the last row, otherwise end |
+
+Shared examples: `spec/test-vectors/ring-unit-v1.json`, run by `scripts/oximetry_live_guard_test.c`.
 
 - While worn (`metrics_rows > 0`), transient off-finger readings are debounced time-based (**12 s** continuous off-finger) before finalizing (safe across both 1.65 Hz `0x11` auto-push and 1 Hz polled ticks).
 - On BLE disconnect or SD pause while worn, `.ppg.gz` (`PPG1` + `ACC1`) and `metrics_*.csv` (11 columns including ring-reported 1 Hz `pi_raw` in `×0.1%` units) are flushed, `fsync()`ed, and kept resumable for **30 minutes** (`5 s` scan cadence). On reconnect within the window, `metrics_*.csv` appends (`"a"`) and `.ppg.gz` appends (`"ab"`) new gzip members marked with `PPG_FLAG_DISCONTINUITY`.
@@ -147,6 +165,7 @@ const raw = new Uint8Array(await new Response(
 - [x] Duplicate flash downloads already covered `>= 80%` (or `< 30 s` uncovered) by a ready `live_ppg` recording are skipped in `oximetry_canonical.c`, while longer flash downloads following an early Live PPG BLE disconnect are preserved.
 - [x] Torn-tail `.ppg.gz` truncation preserves all prior `PPG1`/`ACC1` gzip members, and pause/resume appends cleanly with `PPG_FLAG_DISCONTINUITY`.
 - [x] Sample Python decoder (`scripts/ppg_decoder.py`) and host tests (`ppg_writer_test.c`, `ppg_contract_test.py`) pass for both `PPG1` and `ACC1`.
+- [x] Raw PPG or ACC alone never opens, continues or extends a live recording, in auto-push, polled mode and Gen1; `spec/test-vectors/ring-unit-v1.json` passes.
 
 ## 7. Security / privacy considerations
 
@@ -154,6 +173,7 @@ const raw = new Uint8Array(await new Response(
 
 ## 8. Changelog
 
+- 2026-12-29: Only vitals rows open, continue or end a live recording (§4.3). Raw PPG before the first valid vitals is dropped, and a recording ends after 90 s without a sign of life even if raw PPG continues.
 - 2026-12-14: Batched SNTv4 `ppg_writer` blocks up to `SNT4_FLUSH_TARGET_BYTES` (24 KB, ~25–30 s per gzip member) to cut member count and SD `fsync()` frequency ~10× while keeping immediate flush on pause/close.
 - 2026-12-14: Removed the manual O2 Ring Recording Mode selector from `portal.html`; mode is now derived automatically from Project S configuration (`OX_PROBE_LIVE_PPG` when `projects_live_capture_wanted()`, otherwise `OX_PROBE_PERSISTENT`).
 - 2026-12-09: Documented canonical duplicate-flash suppression when ready `live_ppg` recordings cover `>= 80%` (or leave `< 30 s` uncovered), preserving flash downloads after early mid-night Live PPG disconnects.

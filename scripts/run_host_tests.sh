@@ -151,7 +151,6 @@ run_test as11_events_test  -I"$SHIM" -I"$MAIN_DIR" scripts/as11_events_test.c "$
 run_test vld3_decoder_test -I"$SHIM" -I"$MAIN_DIR" scripts/vld3_decoder_test.c "$MAIN_DIR/oximetry_vld3.c"
 run_test oxyii_trailer_test -I"$SHIM" -I"$MAIN_DIR" scripts/oxyii_trailer_test.c "$MAIN_DIR/oxyii_trailer.c"
 run_test oxyii_codec_test -I"$SHIM" -I"$MAIN_DIR" scripts/oxyii_codec_test.c "$MAIN_DIR/oxyii_codec.c"
-run_test oximetry_live_guard_test -I"$SHIM" -I"$MAIN_DIR" scripts/oximetry_live_guard_test.c "$MAIN_DIR/oximetry_live_guard.c"
 run_test oximetry_time_test -I"$SHIM" -I"$MAIN_DIR" scripts/oximetry_time_test.c "$MAIN_DIR/oximetry_time.c"
 run_test session_gap_test -I"$SHIM" -I"$MAIN_DIR" scripts/session_gap_test.c
 run_test session_detect_test -I"$SHIM" -I"$MAIN_DIR" scripts/session_detect_test.c
@@ -210,6 +209,13 @@ if [ -n "$CJ_INC" ]; then
         scripts/test_include/ps_crypto_host.c $CJ_SRC $CJ_LIB
 else
     skip_test upload_facts_test "no cJSON"
+fi
+# Ring recording rule against spec/test-vectors.
+if [ -n "$CJ_INC" ]; then
+    run_test oximetry_live_guard_test $CJ_INC -I"$MAIN_DIR" scripts/oximetry_live_guard_test.c \
+        "$MAIN_DIR/oximetry_live_guard.c" $CJ_SRC $CJ_LIB
+else
+    skip_test oximetry_live_guard_test "no cJSON"
 fi
 
 # SomnoBridge wire helpers: frame header, v2 block codecs, IMPORT path mapping.

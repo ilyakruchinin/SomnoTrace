@@ -1865,11 +1865,10 @@ typedef struct {
     uint32_t raw_acc_idx;
     uint32_t metrics_rows;
     uint32_t valid_metrics_rows;
-    uint32_t zero_signal_streak;
+    uint32_t last_life_ms;
     int64_t prev_raw_us;
     int64_t prev_acc_us;
     int64_t last_metrics_sec;
-    int64_t last_guard_sec;
     uint32_t sec_ppg_cnt;
     TickType_t last_sample_tick;
     int16_t acc_x[OX_OXYII_ACC_BATCH_CAP];
@@ -1877,7 +1876,6 @@ typedef struct {
     int16_t acc_z[OX_OXYII_ACC_BATCH_CAP];
     bool active;
     bool resumable;
-    bool auto_worn_latched;
 } oxyii_live_rec_t;
 
 static EXT_RAM_BSS_ATTR oxyii_live_rec_t s_live_rec;
@@ -1908,6 +1906,25 @@ static void live_rec_unlink_files(const oxyii_live_rec_t *rec)
     if (rec->metrics_path[0]) unlink(rec->metrics_path);
 }
 
+static uint32_t live_rec_now_ms(void)
+{
+    return pdTICKS_TO_MS(xTaskGetTickCount());
+}
+
+static ox_live_state_t live_rec_state(const oxyii_live_rec_t *rec)
+{
+    if (rec->active) return OX_LIVE_OPEN;
+    return rec->resumable &&
+           (xTaskGetTickCount() - rec->last_sample_tick) < pdMS_TO_TICKS(OX_LIVE_RESUME_WINDOW_MS)
+               ? OX_LIVE_PAUSED : OX_LIVE_CLOSED;
+}
+
+static bool live_rec_is_silent(const oxyii_live_rec_t *rec)
+{
+    return live_rec_state(rec) != OX_LIVE_CLOSED &&
+           ox_live_is_silent(live_rec_now_ms(), rec->last_life_ms);
+}
+
 static void live_rec_pause(oxyii_live_rec_t *rec)
 {
     if (!rec) return;
@@ -1919,8 +1936,6 @@ static void live_rec_pause(oxyii_live_rec_t *rec)
         fclose(rec->f_metrics);
         rec->f_metrics = NULL;
     }
-    rec->zero_signal_streak = 0;
-    rec->auto_worn_latched = false;
     if (rec->active) {
         ESP_LOGI(TAG, "live PPG paused/saved id=%s metrics=%lu valid=%lu raw_ppg=%lu acc=%lu drops=%lu",
                  rec->recording_id,
@@ -1932,8 +1947,8 @@ static void live_rec_pause(oxyii_live_rec_t *rec)
         rec->active = false;
     }
     if (rec->resumable &&
-        !ox_live_can_keep_paused(rec->valid_metrics_rows, rec->raw_sample_idx)) {
-        ESP_LOGI(TAG, "live PPG: discarding empty paused session %s (valid=0 raw_ppg=0)",
+        !ox_live_can_keep_paused(rec->valid_metrics_rows)) {
+        ESP_LOGI(TAG, "live PPG: discarding empty paused session %s (valid=0)",
                  rec->recording_id);
         live_rec_unlink_files(rec);
         unlink(OX_LIVE_ACTIVE_MARKER);
@@ -2217,8 +2232,7 @@ static esp_err_t live_rec_open_or_resume(oxyii_live_rec_t *rec)
         return ESP_FAIL;
 
     /* Resume within OX_LIVE_RESUME_WINDOW_MS (e.g. after toilet break / BLE drop). */
-    if (rec->resumable && rec->raw_path[0] && rec->metrics_path[0] &&
-        (xTaskGetTickCount() - rec->last_sample_tick) < pdMS_TO_TICKS(OX_LIVE_RESUME_WINDOW_MS)) {
+    if (live_rec_state(rec) == OX_LIVE_PAUSED && rec->raw_path[0] && rec->metrics_path[0]) {
         if (ppg_writer_open(s_ppg_writer, rec->raw_path, true, 0, 1500) == 0) {
             rec->f_metrics = fopen(rec->metrics_path, "a");
             if (rec->f_metrics) {
@@ -2249,7 +2263,7 @@ static esp_err_t live_rec_open_or_resume(oxyii_live_rec_t *rec)
     }
     unlink(OX_LIVE_ACTIVE_MARKER);
     memset(rec, 0, sizeof(*rec));
-    rec->sec_ppg_cnt = 0;
+    rec->last_life_ms = live_rec_now_ms();
     if (!time_is_usable()) {
         static TickType_t s_last_clk_warn = 0;
         TickType_t now_t = xTaskGetTickCount();
@@ -2317,7 +2331,7 @@ static esp_err_t live_rec_open_or_resume(oxyii_live_rec_t *rec)
 
 /* Poll LIVE_B (0x04) + RT_PPG (0x05).
  * Returns: 0 = on-finger recorded, 1 = off-finger / standby,
- *          2 = worn & warming (awaiting first valid vitals or PPG),
+ *          2 = worn & warming (awaiting first valid vitals),
  *         -2 = waiting for clock sync, -1 = BLE/protocol/SD error. */
 static int live_rec_step(oxyii_live_rec_t *rec)
 {
@@ -2358,8 +2372,8 @@ static int live_rec_step(oxyii_live_rec_t *rec)
 
     /* Burst-drain OP_RT_PPG (0x05): Gen2 generates 150 Hz raw IR+Red into a
      * ~600-sample FIFO while each 0x05 response caps at 102 samples (920..922 B).
-     * Draining BEFORE opening/emitting lets warmup PPG trigger session start
-     * without losing initial samples while rejecting dead-sensor phantom worn flags. */
+     * Drained even without a recording: the samples show that the sensor lives,
+     * and old ones must not be left in the FIFO for a recording that starts later. */
     uint16_t total = 0;
     bool hit_drain_cap = false;
     TickType_t drain_t0 = xTaskGetTickCount();
@@ -2384,14 +2398,13 @@ static int live_rec_step(oxyii_live_rec_t *rec)
     }
 
     bool v_ok = ox_live_vitals_valid(spo2, hr_u16);
-    ox_live_tick_action_t act = ox_live_eval_worn_tick(
-        rec->active, v_ok, total, &rec->zero_signal_streak);
-    if (act == OX_LIVE_TICK_WARMING) {
+    ox_live_row_action_t act = ox_live_eval_row(live_rec_state(rec), v_ok, total,
+                                                live_rec_now_ms(), &rec->last_life_ms);
+    if (act == OX_LIVE_ROW_WARMING) {
         return 2;
     }
-    if (act == OX_LIVE_TICK_STANDBY) {
-        ESP_LOGW(TAG, "live PPG: no valid vitals or PPG for %us — entering standby",
-                 (unsigned)rec->zero_signal_streak);
+    if (act == OX_LIVE_ROW_STANDBY) {
+        ESP_LOGW(TAG, "live PPG: no valid vitals or PPG — entering standby");
         return 1;
     }
 
@@ -2428,16 +2441,16 @@ static int live_rec_step(oxyii_live_rec_t *rec)
 
 /* Consume all buffered 0x11/0x13/0x14 auto-stream frames.
  * Returns: 0 = ok, -2 = waiting clock, -1 = SD error.
- * out_worn_seen is set if any worn 0x11 frame arrived; out_off_seen if off-finger/charger
- * or zero-signal watchdog timeout triggered. */
+ * out_worn_seen is set if any worn 0x11 frame arrived, out_off_seen if off-finger/charger,
+ * out_standby if no sign of life came for too long (also when nothing arrived at all). */
 static int live_rec_drain_auto(oxyii_live_rec_t *rec, bool *out_any_auto,
                                bool *out_worn_seen, bool *out_off_seen,
-                               bool *out_watchdog_standby)
+                               bool *out_standby)
 {
     *out_any_auto = false;
     *out_worn_seen = false;
     *out_off_seen = false;
-    if (out_watchdog_standby) *out_watchdog_standby = false;
+    *out_standby = false;
     if (!s_auto_pop) return -1;
 
     while (auto_q_pop(s_auto_pop)) {
@@ -2463,82 +2476,52 @@ static int live_rec_drain_auto(oxyii_live_rec_t *rec, bool *out_any_auto,
                                    ? ((uint16_t)buf[24] | ((uint16_t)buf[25] << 8))
                                    : (uint16_t)(rec->sec_ppg_cnt > 65535u ? 65535u : rec->sec_ppg_cnt);
             if (!ox_oxyii_rt_param_worn(bat_state, state)) {
-                rec->auto_worn_latched = false;
                 *out_off_seen = true;
                 continue;
             }
-            rec->auto_worn_latched = true;
             *out_worn_seen = true;
             bool v_ok = ox_live_vitals_valid(spo2, hr_u16);
             int64_t sec = rx_us / 1000000LL;
 
-            if (!rec->active) {
-                if (v_ok) {
-                    rec->zero_signal_streak = 0;
-                    esp_err_t oe = live_rec_open_or_resume(rec);
-                    if (oe == ESP_ERR_INVALID_STATE) return -2;
-                    if (oe != ESP_OK) return -1;
-                } else {
-                    if (sec > rec->last_guard_sec) {
-                        rec->last_guard_sec = sec;
-                        if (ox_live_eval_worn_tick(false, false, rec->sec_ppg_cnt,
-                                                   &rec->zero_signal_streak) ==
-                            OX_LIVE_TICK_STANDBY) {
-                            ESP_LOGW(TAG, "live PPG: auto-stream worn flag without vitals or PPG for %us — entering standby",
-                                     (unsigned)rec->zero_signal_streak);
-                            rec->auto_worn_latched = false;
-                            *out_worn_seen = false;
-                            *out_off_seen = true;
-                            if (out_watchdog_standby) *out_watchdog_standby = true;
-                            break;
-                        }
-                    }
-                    continue;
-                }
+            ox_live_row_action_t act = ox_live_eval_row(live_rec_state(rec), v_ok, rec->sec_ppg_cnt,
+                                                        live_rec_now_ms(), &rec->last_life_ms);
+            if (act == OX_LIVE_ROW_STANDBY) {
+                *out_standby = true;
+                break;
             }
-            if (sec > rec->last_metrics_sec) {
-                rec->last_guard_sec = sec;
-                if (ox_live_eval_worn_tick(true, v_ok, rec->sec_ppg_cnt,
-                                           &rec->zero_signal_streak) ==
-                    OX_LIVE_TICK_STANDBY) {
-                    ESP_LOGW(TAG, "live PPG: auto-stream dead (no vitals or PPG) for %us — finalizing",
-                             (unsigned)rec->zero_signal_streak);
-                    rec->auto_worn_latched = false;
-                    *out_worn_seen = false;
-                    *out_off_seen = true;
-                    if (out_watchdog_standby) *out_watchdog_standby = true;
-                    break;
-                }
-                if (!live_rec_emit_metrics_row(rec, sec, (long)(rx_us % 1000000LL),
-                                               pkt_cnt, state, rec_flag, spo2, hr,
-                                               motion, flag_b, pi_raw, bat, ppg_cnt)) {
-                    ESP_LOGE(TAG, "live PPG SD metrics error — closing files");
-                    live_rec_pause(rec);
-                    return -1;
-                }
+            if (act == OX_LIVE_ROW_WARMING) {
+                rec->sec_ppg_cnt = 0;
+                continue;
+            }
+            if (!rec->active) {
+                esp_err_t oe = live_rec_open_or_resume(rec);
+                if (oe == ESP_ERR_INVALID_STATE) return -2;
+                if (oe != ESP_OK) return -1;
+            }
+            /* One row per second.  A row whose second is already written (clock set back)
+             * is still a sign of life, so a time sync never ends a recording. */
+            if (sec > rec->last_metrics_sec &&
+                !live_rec_emit_metrics_row(rec, sec, (long)(rx_us % 1000000LL),
+                                           pkt_cnt, state, rec_flag, spo2, hr,
+                                           motion, flag_b, pi_raw, bat, ppg_cnt)) {
+                ESP_LOGE(TAG, "live PPG SD metrics error — closing files");
+                live_rec_pause(rec);
+                return -1;
             }
         } else if (op == OP_AUTO_PPG && len >= 11) {
-            if (!rec->active && !rec->auto_worn_latched) continue;
             if (!oxyii_ensure_ppg_buffers()) return -1;
             uint16_t valid = decode_oxyii_ppg_payload(buf, len, 0, OX_OXYII_PPG_BATCH_CAP,
                                                       s_ppg_ch1, s_ppg_ch2, s_ppg_flg,
                                                       NULL);
-            if (valid > 0) {
-                if (!rec->active) {
-                    esp_err_t oe = live_rec_open_or_resume(rec);
-                    if (oe == ESP_ERR_INVALID_STATE) return -2;
-                    if (oe != ESP_OK) return -1;
-                }
-                rec->zero_signal_streak = 0;
-                rec->sec_ppg_cnt += valid;
-                if (!live_rec_push_ppg_samples(rec, rx_us, valid, 0u)) {
-                    ESP_LOGE(TAG, "live PPG SD write error — closing files");
-                    live_rec_pause(rec);
-                    return -1;
-                }
+            rec->sec_ppg_cnt += valid;
+            if (valid == 0 || !rec->active || live_rec_is_silent(rec)) continue;
+            if (!live_rec_push_ppg_samples(rec, rx_us, valid, 0u)) {
+                ESP_LOGE(TAG, "live PPG SD write error — closing files");
+                live_rec_pause(rec);
+                return -1;
             }
         } else if (op == OP_AUTO_ACC && len >= 8) {
-            if (!rec->active) continue;
+            if (!rec->active || live_rec_is_silent(rec)) continue;
             if (!live_rec_push_acc_packet(rec, rx_us, buf, len)) {
                 ESP_LOGE(TAG, "live ACC SD write error — closing files");
                 live_rec_pause(rec);
@@ -2546,6 +2529,9 @@ static int live_rec_drain_auto(oxyii_live_rec_t *rec, bool *out_any_auto,
             }
         }
     }
+    if (live_rec_is_silent(rec)) *out_standby = true;
+    if (*out_standby)
+        ESP_LOGW(TAG, "live PPG: no sign of life in the auto-stream — entering standby");
     return 0;
 }
 
@@ -2886,6 +2872,8 @@ static void pull_task(void *arg)
                         pulled = true;
                         break;
                     }
+                    s_live_rec.last_life_ms = live_rec_now_ms();
+                    s_live_rec.sec_ppg_cnt = 0;
                     auto_q_reset();
                     uint8_t auto_mask = OX_AUTO_MASK_PPG_ACC;
                     if (s_auto_q && s_auto_pop &&
@@ -2903,14 +2891,16 @@ static void pull_task(void *arg)
                 TickType_t tick_start = xTaskGetTickCount();
                 int off = 0;
                 bool auto_worn_seen = false;
-                bool watchdog_standby = false;
+                bool standby = false;
                 if (mode_live && s_auto_stream_active) {
                     bool any_auto = false, off_seen = false;
                     int drc = live_rec_drain_auto(&s_live_rec, &any_auto,
                                                   &auto_worn_seen, &off_seen,
-                                                  &watchdog_standby);
+                                                  &standby);
                     if (drc < 0) {
                         off = drc;
+                    } else if (standby) {
+                        off = 1;
                     } else if (any_auto) {
                         auto_seen = true;
                         auto_rearmed = false;
@@ -2955,7 +2945,7 @@ static void pull_task(void *arg)
 
                 if (off == 1) {
                     if (mode_live) {
-                        if (!watchdog_standby && s_auto_stream_active &&
+                        if (!standby && s_auto_stream_active &&
                             s_live_rec.metrics_rows == 0 && s_live_rec.raw_sample_idx == 0) {
                             /* 0x11 may report state=0 before locking or use a different flag;
                              * double-check with 0x04 and fall back to polling if still worn. */
@@ -2972,7 +2962,7 @@ static void pull_task(void *arg)
                                 }
                             }
                         }
-                        if (!watchdog_standby &&
+                        if (!standby &&
                             (s_live_rec.metrics_rows > 0 || s_live_rec.raw_sample_idx > 0)) {
                             if (off_since_tick == 0) {
                                 off_since_tick = xTaskGetTickCount();
