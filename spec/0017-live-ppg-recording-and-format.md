@@ -58,6 +58,7 @@ Live measurements against real hardware (`Oxyfit 0677` FW `1.4.0` and `SHQO2Pro 
   - Notifications reassemble cleanly in PSRAM (`handle_notify_rx` multi-frame loop + dedicated `s_rx_scratch`) and feed a lockless PSRAM SPSC queue (`16 × 1024 B` slots) before disk compression so SD writes never stall BLE callbacks.
 - **Polled fallback (`0x04` `OP_LIVE_B` + `0x05` `OP_RT_PPG`):**
   - If auto-push produces no `0x11`/`0x13` frames within `3 s` of enabling (or stalls `> 5 s`), SomnoTrace automatically falls back to `1000 ms` `0x04` + burst-drained `0x05` (`cnt < 102`, up to 8 calls/s).
+  - The fallback records no ACC. It lasts until the ring connects again, so such a recording can have few or no ACC samples. The log line `live PPG paused/saved` gives the PPG and ACC sample counts and the number of dropped frames.
   - Live hex inspection of `0x05` (`6600 4a2a0300 0b430000 00 ...`, `len = 922`) confirmed **`[0..1]` is `u16 LE count`** and records start at **`offset 2`** with `(ir_raw: u32 LE, red_raw: u32 LE, motion: u8)` — identical to `0x13` (`len = 920`) and Gen1 `0x1C` (the `motion` byte inside `0x05`/`0x13` stays `0`, while `0x14` carries 3-axis ACC).
 
 ### 4.3 Lifecycle, Toilet Breaks & Live-Only Finalization
