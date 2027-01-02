@@ -31,6 +31,7 @@
 #include "oximetry_live_guard.h"
 #include "ox_link_stats.h"
 #include "legacy_file_list.h"
+#include "legacy_ppg_schedule.h"
 #include "oxyii_codec.h"
 #include "sd_storage.h"
 #include "as11_ble.h"
@@ -59,6 +60,7 @@
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "cJSON.h"
@@ -116,12 +118,9 @@ void ox_store_part_remove(const char *name);
 #define CMD_RT_WAVE         0x1B
 #define CMD_PPG_RT          0x1C
 
-#define LEGACY_PPG_PKT_CAP          50
-#define LEGACY_PPG_MAX_DRAIN        12
+#define LEGACY_PPG_PKT_CAP          LEGACY_SCHED_FULL
+#define LEGACY_ASK_MS               2000 /* longest wait for vitals or raw PPG */
 #define LEGACY_PPG_FIFO             256  /* samples that the ring keeps for 0x1C */
-#define LEGACY_PPG_BATCH_CAP        (LEGACY_PPG_MAX_DRAIN * LEGACY_PPG_PKT_CAP)
-#define LEGACY_LIVE_METRICS_MS      1000
-#define LEGACY_LIVE_DRAIN_SLEEP_MS  450
 #define LEGACY_LIVE_OFF_FINGER_DEBOUNCE 12
 #define LEGACY_LIVE_RESUME_WINDOW_MS    (30 * 60 * 1000)
 #define LEGACY_LIVE_MIN_FREE_BYTES      (10ULL * 1024ULL * 1024ULL)
@@ -267,6 +266,7 @@ static uint16_t s_notify_handle;
 static uint16_t s_cccd_handle;
 static uint16_t s_svc_start, s_svc_end;
 static volatile uint32_t s_rx_notify_pkts = 0;
+static volatile int64_t s_rx_first_us = 0;   /* when the first of them came */
 static volatile uint32_t s_rx_notify_bytes = 0;
 static uint8_t s_rx_first_bytes[8];
 
@@ -280,6 +280,8 @@ static int s_resp_len;
 static uint8_t s_resp_status;
 /* Lost and late data of the live stream, for the log only. */
 static EXT_RAM_BSS_ATTR ox_link_stats_t s_link;
+static EXT_RAM_BSS_ATTR legacy_use_t s_use, s_use_rec;   /* this minute, this recording */
+static legacy_result_t s_last_req;
 static uint16_t s_resp_block;
 static uint8_t *s_resp_payload;
 static int s_resp_payload_len;
@@ -416,6 +418,7 @@ static void handle_notify_rx(const uint8_t *data, int len)
     for (int i = 0; i < len && prev_bytes + (uint32_t)i < sizeof(s_rx_first_bytes); i++) {
         s_rx_first_bytes[prev_bytes + (uint32_t)i] = data[i];
     }
+    if (s_rx_notify_pkts == 0) s_rx_first_us = esp_timer_get_time();
     s_rx_notify_pkts++;
     s_rx_notify_bytes = prev_bytes + (uint32_t)len;
 
@@ -1638,11 +1641,11 @@ static bool legacy_ensure_ppg_buffers(void)
     if (!s_ppg_writer)
         s_ppg_writer = ppg_writer_create();
     if (!s_ppg_ch1)
-        s_ppg_ch1 = heap_caps_malloc(LEGACY_PPG_BATCH_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+        s_ppg_ch1 = heap_caps_malloc(LEGACY_PPG_PKT_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
     if (!s_ppg_ch2)
-        s_ppg_ch2 = heap_caps_malloc(LEGACY_PPG_BATCH_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+        s_ppg_ch2 = heap_caps_malloc(LEGACY_PPG_PKT_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
     if (!s_ppg_flg)
-        s_ppg_flg = heap_caps_malloc(LEGACY_PPG_BATCH_CAP * sizeof(uint8_t), MALLOC_CAP_SPIRAM);
+        s_ppg_flg = heap_caps_malloc(LEGACY_PPG_PKT_CAP * sizeof(uint8_t), MALLOC_CAP_SPIRAM);
     return s_ppg_writer && s_ppg_ch1 && s_ppg_ch2 && s_ppg_flg;
 }
 
@@ -1691,6 +1694,10 @@ static void legacy_live_pause(legacy_live_rec_t *rec)
             ox_link_line(&s_link, i, link, sizeof(link));
             ESP_LOGI(TAG, "%s", link);
         }
+        char use[LEGACY_USE_LINE];
+        legacy_use_move(&s_use_rec, &s_use, esp_timer_get_time());
+        legacy_use_line(&s_use_rec, use, sizeof(use));
+        ESP_LOGI(TAG, "ring requests, recording: %s", use);
         ESP_LOGI(TAG, "live PPG paused/saved id=%s metrics=%lu valid=%lu raw_ppg=%lu",
                  rec->recording_id,
                  (unsigned long)rec->metrics_rows,
@@ -1962,6 +1969,7 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
     rec->active = true;
     rec->resumable = true;
     ox_link_open(&s_link, true, legacy_live_wall_us());
+    memset(&s_use_rec, 0, sizeof(s_use_rec));
     rec->last_sample_tick = xTaskGetTickCount();
     legacy_live_write_active_marker(rec);
     ESP_LOGI(TAG, "live PPG recording started: %s", rec->raw_path);
@@ -1992,14 +2000,52 @@ static void legacy_negotiate_fast_link(void)
     ble_gattc_exchange_mtu(s_conn_handle, NULL, NULL);
 }
 
+/* Samples in an answer to 0x1C, or -1 if it is not one.  Answers do not name
+ * their request.  The length tells the two apart: 2 + 9 * samples never is the
+ * 12 or 13 bytes of an answer to 0x17. */
+static int legacy_raw_samples(void)
+{
+    if (s_resp_payload_len < 2) return -1;
+    int cnt = s_resp_payload[0] | (s_resp_payload[1] << 8);
+    return cnt <= LEGACY_PPG_PKT_CAP && s_resp_payload_len == 2 + cnt * 9 ? cnt : -1;
+}
+
+/* One request for vitals or raw PPG, with its times in s_last_req.  After a
+ * request without an answer in time, that answer can still come and would be
+ * taken for the next one, and so on.  So one that does not fit is put aside, and
+ * the right one is waited for. */
+static esp_err_t legacy_ask(legacy_do_t what)
+{
+    static const uint8_t mode_arg = 0x00;
+    bool raw = what == LEGACY_DO_RAW;
+    legacy_result_t *r = &s_last_req;
+    *r = (legacy_result_t){ .what = what, .start_us = esp_timer_get_time() };
+    esp_err_t rc = raw ? legacy_request(CMD_PPG_RT, 0, &mode_arg, 1, true, LEGACY_ASK_MS)
+                       : legacy_request(CMD_RT_PARAM, 0, NULL, 0, true, LEGACY_ASK_MS);
+    int cnt = -1;
+    while (rc == ESP_OK) {
+        cnt = legacy_raw_samples();
+        if (raw ? cnt >= 0 : cnt < 0 && s_resp_payload_len >= 12) break;
+        s_link.now.req_stray++;
+        int64_t left_ms = LEGACY_ASK_MS - (esp_timer_get_time() - r->start_us) / 1000;
+        if (left_ms <= 0 || s_conn_handle == BLE_HS_CONN_HANDLE_NONE ||
+            xSemaphoreTake(s_resp_sem, pdMS_TO_TICKS(left_ms)) != pdTRUE || s_resp_status != 0)
+            rc = ESP_ERR_TIMEOUT;
+    }
+    r->end_us = esp_timer_get_time();
+    r->ok = rc == ESP_OK;
+    r->parts = (uint16_t)s_rx_notify_pkts;
+    r->first_us = s_rx_first_us;
+    if (raw && r->ok) r->samples = (uint16_t)cnt;
+    return rc;
+}
+
 /* Poll CMD_RT_PARAM (0x17). Returns: 0=worn, 1=off-finger, -1=BLE error. */
 static int legacy_poll_rt_param(uint8_t *spo2_out, uint16_t *hr_out,
                                 uint8_t *bat_out, uint8_t *motion_out,
                                 uint8_t *pi_out, uint8_t *state_out)
 {
-    if (legacy_request(CMD_RT_PARAM, 0, NULL, 0, true, 2000) != ESP_OK)
-        return -1;
-    if (s_resp_payload_len < 12)
+    if (legacy_ask(LEGACY_DO_VITALS) != ESP_OK)
         return -1;
 
     uint8_t spo2      = s_resp_payload[0];
@@ -2020,111 +2066,73 @@ static int legacy_poll_rt_param(uint8_t *spo2_out, uint16_t *hr_out,
     return worn ? 0 : 1;
 }
 
-/* Drain CMD_PPG_RT (0x1C, payload=0x00) until packet count < 50, cap hit,
- * or metrics_deadline_tick arrives (so 1 Hz metrics never starve on slow links).
- * Without an open recording the samples are only counted: they show that the
- * sensor lives, but only a vitals row opens a recording.
- * Returns:
- *   >=0: last packet sample count (0..50; <50 means FIFO drained cleanly),
- *    -1: BLE/protocol error, -2: SD write error. */
-static int legacy_drain_rt_ppg(legacy_live_rec_t *rec, TickType_t metrics_deadline_tick,
-                               TickType_t *est_pkt_ticks)
+/* One raw request (0x1C), written if a recording is open.  Otherwise the samples
+ * are only counted: they show that the sensor lives, but only a vitals row opens
+ * a recording.  Returns 0, -1 without a usable answer, or -2 if the card failed. */
+static int legacy_ask_raw(legacy_live_rec_t *rec)
 {
-    if (!rec || rec->raw_ppg_unsupported)
-        return 0;
     if (!legacy_ensure_ppg_buffers())
         return -2;
-
-    uint16_t total = 0;
-    int last_cnt = 0;
-    bool hit_cap = false;
-    uint8_t mode_arg = 0x00;
-    TickType_t margin = (est_pkt_ticks && *est_pkt_ticks > 0)
-                            ? *est_pkt_ticks
-                            : pdMS_TO_TICKS(150);
-
-    for (int d = 0; d < LEGACY_PPG_MAX_DRAIN; d++) {
-        if (d > 0 && (int32_t)(metrics_deadline_tick - xTaskGetTickCount()) < (int32_t)margin)
-            break;
-        s_resp_status = 0xFF;
-        TickType_t req_t0 = xTaskGetTickCount();
-        esp_err_t rc = legacy_request(CMD_PPG_RT, 0, &mode_arg, 1, true, 2000);
-        if (rc != ESP_OK) {
-            if (d == 0 && s_conn_handle != BLE_HS_CONN_HANDLE_NONE &&
-                s_resp_status != 0 && s_resp_status != 0xFF) {
-                ESP_LOGW(TAG, "live PPG: 0x1C rejected (status=%u) — continuing metrics only",
-                         (unsigned)s_resp_status);
-                rec->raw_ppg_unsupported = true;
-                return 0;
-            }
-            if (total > 0)
-                break;
-            return -1;
+    s_resp_status = 0xFF;
+    if (legacy_ask(LEGACY_DO_RAW) != ESP_OK) {
+        if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE && s_resp_status != 0 && s_resp_status != 0xFF) {
+            ESP_LOGW(TAG, "live PPG: 0x1C rejected (status=%u) — continuing metrics only",
+                     (unsigned)s_resp_status);
+            rec->raw_ppg_unsupported = true;
+            return 0;
         }
-        TickType_t req_dt = xTaskGetTickCount() - req_t0;
-        if (est_pkt_ticks) {
-            TickType_t ema = (*est_pkt_ticks * 3u + req_dt) / 4u;
-            if (ema < pdMS_TO_TICKS(100)) ema = pdMS_TO_TICKS(100);
-            if (ema > pdMS_TO_TICKS(700)) ema = pdMS_TO_TICKS(700);
-            *est_pkt_ticks = ema;
-            margin = ema;
-        }
-        if (s_resp_payload_len < 2) {
-            last_cnt = 0;
-            break;
-        }
-        uint16_t decl = (uint16_t)s_resp_payload[0] | ((uint16_t)s_resp_payload[1] << 8);
-        uint16_t avail = (uint16_t)((s_resp_payload_len - 2) / 9);
-        uint16_t cnt = (decl < avail) ? decl : avail;
-        for (uint16_t k = 0; k < cnt && total < LEGACY_PPG_BATCH_CAP; k++) {
-            const uint8_t *r = s_resp_payload + 2 + (size_t)k * 9u;
-            s_ppg_ch1[total] = (uint32_t)r[0] | ((uint32_t)r[1] << 8) |
-                               ((uint32_t)r[2] << 16) | ((uint32_t)r[3] << 24);
-            s_ppg_ch2[total] = (uint32_t)r[4] | ((uint32_t)r[5] << 8) |
-                               ((uint32_t)r[6] << 16) | ((uint32_t)r[7] << 24);
-            s_ppg_flg[total] = r[8];
-            total++;
-        }
-        if (decl > LEGACY_PPG_PKT_CAP)
-            s_link.now.req_stray++;    /* answers do not name their command: this one is not PPG */
-        else if (decl > avail)
-            s_link.now.cut_ppg += (uint32_t)decl - avail;
-        last_cnt = (int)cnt;
-        if (cnt < LEGACY_PPG_PKT_CAP)
-            break;
-        if (d == LEGACY_PPG_MAX_DRAIN - 1)
-            hit_cap = true;
+        return -1;
     }
 
-    rec->sec_ppg_cnt += total;
-    if (total > 0 && rec->active) {
-        struct timeval tv;
-        gettimeofday(&tv, NULL);
-        int64_t now_us = (int64_t)tv.tv_sec * 1000000LL + (int64_t)tv.tv_usec;
-        int64_t start_us;
-        int64_t dt_us;
-        uint16_t extra_flags = hit_cap ? PPG_FLAG_FIFO_OVERFLOW : 0u;
-        if (rec->prev_raw_us > 0 && now_us > rec->prev_raw_us &&
-            (now_us - rec->prev_raw_us) <= 2500000LL) {
-            start_us = rec->prev_raw_us;
-            dt_us = now_us - start_us;
-        } else {
-            dt_us = ((int64_t)total * 1000000LL) / 150LL;
-            if (dt_us <= 0) dt_us = 1000000LL;
-            start_us = now_us - dt_us;
-            extra_flags |= PPG_FLAG_DISCONTINUITY;
-        }
-        ox_link_ppg(&s_link, now_us, total, LEGACY_PPG_FIFO);
-        if (ppg_writer_push_batch(s_ppg_writer, start_us, (uint32_t)dt_us,
-                                  s_ppg_ch1, s_ppg_ch2, s_ppg_flg,
-                                  total, extra_flags) != 0) {
-            ESP_LOGE(TAG, "live PPG SD write error — closing files");
-            return -2;
-        }
-        rec->raw_sample_idx += total;
-        rec->prev_raw_us = now_us;
+    uint16_t cnt = s_last_req.samples;
+    rec->sec_ppg_cnt += cnt;
+    if (cnt == 0 || !rec->active)
+        return 0;
+
+    for (uint16_t k = 0; k < cnt; k++) {
+        const uint8_t *r = s_resp_payload + 2 + (size_t)k * 9u;
+        s_ppg_ch1[k] = (uint32_t)r[0] | ((uint32_t)r[1] << 8) |
+                       ((uint32_t)r[2] << 16) | ((uint32_t)r[3] << 24);
+        s_ppg_ch2[k] = (uint32_t)r[4] | ((uint32_t)r[5] << 8) |
+                       ((uint32_t)r[6] << 16) | ((uint32_t)r[7] << 24);
+        s_ppg_flg[k] = r[8];
     }
-    return last_cnt;
+
+    int64_t now_us = legacy_live_wall_us();
+    int64_t start_us = rec->prev_raw_us;
+    uint16_t flags = 0;
+    if (start_us <= 0 || now_us <= start_us || now_us - start_us > 2500000LL) {
+        start_us = now_us - (int64_t)cnt * 1000000LL / 150LL;
+        flags = PPG_FLAG_DISCONTINUITY;
+    }
+    ox_link_ppg(&s_link, now_us, cnt, LEGACY_PPG_FIFO);
+    if (ppg_writer_push_batch(s_ppg_writer, start_us, (uint32_t)(now_us - start_us),
+                              s_ppg_ch1, s_ppg_ch2, s_ppg_flg, cnt, flags) != 0) {
+        ESP_LOGE(TAG, "live PPG SD write error — closing files");
+        return -2;
+    }
+    rec->raw_sample_idx += cnt;
+    rec->prev_raw_us = now_us;
+    return 0;
+}
+
+/* Once a minute, for the log: how the requests went, the connection interval,
+ * and the least stack (bytes) and internal memory that were ever left. */
+static void legacy_log_use(void)
+{
+    int64_t now = esp_timer_get_time();
+    if (now - s_use.from_us < 60000000LL) return;
+    struct ble_gap_conn_desc desc;
+    unsigned itvl = ble_gap_conn_find(s_conn_handle, &desc) == 0 ? desc.conn_itvl : 0u;
+    char line[LEGACY_USE_LINE];
+    s_use.elapsed_us = now - s_use.from_us;
+    legacy_use_line(&s_use, line, sizeof(line));
+    ESP_LOGI(TAG, "ring requests: %s itvl=%u.%02u ms stack=%u heap=%u", line,
+             itvl * 5u / 4u, itvl * 125u % 100u,
+             (unsigned)uxTaskGetStackHighWaterMark(NULL),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    if (s_live_rec.active) legacy_use_move(&s_use_rec, &s_use, now);
+    else legacy_use_start(&s_use, now);
 }
 
 /* ── Background watch task ─────────────────────────────────────────── */
@@ -2315,49 +2323,38 @@ static void pull_task(void *arg)
             legacy_negotiate_fast_link();
 
             bool live_off_finger = false;
-            bool need_metrics = true;
-            bool has_metrics_grid = false;
-            TickType_t next_metrics_tick = 0;
-            TickType_t est_pkt_ticks = pdMS_TO_TICKS(350);
             int consec_err = 0;
             int off_finger_streak = 0;
             s_live_rec.last_life_ms = legacy_live_now_ms();
             s_live_rec.sec_ppg_cnt = 0;
+            legacy_sched_t sched;
+            legacy_sched_reset(&sched, esp_timer_get_time(), !s_live_rec.raw_ppg_unsupported);
+            memset(&s_use, 0, sizeof(s_use));
+            legacy_use_start(&s_use, esp_timer_get_time());
 
             while (s_paired && s_probe_mode == OX_PROBE_LIVE_PPG &&
                    s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
-                TickType_t now_t = xTaskGetTickCount();
-                if (!need_metrics && has_metrics_grid &&
-                    (int32_t)(now_t - next_metrics_tick) >= 0) {
-                    need_metrics = true;
+                legacy_log_use();
+                legacy_action_t todo = legacy_sched_next(&sched, esp_timer_get_time());
+                if (todo.what == LEGACY_DO_WAIT) {
+                    /* whole ticks, at least one, and not too long to notice a stop */
+                    int64_t ms = (todo.until_us - esp_timer_get_time() + 999) / 1000;
+                    vTaskDelay(pdMS_TO_TICKS((uint32_t)(ms > 100 ? 100 : ms > 0 ? ms : 0)) + 1);
+                    continue;
                 }
 
-                bool just_polled = false;
-                if (need_metrics) {
+                if (todo.what == LEGACY_DO_VITALS) {
                     uint8_t spo2 = 0, bat = 0, motion = 0, pi_raw = 0, st_b = 0;
                     uint16_t hr = 0;
-                    TickType_t poll_start = xTaskGetTickCount();
                     int pstat = legacy_poll_rt_param(&spo2, &hr, &bat, &motion, &pi_raw, &st_b);
+                    legacy_sched_complete(&sched, &s_last_req);
+                    legacy_use_add(&s_use, &s_last_req);
                     if (pstat < 0) {
                         if (++consec_err >= 3 || s_conn_handle == BLE_HS_CONN_HANDLE_NONE)
                             break;
-                        has_metrics_grid = false;
-                        vTaskDelay(pdMS_TO_TICKS(300));
                         continue;
                     }
-                    if (!has_metrics_grid) {
-                        next_metrics_tick = poll_start + pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS);
-                        has_metrics_grid = true;
-                    } else {
-                        next_metrics_tick += pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS);
-                        TickType_t now2 = xTaskGetTickCount();
-                        if ((int32_t)(now2 - next_metrics_tick) >= (int32_t)pdMS_TO_TICKS(2 * LEGACY_LIVE_METRICS_MS)) {
-                            next_metrics_tick = now2 + pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS);
-                        }
-                    }
-                    need_metrics = false;
                     consec_err = 0;
-                    just_polled = true;
 
                     if (pstat == 1) {
                         if ((s_live_rec.metrics_rows > 0 || s_live_rec.raw_sample_idx > 0) &&
@@ -2366,9 +2363,7 @@ static void pull_task(void *arg)
                                 ESP_LOGI(TAG, "live PPG: off-finger detected — debouncing %ds before finalizing",
                                          LEGACY_LIVE_OFF_FINGER_DEBOUNCE);
                             }
-                            vTaskDelay(pdMS_TO_TICKS(LEGACY_LIVE_METRICS_MS));
-                            need_metrics = true;
-                            has_metrics_grid = false;
+                            sched.raw_on = false;
                             continue;
                         }
                         live_off_finger = true;
@@ -2376,6 +2371,7 @@ static void pull_task(void *arg)
                     }
 
                     off_finger_streak = 0;
+                    sched.raw_on = !s_live_rec.raw_ppg_unsupported;
                     s_synced_this_idle = false;
                     bool v_ok = ox_live_vitals_valid(spo2, hr);
 
@@ -2393,14 +2389,13 @@ static void pull_task(void *arg)
                     } else if (!s_live_rec.active) {
                         esp_err_t oe = legacy_live_open_or_resume(&s_live_rec);
                         if (oe == ESP_ERR_INVALID_STATE) {
-                            vTaskDelay(pdMS_TO_TICKS(1000));
-                            need_metrics = true;
-                            has_metrics_grid = false;
+                            s_live_rec.sec_ppg_cnt = 0;
                             continue;
                         }
                         if (oe != ESP_OK) {
                             break;
                         }
+                        legacy_use_start(&s_use, esp_timer_get_time());
                     }
 
                     if (s_live_rec.active) {
@@ -2429,16 +2424,13 @@ static void pull_task(void *arg)
                             }
                         }
                     }
-                }
-
-                int32_t rem_before = (int32_t)(next_metrics_tick - xTaskGetTickCount());
-                if (!just_polled && rem_before < (int32_t)est_pkt_ticks) {
-                    if (rem_before > 0) vTaskDelay((TickType_t)rem_before);
                     continue;
                 }
 
-                int drc = legacy_drain_rt_ppg(&s_live_rec, next_metrics_tick,
-                                              &est_pkt_ticks);
+                int drc = legacy_ask_raw(&s_live_rec);
+                legacy_sched_complete(&sched, &s_last_req);
+                legacy_use_add(&s_use, &s_last_req);
+                if (s_live_rec.raw_ppg_unsupported) sched.raw_on = false;
                 if (drc == -2) {
                     legacy_live_pause(&s_live_rec);
                     break;
@@ -2446,22 +2438,9 @@ static void pull_task(void *arg)
                 if (drc < 0) {
                     if (++consec_err >= 3 || s_conn_handle == BLE_HS_CONN_HANDLE_NONE)
                         break;
-                    vTaskDelay(pdMS_TO_TICKS(100));
                     continue;
                 }
                 consec_err = 0;
-
-                int32_t met_rem = (int32_t)(next_metrics_tick - xTaskGetTickCount());
-                if (drc == LEGACY_PPG_PKT_CAP && met_rem >= (int32_t)est_pkt_ticks) {
-                    vTaskDelay(pdMS_TO_TICKS(10));
-                } else if (met_rem > 0) {
-                    TickType_t sleep_t = (TickType_t)met_rem;
-                    if (met_rem >= (int32_t)est_pkt_ticks) {
-                        TickType_t cap_t = pdMS_TO_TICKS(LEGACY_LIVE_DRAIN_SLEEP_MS);
-                        if (cap_t < sleep_t) sleep_t = cap_t;
-                    }
-                    vTaskDelay(sleep_t);
-                }
             }
 
             legacy_live_pause(&s_live_rec);

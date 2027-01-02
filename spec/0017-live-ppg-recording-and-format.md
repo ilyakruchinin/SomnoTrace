@@ -45,7 +45,19 @@ Live measurements against real hardware (`Oxyfit 0677` FW `1.4.0` and `SHQO2Pro 
   - Live GATT discovery on `Oxyfit 0677` (`E7:9D:9A:62:6B:62`, FW `1.4.0`) exposed only Viatom service `14839ac4-...`, Nordic DFU `0000fe59-...`, GAP `1800`, GATT `1801`, and DIS `180A`.
   - Moving-hand tests confirmed `0x1C` byte `8` stays constant (`0xE0` = `224`) even while `0x17[9]` scalar `motion` rises (`28 → 44`).
   - Live opcode sweeps across `0x06..0x0F` and `0x25..0xF0` returned only existing documented commands — Gen1 hardware exposes motion solely as the 1 Hz scalar `0x17[9]`.
-- **Optimal Gen1 link & drain loop:** On entering `OX_PROBE_LIVE_PPG`, request faster connection parameters matching `Oxyfit` GAP PPCP (`itvl = 7.5–20 ms`, `latency = 0`, `supervision_timeout = 4000 ms`) via `ble_gap_update_params()` and non-fatal ATT MTU exchange. Poll `0x17` at `1000 ms`, burst-drain `0x1C(0x00)` back-to-back until `cnt < 50` (up to 12 calls), then sleep adaptively (`450 ms` or time until next `1000 ms` metrics tick).
+- **Link:** On entering `OX_PROBE_LIVE_PPG`, a connection interval above 20 ms is changed to 15–20 ms (`latency = 0`, `supervision_timeout = 4000 ms`) with `ble_gap_update_params()`, followed by a non-fatal ATT MTU exchange.
+- **Request schedule (`main/legacy_ppg_schedule.c`):** one request at a time, on a fixed grid of one second that starts with the connection:
+
+  | Time in the second | Request |
+  |---|---|
+  | 0 ms | `0x17` vitals |
+  | 60, 300, 540, 780 ms | `0x1C` raw PPG, once each |
+
+  - The ring measures 36 to 42 samples from one raw request to the next. A reply holds up to 50, so a backlog shrinks by up to 50 samples a second, and the ring's memory is never near full on a healthy link.
+  - The times never move with the answers, so nothing drifts. Raw slots that have passed are joined into one request. Seconds that have passed without a vitals request are left out, not made up for.
+  - A raw request starts only if at least 100 ms are left before the next vitals request. On a slow link, one raw request follows every vitals answer in any case, so neither starves the other.
+  - While the finger is off or `0x1C` was refused, only vitals are requested.
+- **Which answer belongs to which request:** answers do not name their command. An answer to `0x1C` has exactly `2 + 9 × count` bytes with `count ≤ 50`, which an answer to `0x17` (12 or 13 bytes) never has. An answer that does not fit the request is put aside, never stored, and the right one is waited for until the 2 s limit. Three requests in a row without a usable answer end the connection, and the recording continues after the reconnect.
 
 ### 4.2 Gen2 (`OxyII` — `e8fb0001-a14b-98f9-831b-4e2941d01248`)
 
@@ -116,6 +128,20 @@ The log tells how complete a live recording is (`main/ox_link_stats.c`, both gen
 **`link frame numbers`** (Gen2, pushed stream). Every frame has a number byte. It is not documented whether the ring counts its frames with it. The line shows how often the number was one higher than in the frame before, the same, or anything else, for PPG frames and for all pushed frames. Only if nearly all of one kind are `next` do its `jump` and `missed` prove lost frames. Otherwise they mean nothing. 256 lost frames in a row, or a multiple of that, cannot be seen.
 
 **`link use`:** parts of the recording and the time between them, requests sent, without an answer within the limit, failed, and answers that came too late or belong to another request (`stray`), how often a silent stream was asked for again, and changes to polling.
+
+**`ring requests`** (Gen1): once a minute, and for the whole recording when it pauses or ends. It shows how the schedule in §4.1 works out.
+
+| Field | Meaning |
+|---|---|
+| `rate` | Samples received per second. About 150 is complete |
+| `full/part/empty` | Raw answers with 50, 1 to 49 and 0 samples. On a healthy link nearly all are `part`. Many `full` ones mean a backlog |
+| `streak` | Most `full` answers in a row |
+| `raw ms`, `vitals … ms` | Time from request to complete answer: half, 95% and 99% of them were faster (steps of 25 ms, `575` means 575 or more) |
+| `first ms` | Time from request to the first part of a raw answer: mean and longest |
+| `parts` | Notifications per raw answer |
+| `gap` | Longest time in ms from one request to the next of its kind |
+| `failed` | Raw and vitals requests without a usable answer |
+| `itvl`, `stack`, `heap` | Once a minute only: connection interval now, and the least stack and internal memory (bytes) that were ever left |
 
 Without usable frame numbers the protocol gives no proof that the ring sent everything it measured. Neither ring reports how many samples it took.
 
@@ -191,7 +217,7 @@ const raw = new Uint8Array(await new Response(
 ## 6. Acceptance Criteria
 
 - [x] `OX_PROBE_LIVE_PPG` is automatically selected whenever a Project S slot is paired and enabled (`projects_live_capture_wanted()`), and `OX_PROBE_PERSISTENT` (download after sleep) is automatically selected otherwise; the manual Recording Mode selector and `/api/ox/probe-mode` endpoint have been removed.
-- [x] Gen2 enables `0x10(0x0D)` auto-push (`0x11` vitals + `0x13` 150 Hz PPG + `0x14` 3-axis ACC) with automatic fallback to `0x04` + burst-drained `0x05`; Gen1 uses `write-without-response` when advertised and burst-drains `0x1C(0x00)`.
+- [x] Gen2 enables `0x10(0x0D)` auto-push (`0x11` vitals + `0x13` 150 Hz PPG + `0x14` 3-axis ACC) with automatic fallback to `0x04` + burst-drained `0x05`; Gen1 uses `write-without-response` when advertised and requests `0x1C(0x00)` four times a second on a fixed grid.
 - [x] `OX_PROBE_LIVE_PPG` skips post-session ring file downloads, disconnects immediately on confirmed off-finger, and emits 6-channel `SNTv4` (`vitals.snt` + `perfusion_index`).
 - [x] Duplicate flash downloads already covered `>= 80%` (or `< 30 s` uncovered) by a ready `live_ppg` recording are skipped in `oximetry_canonical.c`, while longer flash downloads following an early Live PPG BLE disconnect are preserved.
 - [x] Torn-tail `.ppg.gz` truncation preserves all prior `PPG1`/`ACC1` gzip members, and pause/resume appends cleanly with `PPG_FLAG_DISCONTINUITY`.
@@ -204,6 +230,7 @@ const raw = new Uint8Array(await new Response(
 
 ## 8. Changelog
 
+- 2027-01-02: Gen1 live mode asks for vitals and raw PPG on a fixed grid (§4.1) in place of draining the ring and then sleeping. Answers are matched to their request by length. New log line `ring requests` (§4.4).
 - 2027-01-02: Counters for lost and late data in the log (§4.4). `drops=` in `live PPG paused/saved` was always 0 when a stream had been stopped before, and is now the sum of the recording.
 - 2026-12-29: Only vitals rows open, continue or end a live recording (§4.3). Raw PPG before the first valid vitals is dropped, and a recording ends after 90 s without a sign of life even if raw PPG continues.
 - 2026-12-14: Batched SNTv4 `ppg_writer` blocks up to `SNT4_FLUSH_TARGET_BYTES` (24 KB, ~25–30 s per gzip member) to cut member count and SD `fsync()` frequency ~10× while keeping immediate flush on pause/close.
