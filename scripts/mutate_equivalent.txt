@@ -125,3 +125,5 @@ main/oxyii_trailer.c:95:arithmetic:-→+
 main/ox_link_stats.c:72:relational:>→>=
 # is_repeat(): with one sample the last memcmp has length 0, so the result is false either way.
 main/legacy_reply.c:50:relational:>→>=
+# legacy_time_rest(): if both are equal, the end stays the same.
+main/legacy_ppg_time.c:90:relational:<→<=

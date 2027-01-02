@@ -71,6 +71,11 @@ Live measurements against real hardware (`Oxyfit 0677` FW `1.4.0` and `SHQO2Pro 
   - Every connection starts with a ping. If the ring has not answered any on this connection, 1 s of silence has to do instead. Only on such a ring, an answer more than 3 s late could still count for a newer request.
   - Three requests in a row without a usable answer, pings included, end the connection. The recording continues after the reconnect.
   - Outside live mode nothing but vitals is polled, and any answer of at least 12 bytes counts, as before.
+- **When raw samples were measured (`main/legacy_ppg_time.c`):** an answer carries no time. Only one that is not full ends with the newest sample. After a full one up to 206 more were waiting in the ring, so its samples can be 1.4 s old.
+  - Full answers are held back until one comes that is not full within 250 ms, at most 1500 samples (10 s at 150 Hz). Then all of them are written together and end at that answer. They follow the samples before without a break.
+  - Samples can be missing after a raw request without an answer, after a longer pause of the requests, and when more than 256 should have been waiting. Then the samples are counted back from the last one at 150 Hz. A hole of more than 0.1 s stays open and is marked with `DISCONTINUITY`.
+  - On a link that is too slow all the time every answer is full. Then the time is known to about 2 s only, and lost samples between the answers leave no mark, as before.
+  - This needs the ring to answer with the oldest samples first and to measure 150 a second. A rate of 150 in `ring requests` on a good link, with nearly all answers `part`, shows both.
 
 ### 4.2 Gen2 (`OxyII` — `e8fb0001-a14b-98f9-831b-4e2941d01248`)
 
@@ -243,6 +248,7 @@ const raw = new Uint8Array(await new Response(
 
 ## 8. Changelog
 
+- 2027-01-03: Raw PPG of Gen1 gets its time from the next answer that is not full (§4.1). After a missing answer it was up to 1.8 s off for up to 10 s, and the hole was closed without a mark.
 - 2027-01-02: Gen1 answers are checked more strictly, and a ping after a missing answer keeps late ones apart (§4.1). The rate in `link signs` no longer loses the part of a millisecond of every packet, which showed up to 0.3% too much (§4.4).
 - 2027-01-02: Gen1 live mode asks for vitals and raw PPG on a fixed grid (§4.1) in place of draining the ring and then sleeping. Answers are matched to their request by length. New log line `ring requests` (§4.4).
 - 2027-01-02: Counters for lost and late data in the log (§4.4). `drops=` in `live PPG paused/saved` was always 0 when a stream had been stopped before, and is now the sum of the recording.

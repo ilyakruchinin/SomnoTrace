@@ -32,6 +32,7 @@
 #include "ox_link_stats.h"
 #include "legacy_file_list.h"
 #include "legacy_ppg_schedule.h"
+#include "legacy_ppg_time.h"
 #include "legacy_reply.h"
 #include "oxyii_codec.h"
 #include "sd_storage.h"
@@ -119,11 +120,9 @@ void ox_store_part_remove(const char *name);
 #define CMD_RT_WAVE         0x1B
 #define CMD_PPG_RT          0x1C
 
-#define LEGACY_PPG_PKT_CAP          LEGACY_SCHED_FULL
 #define LEGACY_ASK_MS               2000 /* longest wait for vitals or raw PPG */
 #define LEGACY_FIRST_PING_MS        1000 /* the same for a ping, if none was ever answered */
 #define LEGACY_NO_STATUS            0xFF /* in s_resp_status: no answer yet */
-#define LEGACY_PPG_FIFO             256  /* samples that the ring keeps for 0x1C */
 #define LEGACY_LIVE_OFF_FINGER_DEBOUNCE 12
 #define LEGACY_LIVE_RESUME_WINDOW_MS    (30 * 60 * 1000)
 #define LEGACY_LIVE_MIN_FREE_BYTES      (10ULL * 1024ULL * 1024ULL)
@@ -1624,7 +1623,7 @@ typedef struct {
     uint32_t raw_sample_idx;
     uint32_t metrics_rows;
     uint32_t valid_metrics_rows;
-    int64_t prev_raw_us;
+    legacy_time_t time;          /* when the raw samples were measured */
     uint32_t last_life_ms;
     uint32_t sec_ppg_cnt;
     TickType_t last_sample_tick;
@@ -1645,11 +1644,11 @@ static bool legacy_ensure_ppg_buffers(void)
     if (!s_ppg_writer)
         s_ppg_writer = ppg_writer_create();
     if (!s_ppg_ch1)
-        s_ppg_ch1 = heap_caps_malloc(LEGACY_PPG_PKT_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+        s_ppg_ch1 = heap_caps_malloc(LEGACY_TIME_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
     if (!s_ppg_ch2)
-        s_ppg_ch2 = heap_caps_malloc(LEGACY_PPG_PKT_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+        s_ppg_ch2 = heap_caps_malloc(LEGACY_TIME_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
     if (!s_ppg_flg)
-        s_ppg_flg = heap_caps_malloc(LEGACY_PPG_PKT_CAP * sizeof(uint8_t), MALLOC_CAP_SPIRAM);
+        s_ppg_flg = heap_caps_malloc(LEGACY_TIME_CAP * sizeof(uint8_t), MALLOC_CAP_SPIRAM);
     return s_ppg_writer && s_ppg_ch1 && s_ppg_ch2 && s_ppg_flg;
 }
 
@@ -1680,11 +1679,33 @@ static ox_live_state_t legacy_live_state(const legacy_live_rec_t *rec)
                ? OX_LIVE_PAUSED : OX_LIVE_CLOSED;
 }
 
+/* Writes the raw samples that were held back.  They are the first `count` in the
+ * buffers. */
+static int legacy_live_write_raw(uint32_t count, const legacy_span_t *span)
+{
+    int rc = ppg_writer_push_batch(s_ppg_writer, span->start_us, span->duration_us,
+                                   s_ppg_ch1, s_ppg_ch2, s_ppg_flg, (uint16_t)count,
+                                   span->hole ? PPG_FLAG_DISCONTINUITY : 0);
+    if (rc != 0)
+        ESP_LOGE(TAG, "live PPG SD write error — closing files");
+    return rc;
+}
+
+/* The held samples cannot wait for an answer that tells their time. */
+static int legacy_live_write_rest(legacy_live_rec_t *rec)
+{
+    uint32_t held = rec->time.held;
+    legacy_span_t span;
+    return legacy_time_rest(&rec->time, &span) ? legacy_live_write_raw(held, &span) : 0;
+}
+
 static void legacy_live_pause(legacy_live_rec_t *rec)
 {
     if (!rec) return;
-    if (s_ppg_writer && ppg_writer_is_open(s_ppg_writer))
+    if (s_ppg_writer && ppg_writer_is_open(s_ppg_writer)) {
+        legacy_live_write_rest(rec);
         ppg_writer_close(s_ppg_writer);
+    }
     if (rec->f_metrics) {
         fflush(rec->f_metrics);
         fsync(fileno(rec->f_metrics));
@@ -1884,7 +1905,7 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
                             PPG_FLAG_GEN1_OXY, 1500) == 0) {
             rec->f_metrics = fopen(rec->metrics_path, "a");
             if (rec->f_metrics) {
-                rec->prev_raw_us = 0;
+                legacy_time_reset(&rec->time);
                 rec->sec_ppg_cnt = 0;
                 rec->active = true;
                 ox_link_open(&s_link, false, legacy_live_wall_us());
@@ -1970,6 +1991,7 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
     fprintf(rec->f_metrics, "unix_ts,pkt_cnt,state,rec_flag,spo2_pct,hr_bpm,motion,motion_2,pi_raw,battery_pct,ppg_cnt\n");
     fflush(rec->f_metrics);
 
+    legacy_time_reset(&rec->time);
     rec->active = true;
     rec->resumable = true;
     ox_link_open(&s_link, true, legacy_live_wall_us());
@@ -2106,6 +2128,12 @@ static int legacy_ask_raw(legacy_live_rec_t *rec)
     if (!legacy_ensure_ppg_buffers())
         return -2;
     esp_err_t rc = legacy_ask(LEGACY_DO_RAW);
+    if (rec->active &&
+        (rc != ESP_OK || legacy_time_lost(&rec->time, s_last_req.start_us, legacy_live_wall_us()))) {
+        if (legacy_live_write_rest(rec) != 0)
+            return -2;
+        legacy_time_doubt(&rec->time);
+    }
     if (rc != ESP_OK) {
         if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE && rc == ESP_ERR_NOT_SUPPORTED) {
             ESP_LOGW(TAG, "live PPG: 0x1C rejected (status=%u) — continuing metrics only",
@@ -2118,33 +2146,29 @@ static int legacy_ask_raw(legacy_live_rec_t *rec)
 
     uint16_t cnt = s_last_req.samples;
     rec->sec_ppg_cnt += cnt;
-    if (cnt == 0 || !rec->active)
+    if (!rec->active)
         return 0;
+
+    uint32_t held = rec->time.held;
 
     for (uint16_t k = 0; k < cnt; k++) {
         const uint8_t *r = s_resp_payload + 2 + (size_t)k * 9u;
-        s_ppg_ch1[k] = (uint32_t)r[0] | ((uint32_t)r[1] << 8) |
+        s_ppg_ch1[held + k] = (uint32_t)r[0] | ((uint32_t)r[1] << 8) |
                        ((uint32_t)r[2] << 16) | ((uint32_t)r[3] << 24);
-        s_ppg_ch2[k] = (uint32_t)r[4] | ((uint32_t)r[5] << 8) |
+        s_ppg_ch2[held + k] = (uint32_t)r[4] | ((uint32_t)r[5] << 8) |
                        ((uint32_t)r[6] << 16) | ((uint32_t)r[7] << 24);
-        s_ppg_flg[k] = r[8];
+        s_ppg_flg[held + k] = r[8];
     }
 
     int64_t now_us = legacy_live_wall_us();
-    int64_t start_us = rec->prev_raw_us;
-    uint16_t flags = 0;
-    if (start_us <= 0 || now_us <= start_us || now_us - start_us > 2500000LL) {
-        start_us = now_us - (int64_t)cnt * 1000000LL / 150LL;
-        flags = PPG_FLAG_DISCONTINUITY;
-    }
-    ox_link_ppg(&s_link, now_us, cnt, LEGACY_PPG_FIFO);
-    if (ppg_writer_push_batch(s_ppg_writer, start_us, (uint32_t)(now_us - start_us),
-                              s_ppg_ch1, s_ppg_ch2, s_ppg_flg, cnt, flags) != 0) {
-        ESP_LOGE(TAG, "live PPG SD write error — closing files");
+    if (cnt > 0)
+        ox_link_ppg(&s_link, now_us, cnt, LEGACY_TIME_FIFO);
+    legacy_span_t span;
+    if (legacy_time_add(&rec->time, cnt, s_last_req.start_us,
+                        s_last_req.end_us - s_last_req.start_us, now_us, &span) &&
+        legacy_live_write_raw(held + cnt, &span) != 0)
         return -2;
-    }
     rec->raw_sample_idx += cnt;
-    rec->prev_raw_us = now_us;
     return 0;
 }
 
