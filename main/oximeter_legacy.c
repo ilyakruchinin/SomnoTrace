@@ -32,6 +32,7 @@
 #include "ox_link_stats.h"
 #include "legacy_file_list.h"
 #include "legacy_ppg_schedule.h"
+#include "legacy_reply.h"
 #include "oxyii_codec.h"
 #include "sd_storage.h"
 #include "as11_ble.h"
@@ -120,6 +121,8 @@ void ox_store_part_remove(const char *name);
 
 #define LEGACY_PPG_PKT_CAP          LEGACY_SCHED_FULL
 #define LEGACY_ASK_MS               2000 /* longest wait for vitals or raw PPG */
+#define LEGACY_FIRST_PING_MS        1000 /* the same for a ping, if none was ever answered */
+#define LEGACY_NO_STATUS            0xFF /* in s_resp_status: no answer yet */
 #define LEGACY_PPG_FIFO             256  /* samples that the ring keeps for 0x1C */
 #define LEGACY_LIVE_OFF_FINGER_DEBOUNCE 12
 #define LEGACY_LIVE_RESUME_WINDOW_MS    (30 * 60 * 1000)
@@ -282,6 +285,7 @@ static uint8_t s_resp_status;
 static EXT_RAM_BSS_ATTR ox_link_stats_t s_link;
 static EXT_RAM_BSS_ATTR legacy_use_t s_use, s_use_rec;   /* this minute, this recording */
 static legacy_result_t s_last_req;
+static EXT_RAM_BSS_ATTR legacy_match_t s_match;
 static uint16_t s_resp_block;
 static uint8_t *s_resp_payload;
 static int s_resp_payload_len;
@@ -2000,44 +2004,71 @@ static void legacy_negotiate_fast_link(void)
     ble_gattc_exchange_mtu(s_conn_handle, NULL, NULL);
 }
 
-/* Samples in an answer to 0x1C, or -1 if it is not one.  Answers do not name
- * their request.  The length tells the two apart: 2 + 9 * samples never is the
- * 12 or 13 bytes of an answer to 0x17. */
-static int legacy_raw_samples(void)
+/* Time is up for a request that started at start_us?  Otherwise waits for the
+ * next answer. */
+static esp_err_t legacy_next_reply(int64_t start_us, int limit_ms)
 {
-    if (s_resp_payload_len < 2) return -1;
-    int cnt = s_resp_payload[0] | (s_resp_payload[1] << 8);
-    return cnt <= LEGACY_PPG_PKT_CAP && s_resp_payload_len == 2 + cnt * 9 ? cnt : -1;
+    s_link.now.req_stray++;
+    int64_t left_ms = limit_ms - (esp_timer_get_time() - start_us) / 1000;
+    if (left_ms <= 0 || s_conn_handle == BLE_HS_CONN_HANDLE_NONE ||
+        xSemaphoreTake(s_resp_sem, pdMS_TO_TICKS(left_ms)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+    return s_resp_status == 0 ? ESP_OK : ESP_FAIL;
 }
 
-/* One request for vitals or raw PPG, with its times in s_last_req.  After a
- * request without an answer in time, that answer can still come and would be
- * taken for the next one, and so on.  So one that does not fit is put aside, and
- * the right one is waited for. */
+/* An answer to an earlier request can still come.  Waits until it cannot any more. */
+static esp_err_t legacy_settle(void)
+{
+    int64_t start_us = esp_timer_get_time();
+    int limit_ms = s_match.ping_known ? LEGACY_ASK_MS : LEGACY_FIRST_PING_MS;
+    s_resp_status = LEGACY_NO_STATUS;
+    esp_err_t rc = legacy_request(CMD_PING, 0, NULL, 0, true, limit_ms);
+    while (rc == ESP_OK || (rc == ESP_FAIL && s_resp_status != LEGACY_NO_STATUS)) {
+        if (legacy_match_ping(&s_match, s_resp_status, s_resp_payload_len)) return ESP_OK;
+        rc = legacy_next_reply(start_us, limit_ms);
+    }
+    return rc == ESP_ERR_TIMEOUT && legacy_match_silence(&s_match) ? ESP_OK : rc;
+}
+
+/* One request for vitals or raw PPG in live mode, with its times in s_last_req.
+ * An answer that does not fit is put aside, and the right one is waited for.
+ * ESP_ERR_NOT_SUPPORTED: the ring refused. */
 static esp_err_t legacy_ask(legacy_do_t what)
 {
     static const uint8_t mode_arg = 0x00;
     bool raw = what == LEGACY_DO_RAW;
     legacy_result_t *r = &s_last_req;
     *r = (legacy_result_t){ .what = what, .start_us = esp_timer_get_time() };
-    esp_err_t rc = raw ? legacy_request(CMD_PPG_RT, 0, &mode_arg, 1, true, LEGACY_ASK_MS)
-                       : legacy_request(CMD_RT_PARAM, 0, NULL, 0, true, LEGACY_ASK_MS);
-    int cnt = -1;
-    while (rc == ESP_OK) {
-        cnt = legacy_raw_samples();
-        if (raw ? cnt >= 0 : cnt < 0 && s_resp_payload_len >= 12) break;
-        s_link.now.req_stray++;
-        int64_t left_ms = LEGACY_ASK_MS - (esp_timer_get_time() - r->start_us) / 1000;
-        if (left_ms <= 0 || s_conn_handle == BLE_HS_CONN_HANDLE_NONE ||
-            xSemaphoreTake(s_resp_sem, pdMS_TO_TICKS(left_ms)) != pdTRUE || s_resp_status != 0)
-            rc = ESP_ERR_TIMEOUT;
+    esp_err_t rc = s_match.unsure ? legacy_settle() : ESP_OK;
+    if (rc == ESP_OK) {
+        r->start_us = esp_timer_get_time();
+        s_resp_status = LEGACY_NO_STATUS;
+        rc = raw ? legacy_request(CMD_PPG_RT, 0, &mode_arg, 1, true, LEGACY_ASK_MS)
+                 : legacy_request(CMD_RT_PARAM, 0, NULL, 0, true, LEGACY_ASK_MS);
+        while (rc == ESP_OK &&
+               legacy_match_reply(&s_match, what, s_resp_payload, s_resp_payload_len) != LEGACY_REPLY_TAKE) {
+            ESP_LOGW(TAG, "live PPG: answer of %d bytes does not fit cmd=0x%02x — put aside",
+                     s_resp_payload_len, raw ? CMD_PPG_RT : CMD_RT_PARAM);
+            rc = legacy_next_reply(r->start_us, LEGACY_ASK_MS);
+        }
+        if (rc == ESP_FAIL && s_resp_status != 0 && s_resp_status != LEGACY_NO_STATUS)
+            rc = ESP_ERR_NOT_SUPPORTED;
+        legacy_match_done(&s_match, what, rc == ESP_OK || rc == ESP_ERR_NOT_SUPPORTED);
     }
     r->end_us = esp_timer_get_time();
     r->ok = rc == ESP_OK;
     r->parts = (uint16_t)s_rx_notify_pkts;
     r->first_us = s_rx_first_us;
-    if (raw && r->ok) r->samples = (uint16_t)cnt;
+    if (raw && r->ok) r->samples = (uint16_t)legacy_raw_samples(s_resp_payload, s_resp_payload_len);
     return rc;
+}
+
+/* Vitals outside live mode: no raw PPG is asked for there, so every answer that
+ * is long enough will do. */
+static esp_err_t legacy_ask_stored_mode(void)
+{
+    esp_err_t rc = legacy_request(CMD_RT_PARAM, 0, NULL, 0, true, LEGACY_ASK_MS);
+    return rc == ESP_OK && s_resp_payload_len < 12 ? ESP_FAIL : rc;
 }
 
 /* Poll CMD_RT_PARAM (0x17). Returns: 0=worn, 1=off-finger, -1=BLE error. */
@@ -2045,7 +2076,8 @@ static int legacy_poll_rt_param(uint8_t *spo2_out, uint16_t *hr_out,
                                 uint8_t *bat_out, uint8_t *motion_out,
                                 uint8_t *pi_out, uint8_t *state_out)
 {
-    if (legacy_ask(LEGACY_DO_VITALS) != ESP_OK)
+    if ((s_probe_mode == OX_PROBE_LIVE_PPG ? legacy_ask(LEGACY_DO_VITALS)
+                                           : legacy_ask_stored_mode()) != ESP_OK)
         return -1;
 
     uint8_t spo2      = s_resp_payload[0];
@@ -2073,9 +2105,9 @@ static int legacy_ask_raw(legacy_live_rec_t *rec)
 {
     if (!legacy_ensure_ppg_buffers())
         return -2;
-    s_resp_status = 0xFF;
-    if (legacy_ask(LEGACY_DO_RAW) != ESP_OK) {
-        if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE && s_resp_status != 0 && s_resp_status != 0xFF) {
+    esp_err_t rc = legacy_ask(LEGACY_DO_RAW);
+    if (rc != ESP_OK) {
+        if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE && rc == ESP_ERR_NOT_SUPPORTED) {
             ESP_LOGW(TAG, "live PPG: 0x1C rejected (status=%u) — continuing metrics only",
                      (unsigned)s_resp_status);
             rec->raw_ppg_unsupported = true;
@@ -2328,6 +2360,7 @@ static void pull_task(void *arg)
             s_live_rec.last_life_ms = legacy_live_now_ms();
             s_live_rec.sec_ppg_cnt = 0;
             legacy_sched_t sched;
+            legacy_match_reset(&s_match);
             legacy_sched_reset(&sched, esp_timer_get_time(), !s_live_rec.raw_ppg_unsupported);
             memset(&s_use, 0, sizeof(s_use));
             legacy_use_start(&s_use, esp_timer_get_time());

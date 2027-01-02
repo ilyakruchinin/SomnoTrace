@@ -122,4 +122,6 @@ main/oxyii_trailer.c:80:relational:<→<=
 main/oxyii_trailer.c:94:relational:>=→>
 main/oxyii_trailer.c:95:arithmetic:-→+
 # ox_link_ppg: an equal gap would only store the same longest gap again.
-main/ox_link_stats.c:69:relational:>→>=
+main/ox_link_stats.c:72:relational:>→>=
+# is_repeat(): with one sample the last memcmp has length 0, so the result is false either way.
+main/legacy_reply.c:50:relational:>→>=

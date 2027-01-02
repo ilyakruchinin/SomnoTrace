@@ -55,6 +55,42 @@ static void test_a_clean_stream_shows_the_rate_and_no_loss(void)
     CHECK(strstr(line, "ppg=9000 rate=150.00 Hz gaps>1s=0") != NULL);
 }
 
+/* 150 Hz for 30 min: the rate has to be right to much better than the 0.2% that
+ * a clean recording may be off. */
+static void check_rate(uint32_t samples, const char *want)
+{
+    ox_link_stats_t s = {0};
+    ox_link_open(&s, true, T0);
+    uint64_t n = 0;
+    while (n < 150u * 1800u) {
+        n += samples;
+        ox_link_ppg(&s, T0 + (int64_t)(n * 1000000u / 150u), samples, 256);
+    }
+    CHECK(ox_link_pause(&s, T0 + 1900000 * MS));
+    int64_t real_us = (int64_t)(s.rec.timed_ppg * 1000000ULL / 150u);
+    int64_t off_us = real_us - (int64_t)s.rec.span_ms * MS;
+    CHECK(off_us >= -MS && off_us <= 2 * MS);
+    char line[OX_LINK_LINE_MAX];
+    ox_link_line(&s, 1, line, sizeof(line));
+    CHECK(strstr(line, want) != NULL);
+}
+
+static void test_the_rate_is_exact_when_packets_do_not_take_whole_milliseconds(void)
+{
+    const uint32_t sizes[] = {1, 7, 36, 41, 50, 61, 102};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) check_rate(sizes[i], "rate=150.00 Hz");
+
+    /* in several parts, with packets 999 us apart: nothing is lost at a pause */
+    ox_link_stats_t s = {0};
+    for (int part = 0; part < 100; part++) {
+        int64_t t = T0 + part * 60000 * MS;
+        ox_link_open(&s, part == 0, t);
+        for (int i = 0; i <= 10; i++) ox_link_ppg(&s, t + i * 999, 1, 0);
+        ox_link_pause(&s, t + 100 * MS);
+    }
+    CHECK(s.rec.span_ms == 999);
+}
+
 static void test_limits_of_the_gaps(void)
 {
     ox_link_stats_t s = {0};
@@ -83,9 +119,9 @@ static void test_a_late_drain_is_told_from_the_memory_of_the_ring(void)
     CHECK(s.now.fifo_over == 0);
     ox_link_ppg(&s, t += 4001 * MS, 600, 600);
     CHECK(s.now.fifo_over == 1);
-    ox_link_ppg(&s, t += 1706 * MS, 250, 256);
+    ox_link_ppg(&s, t += 1706666, 250, 256);         /* 256 samples take 1706666.7 us */
     CHECK(s.now.fifo_over == 1);
-    ox_link_ppg(&s, t += 1707 * MS, 250, 256);
+    ox_link_ppg(&s, t += 1706667, 250, 256);
     CHECK(s.now.fifo_over == 2);
 }
 
@@ -181,6 +217,7 @@ static void test_the_text(void)
 int main(void)
 {
     test_a_clean_stream_shows_the_rate_and_no_loss();
+    test_the_rate_is_exact_when_packets_do_not_take_whole_milliseconds();
     test_limits_of_the_gaps();
     test_a_late_drain_is_told_from_the_memory_of_the_ring();
     test_a_clock_set_back_adds_no_time();

@@ -57,7 +57,20 @@ Live measurements against real hardware (`Oxyfit 0677` FW `1.4.0` and `SHQO2Pro 
   - The times never move with the answers, so nothing drifts. Raw slots that have passed are joined into one request. Seconds that have passed without a vitals request are left out, not made up for.
   - A raw request starts only if at least 100 ms are left before the next vitals request. On a slow link, one raw request follows every vitals answer in any case, so neither starves the other.
   - While the finger is off or `0x1C` was refused, only vitals are requested.
-- **Which answer belongs to which request:** answers do not name their command. An answer to `0x1C` has exactly `2 + 9 × count` bytes with `count ≤ 50`, which an answer to `0x17` (12 or 13 bytes) never has. An answer that does not fit the request is put aside, never stored, and the right one is waited for until the 2 s limit. Three requests in a row without a usable answer end the connection, and the recording continues after the reconnect.
+- **Which answer belongs to which request (`main/legacy_reply.c`):** answers do not name their command, but the ring answers in order, and the lengths differ:
+
+  | Request | Length of its answer |
+  |---|---|
+  | `0x1C` raw PPG | exactly `2 + 9 × count`, `count` from 0 to 50 |
+  | `0x17` vitals | 12 or 13. No raw answer has these lengths |
+  | `0x15` ping | 4. No raw answer and no vitals answer has this length |
+
+  - Any other answer is put aside and never stored, and the right one is waited for until the 2 s limit. Damaged raw PPG never counts as vitals.
+  - A raw answer that equals the one before it byte for byte is put aside, because it came twice. Only if all its samples are equal (no light change at all) or it has fewer than two, it counts.
+  - After a request without an answer, a late answer would look like the answer to the next request of the same kind. So the next request waits until the ring has answered a ping. Everything older has come by then and is thrown away.
+  - Every connection starts with a ping. If the ring has not answered any on this connection, 1 s of silence has to do instead. Only on such a ring, an answer more than 3 s late could still count for a newer request.
+  - Three requests in a row without a usable answer, pings included, end the connection. The recording continues after the reconnect.
+  - Outside live mode nothing but vitals is polled, and any answer of at least 12 bytes counts, as before.
 
 ### 4.2 Gen2 (`OxyII` — `e8fb0001-a14b-98f9-831b-4e2941d01248`)
 
@@ -230,6 +243,7 @@ const raw = new Uint8Array(await new Response(
 
 ## 8. Changelog
 
+- 2027-01-02: Gen1 answers are checked more strictly, and a ping after a missing answer keeps late ones apart (§4.1). The rate in `link signs` no longer loses the part of a millisecond of every packet, which showed up to 0.3% too much (§4.4).
 - 2027-01-02: Gen1 live mode asks for vitals and raw PPG on a fixed grid (§4.1) in place of draining the ring and then sleeping. Answers are matched to their request by length. New log line `ring requests` (§4.4).
 - 2027-01-02: Counters for lost and late data in the log (§4.4). `drops=` in `live PPG paused/saved` was always 0 when a stream had been stopped before, and is now the sum of the recording.
 - 2026-12-29: Only vitals rows open, continue or end a live recording (§4.3). Raw PPG before the first valid vitals is dropped, and a recording ends after 90 s without a sign of life even if raw PPG continues.

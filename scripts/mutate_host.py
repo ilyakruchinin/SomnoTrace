@@ -139,6 +139,7 @@ TESTS = {
     "oxyii_codec_test":     ["main/oxyii_codec.c"],
     "oximetry_live_guard_test": ["main/oximetry_live_guard.c", "@cjson"],
     "ox_link_stats_test":   ["main/ox_link_stats.c"],
+    "legacy_reply_test":    ["main/legacy_reply.c"],
     "legacy_ppg_schedule_test": ["main/legacy_ppg_schedule.c"],
     "oximetry_time_test":   ["main/oximetry_time.c"],
     "legacy_file_list_test": ["main/legacy_file_list.c"],

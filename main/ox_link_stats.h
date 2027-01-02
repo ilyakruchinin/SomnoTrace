@@ -83,6 +83,7 @@ typedef struct {
     uint32_t longest_ms;     /* longest time between two PPG packets in this recording */
     int64_t last_ppg_us;     /* 0 = no PPG packet in this part yet */
     int64_t paused_us;       /* 0 = not paused */
+    uint32_t span_rest_us;   /* under 1 ms, not yet in now.span_ms */
     bool open;               /* a part is running */
     volatile bool seq_known[2]; /* rx; the task clears it when a stream starts */
     uint8_t seq_last[2];     /* rx */

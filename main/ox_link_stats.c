@@ -61,10 +61,13 @@ void ox_link_ppg(ox_link_stats_t *s, int64_t rx_us, uint32_t samples,
 
     uint32_t gap_ms = (uint32_t)(gap_us / 1000LL);
     s->now.timed_ppg += samples;
-    s->now.span_ms += gap_ms;
+    /* What is left under 1 ms goes to the next packet, so the sum stays exact. */
+    int64_t span_us = gap_us + s->span_rest_us;
+    s->now.span_ms += (uint32_t)(span_us / 1000LL);
+    s->span_rest_us = (uint32_t)(span_us % 1000LL);
     if (gap_us > 1000000LL) s->now.gap_1000++;
     if (gap_us > 2500000LL) s->now.gap_2500++;
-    if (fifo_samples > 0 && (uint64_t)gap_ms * RING_HZ > (uint64_t)fifo_samples * 1000u)
+    if (fifo_samples > 0 && (uint64_t)gap_us * RING_HZ > (uint64_t)fifo_samples * 1000000u)
         s->now.fifo_over++;
     if (gap_ms > s->longest_ms) s->longest_ms = gap_ms;
 }

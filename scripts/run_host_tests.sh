@@ -245,6 +245,7 @@ run_test update_check_test   -I"$SHIM" -I"$MAIN_DIR" scripts/update_check_test.c
 run_test http_query_test     -I"$SHIM" -I"$MAIN_DIR" scripts/http_query_test.c "$MAIN_DIR/http_query.c" \
     scripts/test_include/httpd_query_shim.c
 run_test ox_link_stats_test  -I"$MAIN_DIR" scripts/ox_link_stats_test.c "$MAIN_DIR/ox_link_stats.c"
+run_test legacy_reply_test   -I"$MAIN_DIR" scripts/legacy_reply_test.c "$MAIN_DIR/legacy_reply.c"
 run_test legacy_ppg_schedule_test -I"$MAIN_DIR" scripts/legacy_ppg_schedule_test.c "$MAIN_DIR/legacy_ppg_schedule.c"
 run_test ws_clients_test     -I"$MAIN_DIR" scripts/ws_clients_test.c "$MAIN_DIR/ws_clients.c"
 
