@@ -121,3 +121,5 @@ main/oxyii_trailer.c:80:relational:<→<=
 # to 48, rec_mask still covers bits 0..46, and ev_active never holds a bit above 46.
 main/oxyii_trailer.c:94:relational:>=→>
 main/oxyii_trailer.c:95:arithmetic:-→+
+# ox_link_ppg: an equal gap would only store the same longest gap again.
+main/ox_link_stats.c:69:relational:>→>=

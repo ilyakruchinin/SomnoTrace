@@ -29,6 +29,7 @@
 #include "oximeter.h"
 #include "oximeter_internal.h"
 #include "oximetry_live_guard.h"
+#include "ox_link_stats.h"
 #include "legacy_file_list.h"
 #include "oxyii_codec.h"
 #include "sd_storage.h"
@@ -117,6 +118,7 @@ void ox_store_part_remove(const char *name);
 
 #define LEGACY_PPG_PKT_CAP          50
 #define LEGACY_PPG_MAX_DRAIN        12
+#define LEGACY_PPG_FIFO             256  /* samples that the ring keeps for 0x1C */
 #define LEGACY_PPG_BATCH_CAP        (LEGACY_PPG_MAX_DRAIN * LEGACY_PPG_PKT_CAP)
 #define LEGACY_LIVE_METRICS_MS      1000
 #define LEGACY_LIVE_DRAIN_SLEEP_MS  450
@@ -276,6 +278,8 @@ static int s_scan_count;
 static uint8_t *s_resp_buf;
 static int s_resp_len;
 static uint8_t s_resp_status;
+/* Lost and late data of the live stream, for the log only. */
+static EXT_RAM_BSS_ATTR ox_link_stats_t s_link;
 static uint16_t s_resp_block;
 static uint8_t *s_resp_payload;
 static int s_resp_payload_len;
@@ -418,6 +422,7 @@ static void handle_notify_rx(const uint8_t *data, int len)
     if (s_resp_len + len > LEGACY_MAX_FRAME) {
         ESP_LOGW(TAG, "notify overflow: resp_len=%d + %d > %d",
                  s_resp_len, len, LEGACY_MAX_FRAME);
+        s_link.now.overflow++;
         s_resp_len = 0;
     }
     memcpy(s_resp_buf + s_resp_len, data, len);
@@ -447,6 +452,7 @@ static void handle_notify_rx(const uint8_t *data, int len)
             return;
         }
         /* rc == -2: invalid frame — skip to next 0x55 lead byte */
+        s_link.now.bad_frames++;
         int skip = 1;
         while (skip < s_resp_len && s_resp_buf[skip] != 0x55)
             skip++;
@@ -615,7 +621,10 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         int len = OS_MBUF_PKTLEN(event->notify_rx.om);
         if (len <= 0) return 0;
         uint8_t *data = malloc(len);
-        if (!data) return 0;
+        if (!data) {
+            s_link.now.no_mem++;
+            return 0;
+        }
         os_mbuf_copydata(event->notify_rx.om, 0, len, data);
         handle_notify_rx(data, len);
         free(data);
@@ -900,7 +909,7 @@ static void log_response_timeout(uint8_t cmd, bool use_no_rsp)
  * Uses write-with-response by default when WRITE is advertised, falling back
  * to write-without-response when only WRITE_NO_RSP is advertised or after
  * an initial CMD_INFO timeout fallback. Frames > 20 bytes are split. */
-static esp_err_t legacy_request(uint8_t cmd, uint16_t block,
+static esp_err_t legacy_request_once(uint8_t cmd, uint16_t block,
                                  const uint8_t *payload, int plen,
                                  bool expect_reply, int timeout_ms)
 {
@@ -910,7 +919,8 @@ static esp_err_t legacy_request(uint8_t cmd, uint16_t block,
     if (flen < 0) return ESP_FAIL;
 
     if (expect_reply) {
-        while (xSemaphoreTake(s_resp_sem, 0) == pdTRUE) { }
+        while (xSemaphoreTake(s_resp_sem, 0) == pdTRUE) { s_link.now.req_stray++; }
+        if (s_resp_len > 0) s_link.now.bad_frames++;   /* an answer that never got complete */
         s_resp_len = 0;
         s_rx_notify_pkts = 0;
         s_rx_notify_bytes = 0;
@@ -973,6 +983,17 @@ static esp_err_t legacy_request(uint8_t cmd, uint16_t block,
         ESP_LOGW(TAG, "response status=%d for cmd=0x%02x", s_resp_status, cmd);
         return ESP_FAIL;
     }
+}
+
+static esp_err_t legacy_request(uint8_t cmd, uint16_t block,
+                                 const uint8_t *payload, int plen,
+                                 bool expect_reply, int timeout_ms)
+{
+    esp_err_t rc = legacy_request_once(cmd, block, payload, plen, expect_reply, timeout_ms);
+    s_link.now.req++;
+    if (rc == ESP_ERR_TIMEOUT) s_link.now.req_timeout++;
+    else if (rc != ESP_OK) s_link.now.req_fail++;
+    return rc;
 }
 
 /* ── CMD_INFO: get device info as JSON ─────────────────────────────── */
@@ -1637,6 +1658,13 @@ static uint32_t legacy_live_now_ms(void)
     return pdTICKS_TO_MS(xTaskGetTickCount());
 }
 
+static int64_t legacy_live_wall_us(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (int64_t)tv.tv_sec * 1000000LL + (int64_t)tv.tv_usec;
+}
+
 static ox_live_state_t legacy_live_state(const legacy_live_rec_t *rec)
 {
     if (rec->active) return OX_LIVE_OPEN;
@@ -1657,6 +1685,12 @@ static void legacy_live_pause(legacy_live_rec_t *rec)
         rec->f_metrics = NULL;
     }
     if (rec->active) {
+        char link[OX_LINK_LINE_MAX];
+        ox_link_pause(&s_link, legacy_live_wall_us());
+        for (int i = 0; i < OX_LINK_LINES; i++) {
+            ox_link_line(&s_link, i, link, sizeof(link));
+            ESP_LOGI(TAG, "%s", link);
+        }
         ESP_LOGI(TAG, "live PPG paused/saved id=%s metrics=%lu valid=%lu raw_ppg=%lu",
                  rec->recording_id,
                  (unsigned long)rec->metrics_rows,
@@ -1677,7 +1711,13 @@ static void legacy_live_pause(legacy_live_rec_t *rec)
 static void legacy_live_reset(legacy_live_rec_t *rec)
 {
     if (!rec) return;
+    bool recorded = rec->resumable;
     legacy_live_pause(rec);
+    if (recorded) {
+        char link[OX_LINK_LINE_MAX];
+        ox_link_total(&s_link, link, sizeof(link));
+        ESP_LOGI(TAG, "%s", link);
+    }
     unlink(LEGACY_LIVE_ACTIVE_MARKER);
     memset(rec, 0, sizeof(*rec));
 }
@@ -1836,6 +1876,7 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
                 rec->prev_raw_us = 0;
                 rec->sec_ppg_cnt = 0;
                 rec->active = true;
+                ox_link_open(&s_link, false, legacy_live_wall_us());
                 ESP_LOGI(TAG, "live PPG resumed id=%s (metrics=%lu raw_ppg=%lu)",
                          rec->recording_id,
                          (unsigned long)rec->metrics_rows,
@@ -1920,6 +1961,7 @@ static esp_err_t legacy_live_open_or_resume(legacy_live_rec_t *rec)
 
     rec->active = true;
     rec->resumable = true;
+    ox_link_open(&s_link, true, legacy_live_wall_us());
     rec->last_sample_tick = xTaskGetTickCount();
     legacy_live_write_active_marker(rec);
     ESP_LOGI(TAG, "live PPG recording started: %s", rec->raw_path);
@@ -2043,6 +2085,10 @@ static int legacy_drain_rt_ppg(legacy_live_rec_t *rec, TickType_t metrics_deadli
             s_ppg_flg[total] = r[8];
             total++;
         }
+        if (decl > LEGACY_PPG_PKT_CAP)
+            s_link.now.req_stray++;    /* answers do not name their command: this one is not PPG */
+        else if (decl > avail)
+            s_link.now.cut_ppg += (uint32_t)decl - avail;
         last_cnt = (int)cnt;
         if (cnt < LEGACY_PPG_PKT_CAP)
             break;
@@ -2068,6 +2114,7 @@ static int legacy_drain_rt_ppg(legacy_live_rec_t *rec, TickType_t metrics_deadli
             start_us = now_us - dt_us;
             extra_flags |= PPG_FLAG_DISCONTINUITY;
         }
+        ox_link_ppg(&s_link, now_us, total, LEGACY_PPG_FIFO);
         if (ppg_writer_push_batch(s_ppg_writer, start_us, (uint32_t)dt_us,
                                   s_ppg_ch1, s_ppg_ch2, s_ppg_flg,
                                   total, extra_flags) != 0) {

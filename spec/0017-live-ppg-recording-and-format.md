@@ -3,7 +3,7 @@
 - **Status:** Implemented
 - **Author(s):** Ilya Kruchinin (@ilyakruchinin)
 - **Created:** 2026-12-01
-- **Last updated:** 2026-12-29
+- **Last updated:** 2027-01-02
 - **Related specs:** `0003-o2ring-ble-sync.md`, `0018-upload-projects.md`
 
 ## 1. Summary
@@ -88,6 +88,36 @@ Shared examples: `spec/test-vectors/ring-unit-v1.json`, run by `scripts/oximetry
   2. `oximetry_canonical_convert_live_metrics()` converts `metrics_*.csv` into canonical Format A `source.bin` + **6-channel `SNTv4` `vitals.snt`** (`spo2`, `pulse_rate`, `motion`, `sample_status`, `source_status`, `pi_pct` scale `0.01`, unit `%`, populated directly from `pi_raw * 10`), sets `source_kind: "live_ppg"` in `recording.json`, and queues `somno_ml` + SleepHQ/SMB/Project S uploads. *(On SD card, files remain `data/vitals.snt` and `raw_ppg_<id>.snt` for local backwards compatibility; Project S upload renames them in transit to `<recording_id>_vitals.snt` and `<recording_id>_raw_ppg.snt` per `0018-upload-projects.md`.)*
   3. An active marker (`.active.json` / `.active_legacy.json`) recovers orphaned sessions into 6-channel `SNTv4` after an unexpected reboot.
 - Standard `OX_PROBE_PERSISTENT` mode remains 100% unchanged (downloading stored ring files into canonical `vitals.snt`).
+
+### 4.4 Counters for lost and late data
+
+The log tells how complete a live recording is (`main/ox_link_stats.c`, both generations). The counters change nothing else: not what is asked of the ring, nor when, nor any recorded file. After each part of a recording, next to `live PPG paused/saved`, there are four lines with the sums of the recording so far. When the recording ends, one more line has the sums since start-up. After a restart the counters begin at zero.
+
+**`link lost`: certain.** These data did not reach the recording.
+
+| Field | Meaning |
+|---|---|
+| `no_mem` | Notifications that could not be copied because memory was short |
+| `overflow` | The reassembly buffer was full and was emptied |
+| `bad_frames` | A frame was damaged or incomplete. One loss can count more than once |
+| `decrypt` | Frames that could not be decrypted (Gen2) |
+| `queue_full (ppg)` | Pushed frames dropped because 16 were waiting, and the PPG samples in them (Gen2) |
+| `left` | Pushed frames still waiting when the stream was stopped or lost. A few at the end are normal |
+| `cut_ppg` | PPG samples that a frame announced but that were not taken from it |
+
+**`link signs`: possible loss, or only a delay.**
+
+| Field | Meaning |
+|---|---|
+| `ppg`, `rate` | Samples written, and samples per second of the board's clock. The ring has a clock of its own, so compare the rate with that of an undisturbed recording of the same ring. A lower rate means missing samples |
+| `gaps>1s`, `gaps>2.5s`, `longest` | Time between two PPG packets. Up to 2.5 s the file joins them without a mark |
+| `late_drain` | Polled later than the ring's memory lasts at 150 Hz (600 samples on Gen2, 256 on Gen1), so the oldest samples were probably overwritten |
+
+**`link frame numbers`** (Gen2, pushed stream). Every frame has a number byte. It is not documented whether the ring counts its frames with it. The line shows how often the number was one higher than in the frame before, the same, or anything else, for PPG frames and for all pushed frames. Only if nearly all of one kind are `next` do its `jump` and `missed` prove lost frames. Otherwise they mean nothing. 256 lost frames in a row, or a multiple of that, cannot be seen.
+
+**`link use`:** parts of the recording and the time between them, requests sent, without an answer within the limit, failed, and answers that came too late or belong to another request (`stray`), how often a silent stream was asked for again, and changes to polling.
+
+Without usable frame numbers the protocol gives no proof that the ring sent everything it measured. Neither ring reports how many samples it took.
 
 ## 5. `.ppg.gz` Binary Format Specification (`PPG1` & `ACC1`)
 
@@ -174,6 +204,7 @@ const raw = new Uint8Array(await new Response(
 
 ## 8. Changelog
 
+- 2027-01-02: Counters for lost and late data in the log (§4.4). `drops=` in `live PPG paused/saved` was always 0 when a stream had been stopped before, and is now the sum of the recording.
 - 2026-12-29: Only vitals rows open, continue or end a live recording (§4.3). Raw PPG before the first valid vitals is dropped, and a recording ends after 90 s without a sign of life even if raw PPG continues.
 - 2026-12-14: Batched SNTv4 `ppg_writer` blocks up to `SNT4_FLUSH_TARGET_BYTES` (24 KB, ~25–30 s per gzip member) to cut member count and SD `fsync()` frequency ~10× while keeping immediate flush on pause/close.
 - 2026-12-14: Removed the manual O2 Ring Recording Mode selector from `portal.html`; mode is now derived automatically from Project S configuration (`OX_PROBE_LIVE_PPG` when `projects_live_capture_wanted()`, otherwise `OX_PROBE_PERSISTENT`).

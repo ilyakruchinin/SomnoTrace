@@ -138,6 +138,7 @@ TESTS = {
     # Six small cores that run_host_tests.sh has built and run, but that this map did not list.
     "oxyii_codec_test":     ["main/oxyii_codec.c"],
     "oximetry_live_guard_test": ["main/oximetry_live_guard.c", "@cjson"],
+    "ox_link_stats_test":   ["main/ox_link_stats.c"],
     "oximetry_time_test":   ["main/oximetry_time.c"],
     "legacy_file_list_test": ["main/legacy_file_list.c"],
     "leak_roll_test":       ["main/leak_roll.c"],

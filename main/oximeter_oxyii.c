@@ -28,6 +28,7 @@
 #include "oximeter.h"
 #include "oximeter_internal.h"
 #include "oximetry_live_guard.h"
+#include "ox_link_stats.h"
 #include "sd_storage.h"
 #include "as11_ble.h"
 #include "psram_task.h"
@@ -324,6 +325,7 @@ static bool s_f1_reset_pending = false; /* reset sent, no file list served since
 #define OX_LIVE_PPG_POLL_MS         1000
 #define OX_OXYII_PPG_PKT_CAP        102
 #define OX_OXYII_PPG_MAX_DRAIN      8
+#define OX_OXYII_PPG_FIFO           600   /* samples that the ring keeps for 0x05 */
 #define OX_LIVE_OFF_FINGER_DEBOUNCE 12
 #define OX_LIVE_RESUME_WINDOW_MS    (30 * 60 * 1000)
 #define OX_LIVE_MIN_FREE_BYTES      (10ULL * 1024ULL * 1024ULL)
@@ -369,7 +371,8 @@ static volatile uint8_t s_auto_tail;
 static portMUX_TYPE s_auto_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_auto_stream_active = false;
 static volatile bool s_rx_reset_req = false;
-static uint32_t s_auto_drop_count = 0;
+/* Lost and late data of the live stream, for the log only. */
+static EXT_RAM_BSS_ATTR ox_link_stats_t s_link;
 
 static void auto_q_reset(void)
 {
@@ -377,19 +380,24 @@ static void auto_q_reset(void)
     s_auto_head = 0;
     s_auto_tail = 0;
     portEXIT_CRITICAL(&s_auto_mux);
-    s_auto_drop_count = 0;
 }
 
 static void auto_q_push(uint8_t op, const uint8_t *data, int len)
 {
-    if (!s_auto_q || len < 0 || len > OX_AUTO_SLOT_MAX) return;
+    if (!s_auto_q || len < 0) return;
+    if (len > OX_AUTO_SLOT_MAX) {
+        s_link.now.q_full++;
+        return;
+    }
     uint8_t h = s_auto_head;
     uint8_t next = (uint8_t)((h + 1u) % OX_AUTO_Q_SLOTS);
     portENTER_CRITICAL(&s_auto_mux);
     bool full = (next == s_auto_tail);
     portEXIT_CRITICAL(&s_auto_mux);
     if (full) {
-        s_auto_drop_count++;
+        s_link.now.q_full++;
+        if (op == OP_AUTO_PPG && len >= 2)
+            s_link.now.q_full_ppg += (uint32_t)data[0] | ((uint32_t)data[1] << 8);
         return;
     }
     struct timeval tv;
@@ -520,6 +528,7 @@ static void handle_notify_rx(const uint8_t *data, int len)
     if (s_resp_len + len > OXYII_MAX_FRAME) {
         ESP_LOGW(TAG, "notify overflow: resp_len=%d + %d > %d",
                  s_resp_len, len, OXYII_MAX_FRAME);
+        s_link.now.overflow++;
         s_resp_len = 0;
         if (len > OXYII_MAX_FRAME) return;
     }
@@ -542,12 +551,15 @@ static void handle_notify_rx(const uint8_t *data, int len)
                 if (plain_len >= 0) {
                     plen = plain_len;
                 } else {
+                    s_link.now.bad_decrypt++;
                     ESP_LOGW(TAG, "response decrypt failed op=0x%02x (len=%d)", op, plen);
                 }
             }
 
             if (s_auto_stream_active &&
                 (op == OP_AUTO_PARAM || op == OP_AUTO_PPG || op == OP_AUTO_ACC)) {
+                ox_link_seq(&s_link, OX_LINK_SEQ_ALL, seq);
+                if (op == OP_AUTO_PPG) ox_link_seq(&s_link, OX_LINK_SEQ_PPG, seq);
                 auto_q_push(op, s_rx_scratch, plen);
             } else {
                 if (plen > 0) memcpy(s_resp_payload, s_rx_scratch, (size_t)plen);
@@ -556,6 +568,7 @@ static void handle_notify_rx(const uint8_t *data, int len)
                 xSemaphoreGive(s_resp_sem);
             }
         } else if (rc == -2) {
+            s_link.now.bad_frames++;
             int skip = 1;
             while (skip < s_resp_len && s_resp_buf[skip] != OXYII_LEAD)
                 skip++;
@@ -733,7 +746,10 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         int len = OS_MBUF_PKTLEN(event->notify_rx.om);
         if (len <= 0) return 0;
         uint8_t *data = malloc(len);
-        if (!data) return 0;
+        if (!data) {
+            s_link.now.no_mem++;
+            return 0;
+        }
         os_mbuf_copydata(event->notify_rx.om, 0, len, data);
         handle_notify_rx(data, len);
         free(data);
@@ -1019,7 +1035,7 @@ static esp_err_t do_connect_and_discover(ble_addr_t *target, bool do_mtu)
 }
 
 /* ── Protocol request/response ─────────────────────────────────────── */
-static esp_err_t oxyii_request(uint8_t op, const uint8_t *payload, int plen,
+static esp_err_t oxyii_request_once(uint8_t op, const uint8_t *payload, int plen,
                                 bool expect_reply, int timeout_ms)
 {
     if (!s_tx_enc_buf || !s_tx_frame_buf) return ESP_ERR_NO_MEM;
@@ -1042,9 +1058,11 @@ static esp_err_t oxyii_request(uint8_t op, const uint8_t *payload, int plen,
     if (flen < 0) return ESP_FAIL;
 
     if (expect_reply) {
-        while (xSemaphoreTake(s_resp_sem, 0) == pdTRUE) { }
-        if (!s_auto_stream_active)
+        while (xSemaphoreTake(s_resp_sem, 0) == pdTRUE) { s_link.now.req_stray++; }
+        if (!s_auto_stream_active) {
+            if (s_resp_len > 0) s_link.now.bad_frames++;   /* an answer that never got complete */
             s_resp_len = 0;
+        }
     }
 
     /* Use write-without-response (OxyII protocol uses WRITE_CMD, not WRITE_REQ).
@@ -1079,9 +1097,22 @@ static esp_err_t oxyii_request(uint8_t op, const uint8_t *payload, int plen,
             return ESP_FAIL;
         if (s_resp_opcode == op)
             return ESP_OK;
+        s_link.now.req_stray++;
         ESP_LOGW(TAG, "ignoring leftover notify op=0x%02x (want 0x%02x, %d B)",
                  s_resp_opcode, op, s_resp_payload_len);
     }
+}
+
+static esp_err_t oxyii_request(uint8_t op, const uint8_t *payload, int plen,
+                                bool expect_reply, int timeout_ms)
+{
+    esp_err_t rc = oxyii_request_once(op, payload, plen, expect_reply, timeout_ms);
+    if (op != OP_AUTH) {   /* older rings never answer a login */
+        s_link.now.req++;
+        if (rc == ESP_ERR_TIMEOUT) s_link.now.req_timeout++;
+        else if (rc != ESP_OK) s_link.now.req_fail++;
+    }
+    return rc;
 }
 
 /* AUTH + SETUP only. Enough for GET_INFO / LIVE_B. Do not send F4
@@ -1911,6 +1942,13 @@ static uint32_t live_rec_now_ms(void)
     return pdTICKS_TO_MS(xTaskGetTickCount());
 }
 
+static int64_t live_rec_wall_us(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (int64_t)tv.tv_sec * 1000000LL + (int64_t)tv.tv_usec;
+}
+
 static ox_live_state_t live_rec_state(const oxyii_live_rec_t *rec)
 {
     if (rec->active) return OX_LIVE_OPEN;
@@ -1937,13 +1975,19 @@ static void live_rec_pause(oxyii_live_rec_t *rec)
         rec->f_metrics = NULL;
     }
     if (rec->active) {
+        char link[OX_LINK_LINE_MAX];
+        ox_link_pause(&s_link, live_rec_wall_us());
+        for (int i = 0; i < OX_LINK_LINES; i++) {
+            ox_link_line(&s_link, i, link, sizeof(link));
+            ESP_LOGI(TAG, "%s", link);
+        }
         ESP_LOGI(TAG, "live PPG paused/saved id=%s metrics=%lu valid=%lu raw_ppg=%lu acc=%lu drops=%lu",
                  rec->recording_id,
                  (unsigned long)rec->metrics_rows,
                  (unsigned long)rec->valid_metrics_rows,
                  (unsigned long)rec->raw_sample_idx,
                  (unsigned long)rec->raw_acc_idx,
-                 (unsigned long)s_auto_drop_count);
+                 (unsigned long)s_link.rec.q_full);
         rec->active = false;
     }
     if (rec->resumable &&
@@ -1959,7 +2003,13 @@ static void live_rec_pause(oxyii_live_rec_t *rec)
 static void live_rec_reset(oxyii_live_rec_t *rec)
 {
     if (!rec) return;
+    bool recorded = rec->resumable;
     live_rec_pause(rec);
+    if (recorded) {
+        char link[OX_LINK_LINE_MAX];
+        ox_link_total(&s_link, link, sizeof(link));
+        ESP_LOGI(TAG, "%s", link);
+    }
     unlink(OX_LIVE_ACTIVE_MARKER);
     memset(rec, 0, sizeof(*rec));
 }
@@ -2240,6 +2290,7 @@ static esp_err_t live_rec_open_or_resume(oxyii_live_rec_t *rec)
                 rec->prev_acc_us = 0;
                 rec->sec_ppg_cnt = 0;
                 rec->active = true;
+                ox_link_open(&s_link, false, live_rec_wall_us());
                 ESP_LOGI(TAG, "live PPG resumed id=%s (metrics=%lu raw_ppg=%lu)",
                          rec->recording_id,
                          (unsigned long)rec->metrics_rows,
@@ -2323,6 +2374,7 @@ static esp_err_t live_rec_open_or_resume(oxyii_live_rec_t *rec)
 
     rec->active = true;
     rec->resumable = true;
+    ox_link_open(&s_link, true, live_rec_wall_us());
     rec->last_sample_tick = xTaskGetTickCount();
     live_rec_write_active_marker(rec);
     ESP_LOGI(TAG, "live PPG recording started: %s", rec->raw_path);
@@ -2391,6 +2443,7 @@ static int live_rec_step(oxyii_live_rec_t *rec)
                                                   s_ppg_ch1, s_ppg_ch2, s_ppg_flg,
                                                   &declared);
         total += valid;
+        if (declared > valid) s_link.now.cut_ppg += (uint32_t)declared - valid;
         if (declared < OX_OXYII_PPG_PKT_CAP || valid == 0)
             break;
         if (d == OX_OXYII_PPG_MAX_DRAIN - 1)
@@ -2422,6 +2475,7 @@ static int live_rec_step(oxyii_live_rec_t *rec)
         gettimeofday(&tv5, NULL);
         int64_t now_us = (int64_t)tv5.tv_sec * 1000000LL + (int64_t)tv5.tv_usec;
         uint16_t extra_flags = hit_drain_cap ? PPG_FLAG_FIFO_OVERFLOW : 0u;
+        ox_link_ppg(&s_link, now_us, total, OX_OXYII_PPG_FIFO);
         if (!live_rec_push_ppg_samples(rec, now_us, total, extra_flags)) {
             ESP_LOGE(TAG, "live PPG SD write error — closing files");
             live_rec_pause(rec);
@@ -2510,11 +2564,14 @@ static int live_rec_drain_auto(oxyii_live_rec_t *rec, bool *out_any_auto,
             }
         } else if (op == OP_AUTO_PPG && len >= 11) {
             if (!oxyii_ensure_ppg_buffers()) return -1;
+            uint16_t declared = 0;
             uint16_t valid = decode_oxyii_ppg_payload(buf, len, 0, OX_OXYII_PPG_BATCH_CAP,
                                                       s_ppg_ch1, s_ppg_ch2, s_ppg_flg,
-                                                      NULL);
+                                                      &declared);
+            if (declared > valid) s_link.now.cut_ppg += (uint32_t)declared - valid;
             rec->sec_ppg_cnt += valid;
             if (valid == 0 || !rec->active || live_rec_is_silent(rec)) continue;
+            ox_link_ppg(&s_link, rx_us, valid, 0u);
             if (!live_rec_push_ppg_samples(rec, rx_us, valid, 0u)) {
                 ESP_LOGE(TAG, "live PPG SD write error — closing files");
                 live_rec_pause(rec);
@@ -2681,6 +2738,7 @@ static void oxyii_stop_auto_stream(void)
     }
     s_auto_stream_active = false;
     s_rx_reset_req = true;
+    s_link.now.q_left += (uint32_t)((s_auto_head + OX_AUTO_Q_SLOTS - s_auto_tail) % OX_AUTO_Q_SLOTS);
     auto_q_reset();
 }
 
@@ -2875,6 +2933,7 @@ static void pull_task(void *arg)
                     s_live_rec.last_life_ms = live_rec_now_ms();
                     s_live_rec.sec_ppg_cnt = 0;
                     auto_q_reset();
+                    ox_link_seq_restart(&s_link);
                     uint8_t auto_mask = OX_AUTO_MASK_PPG_ACC;
                     if (s_auto_q && s_auto_pop &&
                         oxyii_request(OP_SETUP, &auto_mask, 1, true, 2000) == ESP_OK) {
@@ -2913,6 +2972,7 @@ static void pull_task(void *arg)
                     } else {
                         TickType_t now_t = xTaskGetTickCount();
                         if (!auto_seen && (now_t - auto_start_tick) > pdMS_TO_TICKS(3000)) {
+                            s_link.now.fallback++;
                             ESP_LOGW(TAG, "live PPG: auto-stream 0x10(0x0D) silent — falling back to 0x04/0x05 polling");
                             oxyii_stop_auto_stream();
                             off = live_rec_step(&s_live_rec);
@@ -2920,17 +2980,21 @@ static void pull_task(void *arg)
                             uint8_t auto_mask = OX_AUTO_MASK_PPG_ACC;
                             if (!auto_rearmed) {
                                 s_rx_reset_req = true;
+                                s_link.now.rearm++;
+                                ox_link_seq_restart(&s_link);
                                 if (oxyii_request(OP_SETUP, &auto_mask, 1, true, 2000) == ESP_OK) {
                                     auto_rearmed = true;
                                     auto_last_tick = xTaskGetTickCount();
                                     ESP_LOGW(TAG, "live PPG: auto-stream stalled >5s — re-enabled 0x10(0x%02x)",
                                              OX_AUTO_MASK_PPG_ACC);
                                 } else {
+                                    s_link.now.fallback++;
                                     ESP_LOGW(TAG, "live PPG: auto-stream stalled — falling back to 0x04/0x05 polling");
                                     oxyii_stop_auto_stream();
                                     off = live_rec_step(&s_live_rec);
                                 }
                             } else {
+                                s_link.now.fallback++;
                                 ESP_LOGW(TAG, "live PPG: auto-stream stalled — falling back to 0x04/0x05 polling");
                                 oxyii_stop_auto_stream();
                                 off = live_rec_step(&s_live_rec);
@@ -2951,6 +3015,7 @@ static void pull_task(void *arg)
                              * double-check with 0x04 and fall back to polling if still worn. */
                             oxyii_stop_auto_stream();
                             if (oxyii_off_finger() == 0) {
+                                s_link.now.fallback++;
                                 ESP_LOGW(TAG, "live PPG: 0x11 reported off-finger while 0x04 is worn — falling back to 0x04/0x05 polling");
                                 off_since_tick = 0;
                                 off = live_rec_step(&s_live_rec);
